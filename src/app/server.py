@@ -255,9 +255,9 @@ def _tool_error(exc: RuntimeConfigError) -> dict[str, Any]:
     return public_error_from_exception(exc, fallback_code=exc.code)
 
 
-def wiki_status_tool(vault_root: str) -> dict[str, Any]:
+def wiki_status_tool(vault_root: str, *, verify_content: bool = False) -> dict[str, Any]:
     """Domain-level status helper; it intentionally accepts an explicit root."""
-    return run_wiki_status(vault_root)
+    return run_wiki_status(vault_root, verify_content=verify_content)
 
 
 _TOOL_ANNOTATIONS = {
@@ -518,12 +518,24 @@ def _with_timeout(
 
 
 @_register()
-def wiki_status(detail: str = "summary", vault: str | None = None, vault_root: str | None = None, vaultRoot: str | None = None) -> dict[str, Any]:
-    """Return read-only health, index and policy status for a logical vault."""
+def wiki_status(
+    detail: str = "summary",
+    vault: str | None = None,
+    vault_root: str | None = None,
+    vaultRoot: str | None = None,
+    verify_content: bool = False,
+) -> dict[str, Any]:
+    """Return read-only vault health. Retrieval index readiness leaves content consistency unchecked by default.
+
+    Use detail="indexes", verify_content=true to compare indexed active pages against disk and count
+    checked, mismatched, missing, and unreadable files.
+    """
     if detail not in DETAIL_FIELDS:
         return {"ok": False, "code": "invalid_status_detail", "error": "detail must be summary, indexes, generation, or archive"}
+    if verify_content and detail != "indexes":
+        return {"ok": False, "code": "verify_content_requires_indexes"}
     resolution = _registered_resolution()
-    base_status = wiki_status_tool(str(resolution.root))
+    base_status = wiki_status_tool(str(resolution.root), verify_content=verify_content)
     config_status = CONFIG_REGISTRY.public_status(resolution.resolved)
     archive_status = ArchiveStatusReader(resolution.root).status()
     execution = resolution.resolved.settings.retrieval.execution
@@ -551,6 +563,8 @@ def wiki_list(
     pageSize: int | None = None,
 ) -> dict[str, Any]:
     """List metadata from one physical scope (``store_scope``: ``active``, ``raw``, or ``archive``).
+
+    Active shared specs include ``applies_to`` and ``conditions`` when present in indexed metadata.
 
     Use ``filters.path_prefix`` (or ``filters.pathPrefix``), e.g.
     ``{"path_prefix": "wiki/projects/"}``, to restrict results to a file or
@@ -1010,14 +1024,28 @@ def wiki_restore(archive_id: str, action: str = "plan", plan_id: str | None = No
 
 
 @_register()
-def wiki_sync_specs(source_root: str, project: str, action: str = "preview", plan_id: str | None = None, vault: str | None = None, vault_root: str | None = None, vaultRoot: str | None = None) -> dict[str, Any]:
-    """Preview/apply an exact mirror of one caller-supplied project spec tree."""
+def wiki_sync_specs(
+    source_root: str,
+    project: str,
+    action: str = "preview",
+    plan_id: str | None = None,
+    vault: str | None = None,
+    vault_root: str | None = None,
+    vaultRoot: str | None = None,
+    exclude_paths: list[str] | None = None,
+) -> dict[str, Any]:
+    """Mirror a project spec tree. Preview may exclude directory prefixes relative to source_root, e.g. ["frontend/"].
+
+    Excluded paths are outside the mirror on both sides. Apply uses the exclusions saved in the plan.
+    """
     if action not in {"preview", "apply", "discard"}:
         return {"ok": False, "code": "invalid_action", "error": "action must be preview, apply, or discard"}
+    if action != "preview" and exclude_paths is not None:
+        return {"ok": False, "code": "exclude_paths_preview_only", "writes": 0}
     resolution = _registered_resolution()
     service = SpecMirrorService(resolution.root)
     if action == "preview":
-        return service.plan(source_root, project)
+        return service.plan(source_root, project, exclude_paths=exclude_paths)
     if not plan_id:
         return {"ok": False, "code": "missing_plan_id", "writes": 0}
     return service.apply(plan_id) if action == "apply" else service.discard(plan_id)

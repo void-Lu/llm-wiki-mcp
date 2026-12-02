@@ -56,6 +56,7 @@ VECTOR_INDEX_BY_CORPUS = {
     "active": VECTOR_INDEX,
     "archive": VECTOR_INDEX.with_name("archive-vector-index"),
 }
+SHARED_SPEC_DIR = Path("wiki/entities/shared-specs")
 ADMIN_PLANS_DIR = Path(".llm-wiki/admin-plans")
 PRIVACY_AUDIT_DIR = Path(".llm-wiki/privacy-audit")
 MIGRATIONS_DIR = Path(".llm-wiki/migrations")

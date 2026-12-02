@@ -143,7 +143,7 @@ def test_mcp_client_protocol_calls_status_and_query(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr("app.server.CONFIG_REGISTRY", registry)
     monkeypatch.setattr(
         "app.server.wiki_status_tool",
-        lambda _: {
+        lambda _, **kwargs: {
             "ok": True,
             "version": RUNTIME_PROVENANCE.package_version,
             "runtime": RUNTIME_PROVENANCE.to_public_dict(),
@@ -186,7 +186,7 @@ def test_wiki_status_does_not_materialize_query_registry(monkeypatch: pytest.Mon
     monkeypatch.setattr(
         server_module,
         "wiki_status_tool",
-        lambda _: {
+        lambda _, **kwargs: {
             "ok": True,
             "vault": "primary",
             "initialized": True,
@@ -1251,3 +1251,172 @@ def test_wiki_get_schema_and_description_document_body_cursor_aliases() -> None:
             assert "not an input name" in description
 
     anyio.run(assert_description)
+
+
+def test_wiki_status_checks_active_content_only_on_request(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from retrieval import retrieval_index
+
+    registry, root = _registry(tmp_path)
+    monkeypatch.setattr(server_module, "CONFIG_REGISTRY", registry)
+    changed = root / "wiki/concepts/changed.md"
+    changed.parent.mkdir(parents=True)
+    unchanged = changed.with_name("unchanged.md")
+    missing = changed.with_name("missing.md")
+    for page in (changed, unchanged, missing):
+        page.write_text("---\ntype: concept\n---\n\nOriginal.\n", encoding="utf-8")
+    index = retrieval_index.RetrievalIndexStore(root)
+    index.build(index.iter_vault_pages())
+    changed.write_text("---\ntype: concept\n---\n\nChanged.\n", encoding="utf-8")
+    missing.unlink()
+    original_reader = retrieval_index.page_from_file
+    reads = []
+
+    def tracked_reader(*args, **kwargs):
+        reads.append(args[1].name)
+        return original_reader(*args, **kwargs)
+
+    monkeypatch.setattr(retrieval_index, "page_from_file", tracked_reader)
+
+    async def check() -> None:
+        async with Client(mcp) as client:
+            async def status(**args):
+                response = await client.call_tool("wiki_status", {"vault": "primary", **args})
+                return _tool_result_payload(response)
+
+            summary = await status()
+            active = summary["retrieval"]["active"]
+            assert active["state"] == "fresh"
+            assert active["content_consistency"] == {"state": "unchecked", "scope": "active"}
+            assert (await status(detail="indexes"))["retrieval"]["active"] == active
+            assert (await status(verify_content=True))["code"] == "verify_content_requires_indexes"
+            assert reads == []
+
+            diagnostics = await status(detail="indexes", verify_content=True)
+            assert diagnostics["retrieval"]["active"]["content_consistency"] == {
+                "state": "drift", "scope": "active", "indexed_count": 3,
+                "checked_count": 2, "mismatch_count": 1, "missing_count": 1,
+                "unreadable_count": 0,
+            }
+            assert sorted(reads) == ["changed.md", "unchanged.md"]
+            listed = _tool_result_payload(await client.call_tool(
+                "wiki_list", {"vault": "primary", "filters": {"path_prefix": "wiki/concepts/changed.md"}}
+            ))
+            get = await client.call_tool(
+                "wiki_get", {"content_ref": listed["items"][0]["content_ref"], "include_body": True}
+            )
+            assert _tool_result_payload(get)["code"] == "content_hash_mismatch"
+
+    before = {path: path.stat().st_mtime_ns for path in root.rglob("*") if path.is_file()}
+    anyio.run(check)
+    assert {path: path.stat().st_mtime_ns for path in root.rglob("*") if path.is_file()} == before
+
+
+def test_catalog_projects_shared_spec_applicability_without_reading_pages(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from retrieval.retrieval_index import RetrievalIndexStore
+
+    registry, root = _registry(tmp_path)
+    monkeypatch.setattr(server_module, "CONFIG_REGISTRY", registry)
+    shared_dir = root / "wiki/entities/shared-specs"
+    shared_dir.mkdir(parents=True)
+    frontmatter = (
+        "---\ntype: entity\ndomain: shared-specs\n"
+        "applies_to: {languages: [Python]}\n"
+        "conditions: Contact user@example.com for scope.\n---\n\nA rule.\n"
+    )
+    shared = shared_dir / "good.md"
+    shared.write_text(frontmatter, encoding="utf-8")
+    malformed = shared_dir / "malformed.md"
+    malformed.write_text(
+        frontmatter.replace("languages: [Python]", "languages: 1")
+        .replace("Contact user@example.com for scope.", "[only, on, Fridays]"),
+        encoding="utf-8",
+    )
+    ordinary = shared_dir.parent / "ordinary.md"
+    ordinary.write_text(frontmatter, encoding="utf-8")
+    index = RetrievalIndexStore(root)
+    index.build(index.iter_vault_pages())
+    for page in (shared, malformed, ordinary):
+        page.unlink()
+
+    async def check() -> None:
+        async with Client(mcp) as client:
+            result = await client.call_tool("wiki_list", {"vault": "primary"})
+            listed = {item["identity"]: item for item in _tool_result_payload(result)["items"]}
+            item = listed["wiki/entities/shared-specs/good.md"]
+            assert item["applies_to"] == {"languages": ["Python"]}
+            assert "Contact" in item["conditions"] and "user@example.com" not in item["conditions"]
+            for name in ("wiki/entities/ordinary.md", "wiki/entities/shared-specs/malformed.md"):
+                assert "applies_to" not in listed[name] and "conditions" not in listed[name]
+            result = await client.call_tool("wiki_get", {"content_ref": item["content_ref"]})
+            fetched = _tool_result_payload(result)
+            assert fetched["ok"] is True
+            assert fetched["applies_to"] == item["applies_to"]
+            assert fetched["item"]["conditions"] == item["conditions"]
+            assert "body" not in fetched
+
+    anyio.run(check)
+
+
+def test_wiki_sync_specs_excludes_directories_from_preview_and_apply(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    registry, root = _registry(tmp_path)
+    monkeypatch.setattr(server_module, "CONFIG_REGISTRY", registry)
+    source = tmp_path / "project/.trellis/spec"
+    target = root / "wiki/projects/demo/specs"
+    for relative, text in (
+        ("frontend/template.md", "# Template\n"),
+        ("frontend-tools/quality.md", "# Tooling\n"),
+        ("backend/quality.md", "# Backend rule\n"),
+    ):
+        page = source / relative
+        page.parent.mkdir(parents=True, exist_ok=True)
+        page.write_text(text, encoding="utf-8")
+
+    kept = target / "frontend/kept.md"
+    kept.parent.mkdir(parents=True)
+    kept.write_text("# Retain this\n", encoding="utf-8")
+    retired = target / "retired.md"
+    retired.write_text("# Retired\n", encoding="utf-8")
+
+    async def check() -> None:
+        arguments = {"vault": "primary", "source_root": str(source), "project": "demo"}
+        async with Client(mcp) as client:
+            async def sync(**kwargs):
+                result = await client.call_tool("wiki_sync_specs", {**arguments, **kwargs})
+                return _tool_result_payload(result)
+
+            invalid = await sync(exclude_paths=["../frontend"])
+            assert invalid["code"] == "invalid_exclude_paths"
+            preview = await sync(exclude_paths=["frontend/", "frontend"])
+            assert preview["ok"] is True
+            assert preview["exclude_paths"] == ["frontend/"]
+            assert {(item["relative"], item["action"]) for item in preview["entries"]} == {
+                ("frontend-tools/quality.md", "create"), ("backend/quality.md", "create"), ("retired.md", "delete"),
+            }
+            (source / "frontend/template.md").write_text("# Outside plan\n", encoding="utf-8")
+            kept.write_text("# New target outside plan\n", encoding="utf-8")
+            kept_mtime = kept.stat().st_mtime_ns
+            apply_args = {"action": "apply", "plan_id": preview["plan_id"]}
+            overridden = await sync(**apply_args, exclude_paths=[])
+            assert overridden["code"] == "exclude_paths_preview_only"
+            managed = source / "backend/quality.md"
+            managed.write_text("# Changed managed page\n", encoding="utf-8")
+            assert (await sync(**apply_args))["code"] == "source_changed"
+            assert retired.is_file()
+            managed.write_text("# Backend rule\n", encoding="utf-8")
+
+            applied = await sync(**apply_args)
+            assert applied["ok"] is True and applied["writes"] == 3
+            assert kept.read_text(encoding="utf-8") == "# New target outside plan\n"
+            assert kept.stat().st_mtime_ns == kept_mtime
+            assert not (target / "frontend/template.md").exists()
+            assert not retired.exists()
+            assert (target / "frontend-tools/quality.md").is_file()
+            assert (target / "backend/quality.md").is_file()
+
+    anyio.run(check)

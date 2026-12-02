@@ -20,8 +20,9 @@ from wiki.content_reference import (
     StoreScope,
     content_kind_for_identity,
 )
+from wiki.spec_reuse import SpecReuseError, normalize_shared_spec_applies_to
 from wiki.wiki_io import split_frontmatter
-from wiki.wiki_paths import filesystem_path
+from wiki.wiki_paths import SHARED_SPEC_DIR, filesystem_path
 
 DEFAULT_CATALOG_PAGE_SIZE = 20
 MAX_CATALOG_PAGE_SIZE = 100
@@ -60,9 +61,11 @@ class CatalogItem:
     session_id: str
     occurred_at: str
     body_available: bool
+    applies_to: dict[str, list[str]] | None = None
+    conditions: str | None = None
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        item: dict[str, object] = {
             "content_ref": self.content_ref,
             "page_ref": self.page_ref,
             "identity": self.identity,
@@ -85,6 +88,11 @@ class CatalogItem:
             "occurred_at": self.occurred_at,
             "body_available": self.body_available,
         }
+        if self.applies_to is not None:
+            item["applies_to"] = self.applies_to
+        if self.conditions is not None:
+            item["conditions"] = self.conditions
+        return item
 
 
 def _safe_tags(frontmatter: object) -> tuple[str, ...]:
@@ -368,7 +376,25 @@ class ContentCatalogService:
             raise ContentCatalogError("invalid_content_ref", "catalog contains an unsafe identity") from exc
         kind = _kind_for(canonical)
         ref = ContentRefV1(self.logical_vault, scope, kind, canonical).encode()
-        frontmatter = row.get("frontmatter") if isinstance(row.get("frontmatter"), dict) else {}
+        frontmatter = row.get("frontmatter")
+        page_type = str(row.get("page_type") or "")
+        applies_to = None
+        conditions = None
+        if (
+            scope == "active"
+            and page_type == "entity"
+            and Path(canonical).parent == SHARED_SPEC_DIR
+            and isinstance(frontmatter, dict)
+        ):
+            applicability = frontmatter.get("applies_to")
+            if applicability is not None:
+                try:
+                    applies_to = normalize_shared_spec_applies_to(applicability)
+                except SpecReuseError:
+                    pass
+            condition = frontmatter.get("conditions")
+            if isinstance(condition, str):
+                conditions = condition
         return CatalogItem(
             content_ref=ref,
             page_ref=ref,
@@ -376,7 +402,7 @@ class ContentCatalogService:
             scope=scope,
             kind=kind,
             title=str(row.get("title") or ""),
-            page_type=str(row.get("page_type") or ""),
+            page_type=page_type,
             summary=str(row.get("summary") or ""),
             project=str(row.get("project") or ""),
             tags=_safe_tags(frontmatter),
@@ -391,6 +417,8 @@ class ContentCatalogService:
             session_id=str(row.get("session_id") or ""),
             occurred_at=str(row.get("occurred_at") or ""),
             body_available=kind == "page",
+            applies_to=applies_to,
+            conditions=conditions,
         )
 
     def _trusted_target(self, ref: ContentRefV1) -> tuple[Path, object | None]:

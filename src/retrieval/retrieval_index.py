@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import stat
 import tempfile
 from collections.abc import Mapping
 from contextlib import contextmanager
@@ -20,7 +21,7 @@ from pathlib import Path
 from typing import Any, Iterable, Literal
 
 from common.content_redaction import REDACTION_POLICY_VERSION
-from common.privacy_policy import PrivacyPolicy, project_public_value
+from common.privacy_policy import LocatorError, PrivacyPolicy, normalize_vault_relative, project_public_value
 from retrieval.graph_edges import (
     GRAPH_EDGE_KINDS,
     PageLink,
@@ -113,18 +114,67 @@ class RetrievalIndexStore:
         if not self.path.is_relative_to(self.root):
             raise RetrievalIndexError("invalid_index_path", "retrieval store must remain inside the vault")
 
-    def status(self) -> dict[str, object]:
+    def status(self, *, verify_content: bool = False) -> dict[str, object]:
         if not self.path.exists():
             return {"ok": False, "state": "missing", "code": "index_missing", "scope": self.scope}
         try:
             with self._connection(readonly=True) as connection:
+                if verify_content:
+                    connection.execute("BEGIN")
                 meta = dict(connection.execute("SELECT key, value FROM meta"))
                 if int(meta.get("schema_version", "0")) != RETRIEVAL_SCHEMA_VERSION:
                     raise RetrievalIndexError("index_incompatible", "retrieval schema version differs")
-                return {"ok": True, "state": meta.get("state", "fresh"), "code": "ready", "scope": self.scope, "page_count": connection.execute("SELECT count(*) FROM pages").fetchone()[0], "passage_count": connection.execute("SELECT count(*) FROM passages").fetchone()[0], "fingerprint": meta.get("fingerprint", ""), "schema_version": RETRIEVAL_SCHEMA_VERSION}
+                status: dict[str, object] = {
+                    "ok": True,
+                    "state": meta.get("state", "fresh"),
+                    "code": "ready",
+                    "scope": self.scope,
+                    "page_count": connection.execute("SELECT count(*) FROM pages").fetchone()[0],
+                    "passage_count": connection.execute("SELECT count(*) FROM passages").fetchone()[0],
+                    "fingerprint": meta.get("fingerprint", ""),
+                    "schema_version": RETRIEVAL_SCHEMA_VERSION,
+                }
+                rows = connection.execute("SELECT path, redacted_content_hash FROM pages").fetchall() if verify_content else None
         except (sqlite3.Error, RetrievalIndexError) as exc:
             code = exc.code if isinstance(exc, RetrievalIndexError) else "index_corrupt"
             return {"ok": False, "state": "incompatible", "code": code, "scope": self.scope, "error": str(exc)}
+
+        if rows is not None:
+            status["content_consistency"] = self._verify_indexed_content(rows)
+        return status
+
+    def _verify_indexed_content(self, rows: list[tuple[str, str]]) -> dict[str, object]:
+        root = filesystem_path(self.root)
+        checked = mismatches = missing = unreadable = 0
+        for relative, indexed_hash in rows:
+            try:
+                candidate = root / normalize_vault_relative(relative)
+                target = filesystem_path(candidate)
+                if candidate.is_symlink() or not target.is_relative_to(root) or not stat.S_ISREG(target.stat().st_mode):
+                    unreadable += 1
+                    continue
+                page = page_from_file(root, target, scope=self.scope)
+                if page is None:
+                    unreadable += 1
+                    continue
+            except (FileNotFoundError, NotADirectoryError):
+                missing += 1
+                continue
+            except (LocatorError, OSError, RuntimeError):
+                unreadable += 1
+                continue
+            checked += 1
+            mismatches += page.redacted_content_hash != indexed_hash
+
+        return {
+            "state": "drift" if mismatches or missing else "incomplete" if unreadable else "verified",
+            "scope": self.scope,
+            "indexed_count": len(rows),
+            "checked_count": checked,
+            "mismatch_count": mismatches,
+            "missing_count": missing,
+            "unreadable_count": unreadable,
+        }
 
     def build(self, pages: Iterable[IndexedPage]) -> dict[str, object]:
         """Stage a full build and only replace the existing DB after validation."""

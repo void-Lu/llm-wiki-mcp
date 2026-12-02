@@ -10,6 +10,7 @@ import re
 from pathlib import Path
 from uuid import uuid4
 
+from common.privacy_policy import LocatorError, normalize_vault_relative
 from wiki.atomic_file import AtomicFileError, atomic_write_text, sha256_file
 from wiki.page_mutation import DELETED_PAGE_HASH, PageMutationCoordinator
 from wiki.page_policy import stamp_page_policy
@@ -17,6 +18,7 @@ from wiki.duplicate_titles import new_title_surfaces, surface_duplicate_warnings
 from wiki.wiki_io import render_page, split_frontmatter, strip_leading_h1
 from wiki.wiki_paths import (
     ADMIN_PLANS_DIR,
+    SHARED_SPEC_DIR,
     WikiPathError,
     create_wiki_root,
     resolve_within_root,
@@ -26,7 +28,6 @@ from wiki.wiki_paths import (
 
 
 _SPEC_PREFIX = Path("wiki/projects")
-_SHARED_PREFIX = Path("wiki/entities/shared-specs")
 _APPLIES_TO_KEYS = frozenset({"languages", "platforms", "frameworks"})
 _PLAN_ID = re.compile(r"^[0-9a-f]{32}$")
 
@@ -117,22 +118,44 @@ def _origin_fingerprints(root: Path, origins: list[Mapping[str, str]]) -> dict[s
     return fingerprints
 
 
-def _safe_tree(root: Path, label: str) -> dict[str, str]:
+def _normalize_exclude_paths(value: object) -> list[str]:
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(prefix, str) for prefix in value):
+        raise SpecReuseError("invalid_exclude_paths")
+
+    normalized: set[str] = set()
+    try:
+        for prefix in value:
+            relative = normalize_vault_relative(prefix.replace("\\", "/").removesuffix("/"))
+            for part in relative.split("/"):
+                safe_segment(part)
+            normalized.add(f"{relative}/")
+    except (LocatorError, WikiPathError) as exc:
+        raise SpecReuseError("invalid_exclude_paths") from exc
+    return sorted(normalized)
+
+
+def _safe_tree(root: Path, label: str, exclude_paths: list[str]) -> dict[str, str]:
     if not root.exists():
         return {}
     if root.is_symlink() or not root.is_dir():
         raise SpecReuseError(f"{label}_tree_invalid")
     result: dict[str, str] = {}
+    excluded = tuple(Path(prefix) for prefix in exclude_paths)
     for path in sorted(root.rglob("*"), key=lambda item: item.as_posix().casefold()):
+        relative_path = path.relative_to(root)
+        if any(relative_path.parent.is_relative_to(prefix) for prefix in excluded):
+            continue
         if path.is_symlink():
             raise SpecReuseError(f"{label}_symlink")
         if not path.is_file():
             continue
-        relative = path.relative_to(root).as_posix()
-        if Path(relative).suffix.casefold() != ".md":
+        relative = relative_path.as_posix()
+        if relative_path.suffix.casefold() != ".md":
             raise SpecReuseError(f"{label}_file_invalid")
         try:
-            for part in Path(relative).parts:
+            for part in relative_path.parts:
                 safe_segment(part)
             _utf8_text(path, code=f"{label}_not_utf8")
             result[relative] = sha256_file(path)
@@ -170,8 +193,7 @@ def _page_path(root: Path, value: object) -> tuple[str, Path]:
 
 def _shared_page(root: Path, value: object) -> tuple[str, Path]:
     relative, target = _page_path(root, value)
-    parts = Path(relative).parts
-    if len(parts) != 4 or Path(*parts[:3]) != _SHARED_PREFIX:
+    if Path(relative).parent != SHARED_SPEC_DIR:
         raise SpecReuseError("shared_spec_path_required")
     return relative, target
 
@@ -193,7 +215,7 @@ def _plan_response(store: SpecPlanStore, plan: Mapping[str, object], summary: Ma
         "summary": dict(summary),
         "entries": [dict(entry) for entry in entries],
     }
-    for key in ("source_fingerprint", "target_fingerprint", "current_hash", "desired_hash", "origin_hashes"):
+    for key in ("source_fingerprint", "target_fingerprint", "exclude_paths", "current_hash", "desired_hash", "origin_hashes"):
         if key in plan:
             response[key] = plan[key]
     return response
@@ -263,15 +285,18 @@ class SpecMirrorService:
         self.root = Path(vault_root).expanduser().resolve()
         self.store = SpecPlanStore(self.root, kind="spec_mirror", prefix="spec-mirror-")
 
-    def plan(self, source_root: str | Path, project: str) -> dict[str, object]:
+    def plan(
+        self, source_root: str | Path, project: str, *, exclude_paths: list[str] | None = None
+    ) -> dict[str, object]:
+        excluded = _normalize_exclude_paths(exclude_paths)
         project_name = _safe_project(project)
         source = Path(source_root).expanduser().resolve()
         if not source.is_dir() or source.is_symlink():
             return {"ok": False, "code": "source_tree_invalid"}
-        source_files = _safe_tree(source, "source")
+        source_files = _safe_tree(source, "source", excluded)
         target_relative = Path("wiki/projects") / project_name / "specs"
         target = resolve_within_root(self.root, target_relative)
-        target_files = _safe_tree(target, "target")
+        target_files = _safe_tree(target, "target", excluded)
         entries: list[dict[str, object]] = []
         for relative in sorted(set(source_files) | set(target_files), key=str.casefold):
             source_hash = source_files.get(relative)
@@ -295,6 +320,7 @@ class SpecMirrorService:
                 "source_root": str(source),
                 "project": project_name,
                 "target_relative": target_relative.as_posix(),
+                "exclude_paths": excluded,
                 "source_files": source_files,
                 "target_files": target_files,
                 "source_fingerprint": _fingerprint(source_files),
@@ -315,10 +341,11 @@ class SpecMirrorService:
         source = Path(str(plan["source_root"])).expanduser().resolve()
         target = resolve_within_root(self.root, Path(str(plan["target_relative"])))
         try:
-            source_files = _safe_tree(source, "source")
+            excluded = _normalize_exclude_paths(plan.get("exclude_paths"))
+            source_files = _safe_tree(source, "source", excluded)
             if _fingerprint(source_files) != plan.get("source_fingerprint"):
                 return {"ok": False, "code": "source_changed", "plan_id": plan_id, "writes": 0}
-            target_files = _safe_tree(target, "target")
+            target_files = _safe_tree(target, "target", excluded)
         except SpecReuseError as exc:
             return {"ok": False, "code": exc.code, "plan_id": plan_id, "writes": 0}
         planned_source = {str(key): str(value) for key, value in dict(plan.get("source_files", {})).items()}
@@ -401,7 +428,7 @@ class SpecMirrorService:
         return {"ok": True, "plan_id": plan_id, "discarded": True}
 
 
-def _normalize_applies_to(value: object) -> dict[str, list[str]]:
+def normalize_shared_spec_applies_to(value: object) -> dict[str, list[str]]:
     if value is None:
         return {}
     if not isinstance(value, Mapping) or set(value) - _APPLIES_TO_KEYS:
@@ -476,7 +503,7 @@ class SharedSpecService:
                 "type": "entity",
                 "domain": "shared-specs",
                 "title": title.strip(),
-                "applies_to": _normalize_applies_to(applies_to),
+                "applies_to": normalize_shared_spec_applies_to(applies_to),
                 "conditions": conditions.strip() if isinstance(conditions, str) else "",
                 "derived_from": origins,
                 "tags": ["shared-spec"],
