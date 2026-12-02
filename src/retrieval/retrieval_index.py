@@ -851,7 +851,7 @@ def page_from_file(root: Path, path: Path, *, scope: StoreScope) -> IndexedPage 
     elif is_raw:
         parts = rel.split("/")
         # Vendor file trees (raw/sources/file/...) are shared docs — do not
-        # treat the next path segment (e.g. "NetSuite Help Docs") as project.
+        # treat the next path segment (e.g. "Vendor Help Docs") as project.
         # Ingest snapshots keep raw/sources/<type>/<project>/... inference.
         if len(parts) >= 5 and parts[2].casefold() != "file":
             frontmatter.setdefault("project", parts[3])
@@ -892,7 +892,7 @@ def eligible_path(relative_path: str, *, scope: StoreScope) -> bool:
     name = Path(path).name.casefold()
     if name in {"index.md", "overview.md", "log.md"}:
         return False
-    return any(path.startswith(prefix) for prefix in ("wiki/concepts/", "wiki/entities/", "wiki/projects/"))
+    return any(path.startswith(prefix) for prefix in ("wiki/concepts/", "wiki/entities/", "wiki/projects/", "wiki/memories/"))
 
 
 def is_raw_auxiliary_path(relative_path: str) -> bool:

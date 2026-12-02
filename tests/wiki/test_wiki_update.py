@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 from hashlib import sha256
 
 import pytest
@@ -36,7 +38,7 @@ def test_dependency_stage_projection_preserves_formal_response_shapes() -> None:
     }
 
 
-def test_preview_apply_cas_and_generated_becomes_manual(tmp_path) -> None:
+def test_preview_apply_cas_strips_retired_ownership_fields(tmp_path) -> None:
     page = tmp_path / "wiki/concepts/general/a.md"
     page.parent.mkdir(parents=True)
     source = tmp_path / "raw/sources/a.md"
@@ -56,7 +58,8 @@ def test_preview_apply_cas_and_generated_becomes_manual(tmp_path) -> None:
     assert result["ok"]
     assert result["dependency_projection"] == {"ok": True, "state": "ready"}
     written_frontmatter = yaml.safe_load(page.read_text(encoding="utf-8").split("---", 2)[1])
-    assert written_frontmatter["maintenance"] == "manual"
+    assert "maintenance" not in written_frontmatter
+    assert "generated" not in written_frontmatter
     assert written_frontmatter["source_hashes"] == {"raw/sources/a.md": sha256(b"raw evidence").hexdigest()}
     assert written_frontmatter["provenance_unverified"] is False
     assert written_frontmatter["freshness"] == "fresh"
@@ -339,10 +342,10 @@ def test_preview_and_apply_with_custom_heading(tmp_path) -> None:
 
 
 def test_schema_text_describes_the_locked_fields_and_replace_semantics_the_code_uses() -> None:
-    from wiki.wiki_paths import DEFAULT_SCHEMA_TEXT
     from wiki.wiki_update import LOCKED_FIELDS
 
-    rule = next(line for line in DEFAULT_SCHEMA_TEXT.splitlines() if line.startswith("3. 受控更新"))
+    schema = (Path(__file__).parents[2] / "docs" / "schemas" / "common.md").read_text(encoding="utf-8")
+    rule = next(line for line in schema.splitlines() if line.startswith("3. 受控更新"))
     locked_part = rule.split("锁定字段不可改值：", 1)[1].split("（", 1)[0]
     assert {item.strip("`") for item in locked_part.split("、")} == LOCKED_FIELDS
     assert "title" not in LOCKED_FIELDS

@@ -16,7 +16,7 @@ from wiki.wikilink_validator import auto_normalize_wikilinks, validate_wikilinks
 from wiki.reference_section import build_reference_section, skipped_warnings
 from wiki.source_provenance import ResolvedRawSource, SourceProvenanceError, SourceProvenanceResolver, source_hash_map
 
-NOTE_TYPES = {"spec", "plan", "troubleshooting", "researches", "knowledge", "entity", "chat"}
+NOTE_TYPES = {"spec", "plan", "troubleshooting", "researches", "knowledge", "entity", "memory", "chat"}
 PROJECT_NOTE_TYPES = {"spec", "plan", "troubleshooting", "researches"}
 DOMAINS = {"common-errors", "integration-patterns"}
 MAX_ALIASES = 20
@@ -166,7 +166,6 @@ def _frontmatter(
 ) -> dict[str, Any]:
     data: dict[str, Any] = {
         "type": note_type,
-        "generated": False,
         "project": project or "",
         "author": "copilot",
         "updated_at": date.today().isoformat(),
@@ -185,6 +184,8 @@ def _frontmatter(
         data.update({"topic": title, "domain": domain or "", "related_objects": related_objects or []})
         if related_script_types is not None:
             data["related_script_types"] = related_script_types
+    elif note_type == "memory":
+        data.pop("project", None)
     return data
 
 
@@ -299,6 +300,12 @@ def save_obsidian_note(
         else:
             relative_path = Path("wiki") / "projects" / project_value / "researches" / name
         project = project_value
+    elif note_type == "memory":
+        if project:
+            return _error("memory_project_not_allowed", "memory notes do not accept project")
+        if domain:
+            return _error("memory_domain_not_allowed", "memory notes do not accept domain")
+        relative_path = Path("wiki") / "memories" / name
     else:
         if project:
             return _error("knowledge_project_not_allowed", "knowledge and entity notes do not accept project")

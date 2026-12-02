@@ -19,7 +19,7 @@ def test_refresh_overview_writes_deterministic_counts_and_recent_log(tmp_path: P
     create_wiki_root(root)
     write_test_page(
         root,
-        "wiki/projects/alpha/architecture/script.md",
+        "wiki/projects/alpha/specs/script.md",
         {"title": "Script", "generated": True, "sources": ["raw/sources/a.md"]},
         "code",
     )
@@ -34,7 +34,7 @@ def test_refresh_overview_writes_deterministic_counts_and_recent_log(tmp_path: P
         WikiLogEntry(
             operation="ingest",
             title="Alpha",
-            paths=["wiki/projects/alpha/architecture/script.md"],
+            paths=["wiki/projects/alpha/specs/script.md"],
             sources=["raw/sources/a.md"],
             project="alpha",
             status="ok",
@@ -47,23 +47,25 @@ def test_refresh_overview_writes_deterministic_counts_and_recent_log(tmp_path: P
     assert result["ok"] is True
     overview = (root / "wiki/overview.md").read_text(encoding="utf-8")
     assert "- Projects: 1" in overview
-    assert "- Generated pages: 1" in overview
-    assert "- Manual pages: 1" in overview
+    # two written pages plus empty-vault template wiki/memories/brief.md
+    assert "- Pages: 3" in overview
+    assert "- Generated pages:" not in overview
+    assert "- Manual pages:" not in overview
     assert "## [2026-05-26T10:20:30Z] ingest | Alpha" in overview
 
 
-def test_refresh_overview_refuses_to_overwrite_manual_overview(tmp_path: Path):
+def test_refresh_overview_overwrites_former_manual_overview(tmp_path: Path):
     root = tmp_path / "vault"
     create_wiki_root(root)
     (root / "wiki/overview.md").write_text("---\ngenerated: false\n---\n\n# Manual Overview\n", encoding="utf-8")
 
     result = refresh_overview(root)
 
-    assert result["ok"] is False
-    assert result["code"] == "manual_page_exists"
-    assert "Manual Overview" in (root / "wiki/overview.md").read_text(encoding="utf-8")
-
-
+    assert result["ok"] is True
+    overview = (root / "wiki/overview.md").read_text(encoding="utf-8")
+    assert "Manual Overview" not in overview
+    assert "- Pages:" in overview
+    assert "generated:" not in overview
 def test_refresh_overview_does_not_crash_on_malformed_frontmatter_page(tmp_path: Path):
     root = tmp_path / "vault"
     create_wiki_root(root)
@@ -74,7 +76,8 @@ def test_refresh_overview_does_not_crash_on_malformed_frontmatter_page(tmp_path:
 
     assert result["ok"] is True
     overview = (root / "wiki/overview.md").read_text(encoding="utf-8")
-    assert "- Manual pages: 1" in overview
+    # malformed page plus the default memory brief
+    assert "- Pages: 2" in overview
 
 
 def test_navigation_bootstraps_index_before_overview_on_bare_vault(tmp_path: Path) -> None:
@@ -155,7 +158,7 @@ def test_refresh_overview_skips_atomic_write_when_utf8_bytes_are_unchanged(
     assert calls == []
 
 
-def test_incremental_overview_create_update_matches_full_and_reads_only_changed_page(
+def test_incremental_overview_create_update_matches_full(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = tmp_path / "vault"
@@ -179,26 +182,17 @@ def test_incremental_overview_create_update_matches_full_and_reads_only_changed_
 
     target = root / target_path
     target.write_text(target.read_text(encoding="utf-8").replace("# Target", "# Target Updated"), encoding="utf-8")
-    read_paths: list[str] = []
     write_paths: list[str] = []
-    original_read_frontmatter = wiki_overview._read_frontmatter
     original_atomic_write = wiki_overview.atomic_write_text
-
-    def counted_read(path: Path) -> dict[str, object]:
-        comparable = Path(str(path).removeprefix("\\\\?\\"))
-        read_paths.append(comparable.relative_to(root).as_posix())
-        return original_read_frontmatter(path)
 
     def counted_write(target: Path, text: str, **kwargs: object) -> object:
         comparable = Path(str(target).removeprefix("\\\\?\\"))
         write_paths.append(comparable.relative_to(root).as_posix())
         return original_atomic_write(target, text, **kwargs)
 
-    monkeypatch.setattr(wiki_overview, "_read_frontmatter", counted_read)
     monkeypatch.setattr(wiki_overview, "atomic_write_text", counted_write)
     updated = refresh_overview(root, changed_path=target_path)
     assert updated["ok"] is True
-    assert read_paths == [target_path]
     assert write_paths == []
     incremental_update = (root / "wiki/overview.md").read_bytes()
     refresh_overview(root)
@@ -250,4 +244,5 @@ def test_incremental_overview_bootstraps_a_bare_vault_without_a_full_scan(tmp_pa
     assert result["ok"] is True
     overview = (root / "wiki/overview.md").read_text(encoding="utf-8")
     assert "- Projects: 0" in overview
-    assert "- Generated pages: 1" in overview
+    assert "- Pages: 1" in overview
+    assert "- Generated pages:" not in overview

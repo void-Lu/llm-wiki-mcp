@@ -711,7 +711,9 @@ def _is_structural_page(path: Path) -> bool:
     if not _PAGED_NAVIGATION_PAGE_RE.match(path.name):
         return False
     frontmatter, _ = split_frontmatter(path.read_text(encoding="utf-8"))
-    return frontmatter.get("generated") is True and frontmatter.get("navigation") is True
+    return frontmatter.get("navigation") is True or (
+        frontmatter.get("generated") is True and frontmatter.get("type") in {"index", "log_archive"}
+    )
 
 
 def _wiki_candidate(path: Path, root: Path) -> QueryCandidate:

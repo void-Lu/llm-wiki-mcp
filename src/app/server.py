@@ -856,7 +856,7 @@ def wiki_query(question: str, scope: QueryScope = "auto", project: str | None = 
 
     ``filters`` accepts ``type`` (string), ``tags`` (list of strings), and
     ``path_prefix``/``pathPrefix`` (string, e.g.
-    ``"wiki/concepts/netsuite-script-types/"``) to restrict results to a
+    ``"wiki/concepts/script-types/"``) to restrict results to a
     directory. Raw query results are relevance hits, not catalog existence
     checks, and readable hits include canonical content_ref values for wiki_get.
 

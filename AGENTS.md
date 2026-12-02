@@ -24,7 +24,7 @@ Managed by Trellis. Edits outside this block are preserved; edits inside may be 
 
 ### Issue tracker
 
-Issues are tracked as GitHub issues in `void-Lu/netsuite-llm-wiki-mcp`. See `docs/agents/issue-tracker.md`.
+Issues are tracked as GitHub issues in `void-Lu/llm-wiki-mcp`. See `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 

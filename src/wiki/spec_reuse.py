@@ -474,7 +474,6 @@ class SharedSpecService:
             origin_hashes = _origin_fingerprints(self.root, origins)
             frontmatter: dict[str, object] = {
                 "type": "entity",
-                "generated": False,
                 "domain": "shared-specs",
                 "title": title.strip(),
                 "applies_to": _normalize_applies_to(applies_to),

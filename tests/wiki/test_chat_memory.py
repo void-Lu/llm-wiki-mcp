@@ -124,7 +124,7 @@ def test_chat_projection_failure_is_repairable_without_a_second_revision(tmp_pat
     assert (tmp_path / "wiki/log.md").read_text(encoding="utf-8").count(f"- operation_id: {failed['operation_id']}") == 1
 
 
-def test_new_chat_revision_marks_exact_session_dependents_by_maintenance_mode(tmp_path: Path) -> None:
+def test_new_chat_revision_marks_exact_session_dependents_stale(tmp_path: Path) -> None:
     service = ChatMemoryService(tmp_path)
     first = service.save(_transcript(), _metadata())
     first_path = tmp_path / first["path"]
@@ -150,8 +150,8 @@ def test_new_chat_revision_marks_exact_session_dependents_by_maintenance_mode(tm
     manual = KnowledgeDependencies.read_page_projection(tmp_path, "wiki/concepts/manual.md")
     assert generated["freshness"] == "stale"
     assert generated["lifecycle"] == "stale"
-    assert manual["freshness"] == "review_required"
-    assert manual["lifecycle"] == "review_required"
+    assert manual["freshness"] == "stale"
+    assert manual["lifecycle"] == "stale"
 
 
 def test_chat_history_is_queryable_but_knowledge_scope_excludes_it(tmp_path: Path) -> None:

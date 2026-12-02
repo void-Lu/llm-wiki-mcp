@@ -33,6 +33,7 @@ EXPECTED_DIRS = [
     "wiki/projects",
     "wiki/concepts",
     "wiki/entities",
+    "wiki/memories",
     "archives/bundles",
     ".llm-wiki/ingest-cache",
     ".llm-wiki/graph-index",
@@ -42,12 +43,13 @@ EXPECTED_DIRS = [
 
 EXPECTED_FILES = [
     "purpose.md",
-    "schema.md",
     "wiki/index.md",
     "wiki/log.md",
     "wiki/overview.md",
     "wiki/concepts/index.md",
     "wiki/entities/index.md",
+    "wiki/memories/index.md",
+    "wiki/memories/brief.md",
     "archives/log.md",
 ]
 
@@ -203,23 +205,31 @@ def test_llm_wiki_path_literals_have_one_source_owner() -> None:
     assert offenders == []
 
 
-def test_create_wiki_root_writes_actionable_schema_template(tmp_path: Path):
+def test_create_wiki_root_does_not_write_schema_specification_docs(tmp_path: Path):
     root = tmp_path / "vault"
 
     create_wiki_root(root)
 
-    schema = (root / "schema.md").read_text(encoding="utf-8")
-    assert "LLM Wiki 维护原则" in schema
-    assert "raw/sources/" in schema
-    assert "wiki_ingest" in schema
-    assert "wiki_update" in schema
-    assert "wiki_archive" in schema
-    assert "wiki/projects/<project>/specs/" in schema
-    assert "wiki/projects/<project>/plans/" in schema
-    assert "wiki/index.md" in schema
-    assert "archives/bundles/<yyyy>/<mm>/<archive-id>/" in schema
-    assert "wiki/archives/" not in schema
-    assert "generated: false" in schema
+    assert not (root / "schema.md").exists()
+    assert not (root / "docs").exists()
+    brief = (root / "wiki/memories/brief.md").read_text(encoding="utf-8")
+    assert "type: memory" in brief
+    assert "Core / 简报" in brief
+    assert "偏好" in brief
+    assert "硬性约束" in brief
+
+
+def test_plugin_repo_owns_schema_specifications() -> None:
+    schemas = Path(__file__).parents[2] / "docs" / "schemas"
+    common = (schemas / "common.md").read_text(encoding="utf-8")
+    assert "LLM Wiki" in common or "核心字段" in common
+    assert "raw/sources/" in common
+    assert "wiki_update" in common
+    assert "wiki/projects/<project>/{specs,plans,troubleshooting,researches}/" in common
+    assert "wiki/memories/" in common
+    assert "architecture" not in common.lower() or "已退役" in (schemas / "README.md").read_text(encoding="utf-8")
+    for name in ("spec.md", "plan.md", "troubleshooting.md", "researches.md", "knowledge.md", "entity.md", "memory.md", "project_index.md", "common.md", "README.md"):
+        assert (schemas / name).is_file(), name
 
 
 @pytest.mark.parametrize(
@@ -284,6 +294,20 @@ def test_validate_wiki_page_path_navigation_index_policy_has_both_outcomes() -> 
     assert raised.value.code == "navigation_index_forbidden"
     assert validate_wiki_page_path("wiki/concepts/index.md", allow_navigation_index=True) == Path("wiki/concepts/index.md")
     assert validate_wiki_page_path("wiki/concepts/general/page.md") == Path("wiki/concepts/general/page.md")
+    assert validate_wiki_page_path("wiki/memories/index.md", allow_navigation_index=True) == Path("wiki/memories/index.md")
+    assert validate_wiki_page_path("wiki/memories/brief.md") == Path("wiki/memories/brief.md")
+    with pytest.raises(WikiPathError) as memories_index:
+        validate_wiki_page_path("wiki/memories/index.md", allow_navigation_index=False)
+    assert memories_index.value.code == "navigation_index_forbidden"
+    with pytest.raises(WikiPathError) as architecture:
+        validate_wiki_page_path("wiki/projects/alpha/architecture/script.md")
+    assert architecture.value.code == "invalid_wiki_path"
+    with pytest.raises(WikiPathError) as pipelines:
+        validate_wiki_page_path("wiki/projects/alpha/pipelines/flow.md")
+    assert pipelines.value.code == "invalid_wiki_path"
+    assert validate_wiki_page_path("wiki/projects/alpha/specs/script.md") == Path("wiki/projects/alpha/specs/script.md")
+    assert validate_wiki_page_path("wiki/projects/alpha/plans/rollout.md") == Path("wiki/projects/alpha/plans/rollout.md")
+    assert validate_wiki_page_path("wiki/projects/alpha/researches/notes.md") == Path("wiki/projects/alpha/researches/notes.md")
 
 
 @pytest.mark.parametrize(

@@ -18,11 +18,11 @@ def test_timing_queries_fixture_has_five_frozen_queries() -> None:
     assert len(queries) == 5
     ids = [q["id"] for q in queries]
     assert ids == [
-        "codingwork-0015",
-        "codingwork-0001",
-        "codingwork-0004",
-        "codingwork-0027",
-        "codingwork-0020",
+        "wiki-query-gold-0015",
+        "wiki-query-gold-0001",
+        "wiki-query-gold-0004",
+        "wiki-query-gold-0027",
+        "wiki-query-gold-0020",
     ]
     for q in queries:
         assert isinstance(q["query"], str) and q["query"].strip()

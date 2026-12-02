@@ -40,16 +40,16 @@ Python 3.11+，`src/` layout，运行依赖只有 `mcp` 和 `PyYAML`，dev 依�
 - 跨平台配置/数据目录在 [platform_paths.py](src/runtime/platform_paths.py)，测试通过 [tests/conftest.py](tests/conftest.py) 自动隔离这些环境变量。
 - Wiki 目录创建、path segment 校验、slug 规则、路径错误翻译表与物理逃逸校验由 [wiki_paths.py](src/wiki/wiki_paths.py) 单一持有，核心入口为 `safe_segment`/`slug`/`translate_path_error`/`resolve_within_root`。外部 Obsidian root 的固定目录清单由 [wiki_paths.py](src/wiki/wiki_paths.py) 单一持有；`note_writer` 通过 `lowercase=False`、`fallback=""`、`ascii_punctuation=True` 的显式参数保持旧人工笔记文件名兼容；现有文件不自动迁移。
 - `raw/sources/` 是来源事实层；`wiki_ingest` 只复制明确文件并同步检索投影。`wiki/` 是可读 Markdown 层；活动 Wiki 只接受具体 raw 文件的 `sources` 与 `source_hashes` 溯源。
-- Markdown/frontmatter 读写、页面脱敏与 `redacted_count` 单一计算点在 [wiki_io.py](src/wiki/wiki_io.py) 的 `prepare_wiki_page`；生成页只能覆盖 `generated: true` 页面，默认人工页保护语义保持不变。`note_writer` 仅负责笔记路径、来源和正文结构，必要时只为默认文件名做标题预检，随后消费 prepared 结果，不再自行计算脱敏计数。
+- Markdown/frontmatter 读写、页面脱敏与 `redacted_count` 单一计算点在 [wiki_io.py](src/wiki/wiki_io.py) 的 `prepare_wiki_page`；读写会剥离已退役的 `generated` 以及伴随的 `maintenance: auto|manual`。`wiki/` 完全由 AI 维护，授权后的工具可以覆盖已有 wiki 页面；人工只引入 raw 文档，不手改 wiki 知识。`note_writer` 仅负责笔记路径、来源和正文结构，必要时只为默认文件名做标题预检，随后消费 prepared 结果，不再自行计算脱敏计数。
 
 ### 写入与维护流水线
 
 - 单文件摄入在 [ingest_service.py](src/wiki/ingest_service.py)：`ingest_file` 只接受一个已存在文件，按字节复制到 `raw/sources/<source_type>/<project>/<source_name>/`，然后增量更新 RetrievalIndexStore。项目证据使用 `source_type=projects`；`file` 只用于非项目文件语料。`project` 已存在于 `wiki/projects/` 或 `raw/sources/projects/` 时，传入 `file` 也会改写入 `projects`。非 chat 且内容变化时只标记 KnowledgeDependencies 的 stale 页面；知识编译/generation 已停用（`generation: enabled: false`）。MCP 工具名为 `wiki_ingest`。
-- 人工笔记写入在 [note_writer.py](src/wiki/note_writer.py)：note 类型为 `spec`/`plan`/`troubleshooting`/`researches`（项目级，写入 `wiki/projects/<project>/` 对应子目录）和 `knowledge`（写入 `wiki/concepts/<domain>/`，不接受 `project`）。MCP 入口为 `wiki_write_note` 工具，server 层接受 `note_type`/`noteType` 等双参数兼容。
+- 人工笔记写入在 [note_writer.py](src/wiki/note_writer.py)：note 类型为 `spec`/`plan`/`troubleshooting`/`researches`（项目级，写入 `wiki/projects/<project>/{specs,plans,troubleshooting,researches}/`）、`knowledge`（写入 `wiki/concepts/<domain>/`，不接受 `project`）、`entity`（写入 `wiki/entities/`）和 `memory`（写入 `wiki/memories/`，不接受 `project`/`domain`）。MCP 入口为 `wiki_write_note` 工具，server 层接受 `note_type`/`noteType` 等双参数兼容。
 - 页面事实提交统一在 [page_mutation.py](src/wiki/page_mutation.py) 的 `PageMutationCoordinator`：CAS 原子写入后按 durable operation journal 执行 dependencies、retrieval、navigation、overview 和 audit log 投影；任一派生阶段失败都保留已提交页面并返回 `repair_pending`，由同一个 operation 走 `repair_page_operation` 恢复。
 - 正式知识页日志按职责分开：[wiki_log.py](src/wiki/wiki_log.py) 只负责条目渲染、脱敏、journal 去重和 operation index；[log_volume.py](src/wiki/log_volume.py) 独占 UTF-8 字节分卷、轮转、月度归档、`archives/log.md`、归档索引与逐文件原子写，`publish` 完成一次日志卷宗布局。
 - [projection_profile.py](src/wiki/projection_profile.py) 是“字节变更后要追哪些投影”的纯 registry，按 formal/chat、ingest、archive、provenance/privacy admin 登记有序阶段；它不持有执行器、journal 或 repair 状态。页面 mutation 由 [page_mutation_adapters.py](src/wiki/page_mutation_adapters.py) 的 `FormalPageAdapter`/`ChatSourceAdapter` 引用 formal/chat profile，并各自持有路径、请求键和投影入口策略；其他消费方仍把阶段名映射到自己的直接执行方法。
-- [page_policy.py](src/wiki/page_policy.py) 是 Wiki frontmatter 派生策略唯一 owner：`derive_page_policy`/`derive` 负责读侧 `freshness`/`maintenance`/`lifecycle`/`generated`/`replaced_by`，`stamp_page_policy`（`stamp` 短别名）负责写侧 `freshness`/`provenance_unverified`；stamp 只校验而不接管调用方的 `maintenance`/`replaced_by`。非法 `lifecycle` 统一归一为 `review_required`，调用方不重复实现。`KnowledgeDependencies.update_page(path, page_hash, sources, *, policy: PagePolicy)` 是依赖投影的内部边界，由存储层展开 SQL 列并保留 lifecycle、superseded/replaced_by 和 freshness 的 fail-closed 校验。
+- [page_policy.py](src/wiki/page_policy.py) 是 Wiki 派生策略唯一 owner：`derive_page_policy`/`derive` 负责读侧 `freshness`/`lifecycle`/`replaced_by`，并为内部 `knowledge_pages` 兼容列固定 `generated=True`、`maintenance="auto"`（这些值不再写入页面 frontmatter），`stamp_page_policy`（`stamp` 短别名）负责写侧 `freshness`/`provenance_unverified`；stamp 不再把 `maintenance` 写回页面。非法 `lifecycle` 统一归一为 `review_required`，调用方不重复实现。`KnowledgeDependencies.update_page(path, page_hash, sources, *, policy: PagePolicy)` 是依赖投影的内部边界，由存储层展开 SQL 列并保留 lifecycle、superseded/replaced_by 和 freshness 的 fail-closed 校验。
 - 故障注入由 [atomic_file.py](src/wiki/atomic_file.py) 的 `fault_context` 统一持有；原子写入、页面投影和归档状态转换从当前 contextvar 读取 barrier，生产签名不再穿透 `fault`/`fault_at`，嵌套 context 退出后必须恢复外层值，执行 registry 进入线程前复制调用方 context。
 - `wiki_write_note`、[wiki_update.py](src/wiki/wiki_update.py) 和 chat source 共用页面变更协调器。`wiki_update` 的 preview/apply 共用 incoming 准备纯函数，按 `REMOVED_FIELDS` → `sources` → reference section/ wikilink normalize/validate → active lifecycle 的顺序校验；因此非法 incoming 内容会在页面状态错误之前返回。`preview_update` 返回 hash、plan_id、locked fields、removed sources 和 diff；正文开头与标题不同的 H1 会被 `prepare_wiki_page` 丢弃，preview/apply 在 `warnings` 中返回 `title_heading_ignored`；`apply_update` 继续分别负责 hash/plan、锁定字段、来源 verify 后提交页面事实，再更新依赖、增量检索 projection 和导航/log。MCP 工具为 `wiki_update`。`wiki_write_note` 与 `apply_update` 成功后（以及 `preview_update` 基于 `_render_final` 的同一渲染结果）调用 [link_suggestions.py](src/wiki/link_suggestions.py) 生成可选的 `link_suggestions`（未链接提及，只读检索投影 `RetrievalIndexStore.link_targets()`，不改写页面、失败不影响写入）。`wiki_write_note` 的可选 `aliases` 由 `note_writer._aliases` 校验（去空白、脱敏、去重、去掉等于标题的项、数量/长度上限）后插入 frontmatter `title` 之后，空结果不写键。可选 `questions` 由 `note_writer._questions` 同样校验（不与标题比较，上限 20 × 300），插入 `aliases`（无则 `title`）之后，错误码 `invalid_questions`，chat 拒绝。新建页面时 `wiki_write_note`（标题与别名一起检查）、以及 `wiki_update`（`incoming_frontmatter` 改 `title`/`aliases`，只查 `new_title_surfaces` 新增项）和 shared spec upsert preview（新建/改名）另调用 [duplicate_titles.py](src/wiki/duplicate_titles.py) 返回可选的 `duplicate_warnings`（`ConceptRegistry.resolve(..., collect_evidence=False)` 精确/别名匹配 + bigram Jaccard ≥ 0.6 + 包含关系；每条带 `confidence` high/related，加词变体与项目页对 concept/knowledge 页为 related）。
 - [wiki_io.py](src/wiki/wiki_io.py) 的 `refresh_page_retrieval` 与 chat projection 只调用 RetrievalIndexStore 的单页 `update_page`；删除/改名使用对应增量操作。`refresh_navigation`/`refresh_overview` 在 page mutation 传入 `changed_path` 时只投影受影响的 project/domain/entity 导航范围和 overview 聚合，overview 增量按 `created` 提示区分创建与删除（删除提示 `created=False` 只重写概览页、不增减计数），archive 删除仍不进入 overview 增量；计数漂移继续由 `repair page-operation` 全量通道兜底。缺目录或结构异常稳定失败进入 `repair_pending`；repair page-operation 重放时对这类导航/概览结构缺口显式升级为无 hint 的全量重建，并将升级原因写入 operation journal；不传 hint 则保留全量重建行为。[wiki_index.py](src/wiki/wiki_index.py) 的 `rebuild_retrieval_index`/`refresh_indexes` 只用于显式初始化、CLI/admin 或兼容测试，普通 MCP 写入不得隐式全量建库。检索索引缺失或不兼容时返回 `rebuild_required` 和 `rebuild_retrieval_index` repair action。
@@ -108,10 +108,10 @@ Query V2 支持 `expansion_terms` 模糊词扩展和 `filters` 元数据过滤�
 
 ## 必守约定
 
-- CodeGraph 摄入已移除；真实 vault 中的旧 CodeGraph 页面/raw 目录已由用户完成迁移，退役清理命令已删除；未来项目级代码分析仍通过普通 architecture 笔记维护。
+- CodeGraph 摄入已移除；真实 vault 中的旧 CodeGraph 页面/raw 目录已由用户完成迁移，退役清理命令已删除；未来项目级代码分析改为写入 `specs/`、`plans/` 或 `researches/`，不再使用已退役的 `architecture/` 目录。
 - 旧 RAG 工具和旧人工笔记入口 `save_obsidian_note` 不应注册；人工笔记公开入口统一为 `wiki_write_note`。
 - `knowledge` 写入 `wiki/concepts/<domain>/`，禁止 `project`。
-- 项目目录固定为 `wiki/projects/<project>/{index.md,specs/,plans/,architecture/,troubleshooting/,researches/}`；`wiki_write_note` 只写 spec/plan/troubleshooting/researches，架构页由 `wiki_update` 维护。
+- 项目目录固定为 `wiki/projects/<project>/{index.md,specs/,plans/,troubleshooting/,researches/}`；`wiki_write_note` 只写这些项目类型以及 `knowledge`/`entity`/`memory`。已退役的 `architecture/`、`pipelines/` 不是标准写入目录。Frontmatter schema 见 `docs/schemas/`，不要在 vault 里维护 schema 说明书。
 - Windows 路径相关逻辑要覆盖非法字符、冒号 ADS、保留设备名、控制字符、尾随点/空格等边界。
 - 不要在代码、测试或文档中硬编码个人 Vault 路径、API key、token、邮箱、手机号等敏感信息；脱敏逻辑在 [redaction.py](src/common/redaction.py)。
 - 所有 MCP 工具写入文件统一使用 `encoding="utf-8"`（无 BOM）；读取 Obsidian 文件时可用 `utf-8-sig` 以兼容 BOM，但写入绝不产生 BOM。禁止使用 PowerShell `Set-Content` 默认编码（UTF-16 LE）修改项目文件。
@@ -130,7 +130,7 @@ Query V2 支持 `expansion_terms` 模糊词扩展和 `filters` 元数据过滤�
 
 ### Issue tracker
 
-Issues are tracked as GitHub issues in `void-Lu/netsuite-llm-wiki-mcp`. See `docs/agents/issue-tracker.md`.
+Issues are tracked as GitHub issues in `void-Lu/llm-wiki-mcp`. See `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 

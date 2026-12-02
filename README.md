@@ -88,7 +88,7 @@ server 按以下顺序解析 wiki 根目录（vault）：
 | 变量                    | 含义                                    | 示例（Windows）                                        |
 | ----------------------- | --------------------------------------- | ------------------------------------------------------ |
 | `LLM_WIKI_MCP_DIR`    | 本仓库（MCP server 安装目录）的绝对路径 | `c:\Users\<you>\VSCodeProjects\llm-wiki-mcp`         |
-| `LLM_WIKI_VAULT_ROOT` | Obsidian wiki vault 的绝对路径          | `c:\Users\<you>\Documents\Obsidian Vault\codingwork` |
+| `LLM_WIKI_VAULT_ROOT` | Obsidian wiki vault 的绝对路径          | `c:\Users\<you>\Documents\Obsidian Vault\llm-wiki-vault` |
 
 设好后再按各客户端方式引用变量：
 
@@ -257,7 +257,7 @@ env_vars = ["LLM_WIKI_MCP_DIR", "LLM_WIKI_VAULT_ROOT"]
 ```python
 wiki_query(
     question="如何自动化应付账款处理？",
-    vault="codingwork",
+    vault="llm-wiki-vault",
     scope="knowledge",
 )
 ```
@@ -285,7 +285,6 @@ Query V2 在完整回退、按页去重之后、公开结果和 context 投影�
 ```
 vault_root/
 ├── purpose.md
-├── schema.md
 ├── raw/
 │   ├── assets/
 │   └── sources/
@@ -298,26 +297,28 @@ vault_root/
 │   ├── log.md
 │   ├── overview.md
 │   ├── concepts/<domain>/
-│   ├── projects/
-│   │   └── <project>/
-│   │       ├── index.md
-│   │       ├── specs/
-│   │       ├── plans/
-│   │       ├── architecture/       # 项目级代码分析笔记目录，保留供后续使用
-│   │       ├── troubleshooting/
-│   │       └── researches/
 │   ├── entities/
-│   └── archives/
+│   ├── memories/
+│   │   ├── index.md
+│   │   └── brief.md              # Core / 简报（偏好、约束、在用项目、常踩的坑）
+│   └── projects/
+│       └── <project>/
+│           ├── index.md
+│           ├── specs/
+│           ├── plans/
+│           ├── troubleshooting/
+│           └── researches/
 ├── archives/
 │   ├── log.md
 │   ├── bundles/
 │   └── .staging/
 └── .llm-wiki/
     ├── ingest-cache/
-    ├── supersede-state.sqlite3
     ├── graph-index/
     └── relation-candidates/
 ```
+
+Frontmatter schema 规范维护在插件仓库的 [`docs/schemas/`](docs/schemas/)，不会写入 vault。
 
 ## LLM Wiki 工作流
 
@@ -325,7 +326,7 @@ vault_root/
 
 推荐循环：
 
-1. 用 CLI 注册 vault：`llm-wiki-mcp init --vault <name> --root <path> --default`。首次写入时 `create_wiki_root` 会自动补齐 `purpose.md`、`schema.md`、`raw/sources/`、`wiki/` 与归档目录。
+1. 用 CLI 注册 vault：`llm-wiki-mcp init --vault <name> --root <path> --default`。首次写入时 `create_wiki_root` 会自动补齐 `purpose.md`、`raw/sources/`、`wiki/`（含 `wiki/memories/`）与归档目录。Schema 规范见插件仓库 `docs/schemas/`。
 2. 摄入明确文件：项目证据用 `wiki_ingest(source_path=..., source_name=..., project=..., source_type="projects")`，落到 `raw/sources/projects/<project>/<source_name>/`。`source_type="file"` 只用于非项目文件语料（例如导入的帮助文档），落到 `raw/sources/file/<corpus>/...`。已登记的项目若仍传入 `file`，会被改写到 `projects`。同时同步 raw/检索索引；正式 Wiki 页面由后续显式笔记或更新操作维护。
 3. 用 `wiki_query` 查询已积累的知识，回答时引用 numbered context pack。
 4. 通过 `wiki_write_note`，把人工整理的 spec、plan、troubleshooting、researches 或 knowledge note 写回 `wiki/projects/<project>/specs/`、`wiki/projects/<project>/plans/`、`wiki/projects/<project>/troubleshooting/`、`wiki/projects/<project>/researches/` 或 `wiki/concepts/`。
@@ -419,7 +420,7 @@ uv run pytest tests/test_readme_global_mcp_docs.py -q
 同一入口覆盖回归 / 准 / 快 / 弱标签（弱标签仅 `HeuristicEvidenceJudge`，无外呼）：
 
 ```bash
-# 本地四轨（codingwork vault/dataset 缺省路径不存在时准轨 skipped，不假装达标）
+# 本地四轨（wiki-query-gold vault/dataset 缺省路径不存在时准轨 skipped，不假装达标）
 uv run llm-wiki-mcp bench --profile local --output-dir reports/bench/local
 
 # CI 两轨：pytest tests/retrieval + graph_v1 retrieval-eval + fixture 弱标签
@@ -434,9 +435,9 @@ uv run llm-wiki-mcp bench --profile ci --output-dir reports/bench/ci
 ### 约定
 
 - Python 3.11+，`src/` layout，最小依赖（`mcp` + `PyYAML`）
-- 生成页只能覆盖 frontmatter 中带 `generated: true` 的页面
-- 人工编写页面绝不静默覆盖
-- 所有写入都限制在 vault root 内；`wiki/concepts/` 和 `wiki/projects/` 下的路径遵循固定结构
+- `wiki/` 完全由 AI 维护；人工只引入新的 raw 文档，不手改 wiki 知识。Agent 写入仍须当前请求授权
+- 已移除 `generated` 字段，不再区分或保护所谓人工 wiki 页
+- 所有写入都限制在 vault root 内；`wiki/concepts/`、`wiki/projects/`、`wiki/entities/` 和 `wiki/memories/` 下的路径遵循固定结构
 - 敏感数据（手机号、邮箱、token）写入前会被脱敏
 - Windows 路径安全：非法字符、ADS 冒号、保留设备名、控制字符、尾随点/空格
 - 文件写入统一 `encoding="utf-8"`（无 BOM）；读取可用 `utf-8-sig` 兼容 Obsidian BOM 文件，但写入绝不产生 BOM

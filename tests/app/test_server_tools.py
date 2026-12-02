@@ -416,14 +416,14 @@ def test_query_passes_path_prefix_filter_to_pipeline(monkeypatch: pytest.MonkeyP
     result = wiki_query(
         question="UserEventType enum values",
         scope="raw",
-        filters={"path_prefix": "raw/sources/file/NetSuite Help Docs/"},
+        filters={"path_prefix": "raw/sources/file/Vendor Help Docs/"},
         vault_root=str(vault_root),
     )
 
     assert result["ok"] is True
     passed_filters = captured["filters"]
     assert isinstance(passed_filters, QueryFilters)
-    assert passed_filters.path_prefix == "raw/sources/file/NetSuite Help Docs/"
+    assert passed_filters.path_prefix == "raw/sources/file/Vendor Help Docs/"
 
 
 def test_query_normalizes_camel_case_path_prefix_and_rejects_conflicts(
@@ -446,14 +446,14 @@ def test_query_normalizes_camel_case_path_prefix_and_rejects_conflicts(
     result = wiki_query(
         question="serverWidget",
         scope="raw",
-        filters={"pathPrefix": "raw/sources/file/NetSuite Help Docs/"},
+        filters={"pathPrefix": "raw/sources/file/Vendor Help Docs/"},
         vault_root=str(vault_root),
     )
 
     assert result["ok"] is True
     passed_filters = captured["filters"]
     assert isinstance(passed_filters, QueryFilters)
-    assert passed_filters.path_prefix == "raw/sources/file/NetSuite Help Docs/"
+    assert passed_filters.path_prefix == "raw/sources/file/Vendor Help Docs/"
 
     conflict = wiki_query(
         question="serverWidget",
@@ -480,12 +480,12 @@ def test_list_normalizes_camel_case_path_prefix(monkeypatch: pytest.MonkeyPatch,
     monkeypatch.setattr("app.server.ContentCatalogService.list_items", fake_list)
 
     result = wiki_list(
-        filters={"pathPrefix": "raw/sources/file/NetSuite Help Docs/"},
+        filters={"pathPrefix": "raw/sources/file/Vendor Help Docs/"},
         vault_root=str(vault_root),
     )
 
     assert result["ok"] is True
-    assert captured["filters"] == {"path_prefix": "raw/sources/file/NetSuite Help Docs/"}
+    assert captured["filters"] == {"path_prefix": "raw/sources/file/Vendor Help Docs/"}
 
 
 def test_list_filter_alias_conflict_returns_public_error_envelope() -> None:
@@ -796,13 +796,13 @@ def test_wiki_get_keeps_environment_default_vault_resolution(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    root = tmp_path / "codingwork"
+    root = tmp_path / "acme-project"
     root.mkdir()
     registry = ConfigRegistry.from_file(tmp_path / "config.yaml")
     monkeypatch.setattr("app.server.CONFIG_REGISTRY", registry)
     monkeypatch.setenv(VAULT_ROOT_ENV, str(root))
 
-    reference = ContentRefV1("codingwork", "active", "page", "wiki/concepts/serverwidget.md").encode()
+    reference = ContentRefV1("acme-project", "active", "page", "wiki/concepts/serverwidget.md").encode()
     captured: dict[str, object] = {}
 
     def fake_get(self: object, content_ref: str, *, include_body: object, max_bytes: object, cursor: object) -> dict[str, object]:
@@ -814,7 +814,7 @@ def test_wiki_get_keeps_environment_default_vault_resolution(
     result = wiki_get(content_ref=reference)
 
     assert result["ok"] is True
-    assert captured["logical_vault"] == "codingwork"
+    assert captured["logical_vault"] == "acme-project"
 
 
 def test_wiki_get_requires_content_ref_or_camel_alias() -> None:

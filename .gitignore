@@ -29,8 +29,11 @@ docs/superpowers/
 docs/*
 !docs/adr/
 !docs/wiki-plugin-installation.md
+!docs/schemas/
+!docs/schemas/**
 /.vscode/mcp.json
 /.mcp.json
 .eval
 
 reports/bench/
+/.netsuite-mcp/logs/

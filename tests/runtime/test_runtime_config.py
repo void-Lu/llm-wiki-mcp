@@ -554,21 +554,21 @@ def test_rename_global_config_vault_preserves_settings_and_validates_conflicts(
     )
 
     _, old_name, old_root, new_root, renamed = rename_global_config_vault(
-        cfg, old_name=None, new_name="codingwork", rename_directory=True
+        cfg, old_name=None, new_name="acme-project", rename_directory=True
     )
     assert old_name == "llm-wiki-vault"
     assert old_root == vault.resolve()
-    assert new_root == (tmp_path / "vaults" / "codingwork").resolve()
+    assert new_root == (tmp_path / "vaults" / "acme-project").resolve()
     assert renamed is True
     assert not vault.exists()
     assert new_root.is_dir()
 
     reg = ConfigRegistry.from_file(cfg)
     resolved = reg.resolve_vault()
-    assert resolved.name == "codingwork"
+    assert resolved.name == "acme-project"
     assert resolved.root == new_root
     assert resolved.settings.telemetry.retention_days == 45
 
     with pytest.raises(RuntimeConfigError) as bad:
-        rename_global_config_vault(cfg, old_name="codingwork", new_name="../escape")
+        rename_global_config_vault(cfg, old_name="acme-project", new_name="../escape")
     assert bad.value.code == "invalid_config"

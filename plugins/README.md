@@ -9,7 +9,8 @@ and `shared-spec-vault` skill.
   wikilink retrieval; excludes optional `vector` / `sentence-transformers`
   dependencies)
 - `server/constraints.txt` — pinned runtime dependencies exported from `uv.lock`
-- `session_hook.py` — `SessionStart` workflow guidance hook
+- `session_hook.py` — `SessionStart` hook that injects the short digest in `session-guidance-digest.md`
+- `session-guidance.md` — full human-readable usage contract packaged with the plugin. In-scope hosts inject the short digest through SessionStart hooks; do not paste this file or an absolute path into host global prompts.
 - `skills/shared-spec-vault/` — explicit skill for shared spec vault maintenance
 
 ## Prerequisites

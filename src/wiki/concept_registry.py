@@ -118,4 +118,4 @@ class ConceptRegistry:
         return "review_required"
 
     def redirect_frontmatter(self, old_id: str, replacement: ConceptRecord) -> dict[str, Any]:
-        return {"type": "concept", "concept_id": old_id, "redirect_to": replacement.path, "replaced_by": replacement.concept_id, "aliases": [old_id], "generated": True, "maintenance": "auto", "lifecycle": "superseded"}
+        return {"type": "concept", "concept_id": old_id, "redirect_to": replacement.path, "replaced_by": replacement.concept_id, "aliases": [old_id], "lifecycle": "superseded"}

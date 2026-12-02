@@ -29,7 +29,7 @@ MCP_FILENAMES = {
     "dsh": "mcp.json",
 }
 MANIFEST_PATHS = {
-    "codex": Path("plugin.json"),
+    "codex": Path(".codex-plugin") / "plugin.json",
     "claude": Path(".claude-plugin") / "plugin.json",
     "copilot": Path("plugin.json"),
     "antigravity": Path("plugin.json"),
@@ -112,7 +112,7 @@ def fixture_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
     plugins = repo / "plugins"
     plugins.mkdir()
-    for name in ("session-guidance.md", "session_hook.py", "README.md"):
+    for name in ("session-guidance.md", "session-guidance-digest.md", "session_hook.py", "README.md"):
         (plugins / name).write_bytes((ROOT / "plugins" / name).read_bytes())
 
     for host in HOSTS:
@@ -190,6 +190,7 @@ def test_assembles_five_self_contained_roots_with_bundled_wheel_and_matrix(
 ) -> None:
     output = _build(fixture_repo, tmp_path / "bundle")
     guidance = (ROOT / "plugins" / "session-guidance.md").read_text(encoding="utf-8")
+    digest = (ROOT / "plugins" / "session-guidance-digest.md").read_text(encoding="utf-8")
 
     assert {child.name for child in output.iterdir() if child.is_dir()} == {
         *HOSTS,
@@ -221,13 +222,13 @@ def test_assembles_five_self_contained_roots_with_bundled_wheel_and_matrix(
         assert not (host_root / "tests").exists()
         assert not (host_root / "CHANGELOG.md").exists()
 
+        assert (host_root / "session-guidance.md").read_text(encoding="utf-8") == guidance
         if host == "dsh":
-            assert (host_root / "session-guidance.md").read_text(encoding="utf-8") == guidance
             assert not (host_root / "session_hook.py").exists()
         else:
-            assert not (host_root / "session-guidance.md").exists()
             packaged_hook = (host_root / "session_hook.py").read_text(encoding="utf-8")
-            assert repr(guidance) in packaged_hook
+            assert repr(digest) in packaged_hook
+            assert repr(guidance) not in packaged_hook
             assert "SESSION_GUIDANCE: str | None = None" not in packaged_hook
 
         readme = (host_root / "README.md").read_text(encoding="utf-8")
@@ -378,7 +379,7 @@ def test_packaged_hooks_emit_host_session_start_json(
 ) -> None:
     output = _build(fixture_repo, tmp_path / "bundle")
     hook = output / host / "session_hook.py"
-    guidance = (ROOT / "plugins" / "session-guidance.md").read_text(encoding="utf-8")
+    digest = (ROOT / "plugins" / "session-guidance-digest.md").read_text(encoding="utf-8")
     event = {"hook_event_name": HOOK_EVENTS[host], "cwd": "C:/丁/验收工作区"}
     result = subprocess.run(
         [sys.executable, str(hook), host],
@@ -389,7 +390,7 @@ def test_packaged_hooks_emit_host_session_start_json(
         timeout=10,
     )
     assert result.stderr == b""
-    assert json.loads(result.stdout) == expected(guidance)
+    assert json.loads(result.stdout) == expected(digest)
 
 
 def test_hook_ignores_non_start_and_malformed_events(
@@ -412,6 +413,7 @@ def test_hook_ignores_non_start_and_malformed_events(
 
 def test_guidance_locks_tool_names_and_task_scoped_approval_boundaries() -> None:
     guidance = (ROOT / "plugins" / "session-guidance.md").read_text(encoding="utf-8")
+    digest = (ROOT / "plugins" / "session-guidance-digest.md").read_text(encoding="utf-8")
     for required in (
         'wiki_list(store_scope="active"|"raw"|"archive")',
         "Only the current user's request in this host session grants permission",
@@ -432,6 +434,18 @@ def test_guidance_locks_tool_names_and_task_scoped_approval_boundaries() -> None
     ):
         assert required in guidance
     assert 'wiki_list(scope=' not in guidance
+    assert "never auto-write `raw/` at session end" in guidance
+    assert "wiki/memories/brief.md" in guidance
+    assert "memory" in guidance
+    assert len(digest) < len(guidance)
+    for required in (
+        "wiki/memories/brief.md",
+        "Do not auto-write `raw/` at session end",
+        "Read progressively",
+        "wiki_query",
+        "wiki_get",
+    ):
+        assert required in digest
 
 
 def test_python_hook_has_no_direct_file_or_network_access() -> None:
@@ -500,7 +514,7 @@ def test_builder_force_replaces_existing_directory_atomically_and_preserves_on_f
     rebuilt = _build(fixture_repo, output, force=True)
     assert rebuilt == output
     assert not (output / "stale.txt").exists()
-    assert (output / "codex" / "plugin.json").is_file()
+    assert (output / "codex" / ".codex-plugin" / "plugin.json").is_file()
     assert list(tmp_path.glob(".fixed-bundle.old-*")) == []
 
     # Failed build with --force leaves previous output intact
@@ -509,7 +523,7 @@ def test_builder_force_replaces_existing_directory_atomically_and_preserves_on_f
     )
     with pytest.raises(BUILDER.BuildError, match="invalid MCP config"):
         _build(fixture_repo, output, force=True)
-    assert (output / "codex" / "plugin.json").is_file()
+    assert (output / "codex" / ".codex-plugin" / "plugin.json").is_file()
     assert list(tmp_path.glob(".fixed-bundle.stage-*")) == []
 
 
@@ -559,6 +573,17 @@ def test_real_repo_bundle_wheel_and_constraints_are_clean(real_bundle: Path) -> 
 
         manifest = json.loads((host_root / MANIFEST_PATHS[host]).read_text(encoding="utf-8"))
         assert manifest["version"] == project_version
+
+    # Codex 0.170+ only discovers SessionStart hooks from a native
+    # .codex-plugin manifest. A root Agent Plugins plugin.json would hide them.
+    codex_root = real_bundle / "codex"
+    codex_manifest = json.loads(
+        (codex_root / ".codex-plugin" / "plugin.json").read_text(encoding="utf-8")
+    )
+    assert codex_manifest["hooks"] == "./hooks/hooks.json"
+    assert codex_manifest["mcpServers"] == "./mcp.json"
+    assert (codex_root / "hooks" / "hooks.json").is_file()
+    assert not (codex_root / "plugin.json").exists()
 
     wheel_path = real_bundle / "codex" / "server" / expected_wheel
     with zipfile.ZipFile(wheel_path) as archive:

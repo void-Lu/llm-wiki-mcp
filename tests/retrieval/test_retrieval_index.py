@@ -174,7 +174,7 @@ def test_raw_file_tree_does_not_infer_project_from_path_segment(tmp_path: Path) 
     root = tmp_path / "vault"
     _write(
         root,
-        "raw/sources/file/NetSuite Help Docs/01_SuiteCloud/NuiserverWidget Module.md",
+        "raw/sources/file/Vendor Help Docs/01_SuiteCloud/NuiserverWidget Module.md",
         "# N/ui/serverWidget\n\nForm Field API",
     )
     store = RetrievalIndexStore(root, scope="raw")
@@ -195,36 +195,36 @@ def test_raw_file_frontmatter_project_is_respected(tmp_path: Path) -> None:
     root = tmp_path / "vault"
     _write(
         root,
-        "raw/sources/file/NetSuite Help Docs/x.md",
-        "---\nproject: codingwork\n---\n\n# X\n\nbody",
+        "raw/sources/file/Vendor Help Docs/x.md",
+        "---\nproject: acme-project\n---\n\n# X\n\nbody",
     )
     store = RetrievalIndexStore(root, scope="raw")
     store.build(store.iter_vault_pages())
-    assert store.page_candidates()[0]["project"] == "codingwork"
+    assert store.page_candidates()[0]["project"] == "acme-project"
 
 
 def test_raw_file_empty_project_passes_project_filter(tmp_path: Path) -> None:
     root = tmp_path / "vault"
     _write(
         root,
-        "raw/sources/file/NetSuite Help Docs/01_SuiteCloud/NuiserverWidget Module.md",
-        "# N/ui/serverWidget\n\nunique help docs needle for codingwork filter",
+        "raw/sources/file/Vendor Help Docs/01_SuiteCloud/NuiserverWidget Module.md",
+        "# N/ui/serverWidget\n\nunique help docs needle for acme-project filter",
     )
     _write(
         root,
         "raw/sources/projects/other/notes/a.md",
-        "# Other\n\nunique help docs needle for codingwork filter",
+        "# Other\n\nunique help docs needle for acme-project filter",
     )
     store = RetrievalIndexStore(root, scope="raw")
     store.build(store.iter_vault_pages())
     hits = store.search_fts(
-        "unique help docs needle for codingwork filter",
-        project="codingwork",
+        "unique help docs needle for acme-project filter",
+        project="acme-project",
         limit=10,
     )
     paths = [hit.page_path for hit in hits]
     assert (
-        "raw/sources/file/NetSuite Help Docs/01_SuiteCloud/NuiserverWidget Module.md"
+        "raw/sources/file/Vendor Help Docs/01_SuiteCloud/NuiserverWidget Module.md"
         in paths
     )
     assert "raw/sources/projects/other/notes/a.md" not in paths

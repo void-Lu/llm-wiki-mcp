@@ -248,7 +248,7 @@ def _build_parser() -> argparse.ArgumentParser:
     gold_sample_parser.add_argument("--output-dir", required=True, help="Directory for gold-template.jsonl and its manifest.")
     gold_sample_parser.add_argument("--count", type=int, default=50, help="Number of deduplicated cases to sample (default: 50).")
     gold_sample_parser.add_argument("--seed", default="wiki-query-real-vault-v1", help="Stable sampling seed.")
-    gold_sample_parser.add_argument("--dataset-id", default="codingwork-wiki-query-gold", help="Dataset identifier written to the manifest.")
+    gold_sample_parser.add_argument("--dataset-id", default="wiki-query-gold", help="Dataset identifier written to the manifest.")
 
     gold_finalize_parser = subparsers.add_parser("retrieval-gold-finalize", help="Validate annotations and materialize retrieval gold JSONL.")
     gold_finalize_parser.add_argument("--vault", required=True, help="Path to the vault used to validate relevant paths.")

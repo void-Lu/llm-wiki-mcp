@@ -193,7 +193,9 @@ def test_append_log_entry_splits_oversized_record_into_navigable_volumes(tmp_pat
         relative = path.relative_to(root).as_posix()
         text = path.read_text(encoding="utf-8")
         frontmatter, _ = split_frontmatter(text)
-        assert frontmatter["generated"] is True
+        assert frontmatter.get("type") == "log_archive"
+        assert frontmatter.get("archived") is True
+        assert "generated" not in frontmatter
         assert f"[[{relative}|" in index_text
         assert "[[archives/log/index.md|Archive index]]" in text
         if number:

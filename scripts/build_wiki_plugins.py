@@ -18,7 +18,6 @@ from typing import Any, Sequence
 
 HOSTS = ("codex", "claude", "copilot", "antigravity", "dsh")
 HOOK_HOSTS = frozenset({"codex", "claude", "copilot", "antigravity"})
-GUIDANCE_FILE_HOSTS = frozenset({"dsh"})
 OPENAI_AGENT_META_HOSTS = frozenset({"codex"})
 SHARED_README_HOSTS = frozenset({"codex", "claude", "copilot", "antigravity"})
 HOST_PLUGIN_ROOT_VARS = {
@@ -28,8 +27,12 @@ HOST_PLUGIN_ROOT_VARS = {
     "antigravity": "${PLUGIN_ROOT}",
     "dsh": "${PLUGIN_ROOT}",
 }
+# Codex 0.170+ hook loader ignores Agent Plugins root manifests, even when they
+# declare extensions.com.openai.hooks. A root plugin.json can also hide hooks
+# from a .codex-plugin overlay. Keep the Codex bundle on a native
+# .codex-plugin/plugin.json with top-level hooks (and no root plugin.json).
 HOST_MANIFEST_PATHS = {
-    "codex": Path("plugin.json"),
+    "codex": Path(".codex-plugin") / "plugin.json",
     "claude": Path(".claude-plugin") / "plugin.json",
     "copilot": Path("plugin.json"),
     "antigravity": Path("plugin.json"),
@@ -438,9 +441,10 @@ def build_plugins(
 
     skill_source = root / "skills" / "shared-spec-vault"
     guidance_source = root / "plugins" / "session-guidance.md"
+    digest_source = root / "plugins" / "session-guidance-digest.md"
     hook_source_path = root / "plugins" / "session_hook.py"
     shared_readme_source = root / "plugins" / "README.md"
-    for source in (skill_source, guidance_source, hook_source_path, shared_readme_source):
+    for source in (skill_source, guidance_source, digest_source, hook_source_path, shared_readme_source):
         if not source.exists():
             raise BuildError(f"missing shared package source: {source.relative_to(root)}")
 
@@ -464,8 +468,9 @@ def build_plugins(
     _check_working_tree(root, allow_dirty=allow_dirty)
 
     guidance = guidance_source.read_text(encoding="utf-8")
+    digest = digest_source.read_text(encoding="utf-8")
     hook_source = hook_source_path.read_text(encoding="utf-8")
-    packaged_hook = _embed_guidance(hook_source, guidance)
+    packaged_hook = _embed_guidance(hook_source, digest)
     shared_readme_template = shared_readme_source.read_text(encoding="utf-8")
 
     with tempfile.TemporaryDirectory(prefix="llm-wiki-plugin-build-") as build_tmp:
@@ -499,10 +504,11 @@ def build_plugins(
             if host not in OPENAI_AGENT_META_HOSTS:
                 _prune_non_codex_skill_metadata(skill_dest)
 
-            if host in GUIDANCE_FILE_HOSTS:
-                (host_output / "session-guidance.md").write_text(
-                    guidance, encoding="utf-8"
-                )
+            # Full usage markdown is packaged for @-inclusion. SessionStart hooks
+            # embed only the shorter digest so the injected context stays small.
+            (host_output / "session-guidance.md").write_text(
+                guidance, encoding="utf-8"
+            )
             if host in HOOK_HOSTS:
                 (host_output / "session_hook.py").write_text(
                     packaged_hook, encoding="utf-8"

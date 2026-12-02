@@ -20,9 +20,9 @@ from retrieval.retrieval_eval import (
 )
 from retrieval.retrieval_index import RetrievalIndexStore
 
-DEFAULT_ACCURACY_VAULT = Path("/tmp/sag2-eval/codingwork-vault")
-DEFAULT_ACCURACY_DATASET = Path("/tmp/sag2-eval/codingwork-gold.jsonl")
-DEFAULT_ACCURACY_MANIFEST = Path("/tmp/sag2-eval/codingwork-gold.manifest.json")
+DEFAULT_ACCURACY_VAULT = Path("/tmp/sag2-eval/wiki-query-gold-vault")
+DEFAULT_ACCURACY_DATASET = Path("/tmp/sag2-eval/wiki-query-gold.jsonl")
+DEFAULT_ACCURACY_MANIFEST = Path("/tmp/sag2-eval/wiki-query-gold.manifest.json")
 DEFAULT_ACCURACY_R10_MIN = 0.75
 
 __all__ = [

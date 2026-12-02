@@ -53,7 +53,7 @@ def sample_retrieval_gold(
     *,
     count: int = DEFAULT_GOLD_COUNT,
     seed: str = "wiki-query-real-vault-v1",
-    dataset_id: str = "codingwork-wiki-query-gold",
+    dataset_id: str = "wiki-query-gold",
 ) -> dict[str, Any]:
     """Create a deterministic, redacted annotation template from telemetry.
 
@@ -86,7 +86,7 @@ def sample_retrieval_gold(
         "revision": f"draft-{fingerprint['value'][:12]}-{_stable_seed(seed)[:12]}",
         "abstention_threshold": 0.0,
         "status": "draft",
-        "vault": {"logical_name": "codingwork", "fingerprint": fingerprint},
+        "vault": {"logical_name": root.name, "fingerprint": fingerprint},
         "sampling": {
             "count": count,
             "seed": seed,
@@ -157,7 +157,7 @@ def finalize_retrieval_gold(
             "schema_version": GOLD_SCHEMA_VERSION,
             "revision": revision,
             "status": "reviewed",
-            "vault": {"logical_name": "codingwork", "fingerprint": fingerprint},
+            "vault": {"logical_name": root.name, "fingerprint": fingerprint},
             "annotation": {"status": "reviewed", "case_count": len(final_records), "needs_review": False},
             "provenance": {
                 **dict(source_manifest.get("provenance") or {}),
@@ -245,7 +245,7 @@ def _template_record(candidate: TelemetryCandidate, index: int) -> dict[str, Any
     filters: dict[str, str] = {"project": candidate.project} if candidate.project else {}
     return {
         "schema_version": GOLD_SCHEMA_VERSION,
-        "id": f"codingwork-{index:04d}",
+        "id": f"wiki-query-gold-{index:04d}",
         "query": candidate.query,
         "scope": candidate.scope,
         "filters": filters,

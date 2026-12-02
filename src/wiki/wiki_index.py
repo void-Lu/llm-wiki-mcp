@@ -20,14 +20,13 @@ _TOP_LEVEL_GROUPS = (
     ("Projects", Path("wiki/projects")),
     ("Concepts", Path("wiki/concepts")),
     ("Entities", Path("wiki/entities")),
+    ("Memories", Path("wiki/memories")),
     ("Archives", ARCHIVES_DIR),
 )
 
 _PROJECT_GROUPS = (
     ("Specs", "specs"),
     ("Plans", "plans"),
-    ("Architecture", "architecture"),
-    ("Pipelines", "pipelines"),
     ("Troubleshooting", "troubleshooting"),
     ("Researches", "researches"),
 )
@@ -60,7 +59,7 @@ def _refresh_navigation_full(root: Path) -> dict[str, Any]:
         if result is not None:
             return result
         written.append((Path("wiki/projects") / project_dir.name / "index.md").as_posix())
-    for writer in (_write_concepts_indexes, _write_entities_index):
+    for writer in (_write_concepts_indexes, _write_entities_index, _write_memories_index):
         result = writer(root, changed=changed)
         if isinstance(result, dict):
             return result
@@ -105,6 +104,8 @@ def _refresh_navigation_incremental(root: Path, changed_path: str | Path) -> dic
         return _refresh_concept_navigation_incremental(root, relative)
     if parts[1].casefold() == "entities":
         return _refresh_entity_navigation_incremental(root, relative)
+    if parts[1].casefold() == "memories":
+        return _refresh_memory_navigation_incremental(root, relative)
     return {
         "ok": False,
         "code": "changed_path_invalid",
@@ -196,7 +197,7 @@ def _refresh_concept_navigation_incremental(root: Path, relative: Path) -> dict[
             domain_index,
             title=domain,
             entries=_page_entries(domain_dir, base_dir=domain_dir),
-            frontmatter={"type": "index", "generated": True, "domain": domain},
+            frontmatter={"type": "index", "domain": domain},
             changed=changed,
         )
         if result is not None:
@@ -351,7 +352,7 @@ def _write_top_index(
         lines.append("")
     _write_rendered_index(
         target,
-        render_page({"type": "index", "generated": True}, "\n".join(lines), title_heading=None),
+        render_page({"type": "index"}, "\n".join(lines), title_heading=None),
         root=root,
         changed=changed,
     )
@@ -368,7 +369,7 @@ def _write_project_index(
     target = project_dir / "index.md"
     if is_manual_page(target):
         return _manual_page_error(target, root)
-    lines = ["---", "type: project_index", "generated: true", f"project: {project}", "---", "", f"# {project}", ""]
+    lines = ["---", "type: project_index", f"project: {project}", "---", "", f"# {project}", ""]
     for heading, subdir in _PROJECT_GROUPS:
         lines.append(f"## {heading}")
         entries = _page_entries(project_dir / subdir, base_dir=project_dir)
@@ -410,7 +411,7 @@ def _write_concepts_indexes(
             target,
             title=domain_dir.name,
             entries=_page_entries(domain_dir, base_dir=domain_dir),
-            frontmatter={"type": "index", "generated": True, "domain": domain_dir.name},
+            frontmatter={"type": "index", "domain": domain_dir.name},
             changed=changed,
         )
         if result is not None:
@@ -427,7 +428,7 @@ def _write_concepts_indexes(
         concepts_root / "index.md",
         "Concepts",
         entries,
-        {"type": "index", "generated": True},
+        {"type": "index"},
         changed=changed,
     )
     if result is not None:
@@ -445,6 +446,47 @@ def _write_entities_index(
     return _write_section_index(root, Path("wiki/entities"), "Entities", changed=changed)
 
 
+def _write_memories_index(
+    root: Path,
+    *,
+    changed: list[str] | None = None,
+) -> list[str] | dict[str, Any]:
+    return _write_section_index(root, Path("wiki/memories"), "Memories", changed=changed)
+
+
+def _refresh_memory_navigation_incremental(root: Path, relative: Path) -> dict[str, Any]:
+    memories_root = root / "wiki" / "memories"
+    memories_index = memories_root / "index.md"
+    changed: list[str] = []
+    written: list[str] = []
+    bootstrap = not projection_files_initialized(root)
+    if not memories_root.is_dir():
+        return _incremental_missing("memory navigation scope", memories_root, root)
+    if not memories_index.is_file() and not bootstrap:
+        return _incremental_missing("memory navigation index", memories_index, root)
+    if not memories_index.is_file():
+        result = _write_section_index(root, Path("wiki/memories"), "Memories", changed=changed)
+        if isinstance(result, dict):
+            return result
+        written.extend(result)
+    else:
+        result = _patch_page_listing_index(
+            root,
+            memories_index,
+            Path(*relative.parts[2:]),
+            base_dir=memories_root,
+            group="all",
+            changed=changed,
+        )
+        if result is not None:
+            return result
+        written.append(memories_index.relative_to(root).as_posix())
+    result = _ensure_top_category_link(root, "memories/index.md", written, changed, bootstrap=bootstrap)
+    if result is not None:
+        return result
+    return _navigation_success(written, changed)
+
+
 def _write_section_index(
     root: Path,
     relative_dir: Path,
@@ -460,7 +502,7 @@ def _write_section_index(
         target,
         title,
         _page_entries(directory, base_dir=directory),
-        {"type": "index", "generated": True},
+        {"type": "index"},
         changed=changed,
     )
     if result is not None:
@@ -503,7 +545,7 @@ def _ensure_concepts_index(root: Path, *, changed: list[str]) -> dict[str, Any] 
         target,
         "Concepts",
         entries,
-        {"type": "index", "generated": True},
+        {"type": "index"},
         changed=changed,
     )
 

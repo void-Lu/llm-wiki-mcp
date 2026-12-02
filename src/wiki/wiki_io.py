@@ -45,11 +45,29 @@ def read_markdown_page(path: str | Path, vault_root: str | Path | None = None) -
     )
 
 
+_RETIRED_FRONTMATTER_FIELDS = {"generated"}
+_RETIRED_MAINTENANCE_VALUES = {"auto", "manual"}
+
+
+def sanitize_wiki_frontmatter(frontmatter: Mapping[str, object]) -> dict[str, Any]:
+    """Drop retired wiki ownership fields from frontmatter before write."""
+
+    data = dict(frontmatter)
+    for key in _RETIRED_FRONTMATTER_FIELDS:
+        data.pop(key, None)
+    maintenance = data.get("maintenance")
+    if maintenance in (None, ""):
+        data.pop("maintenance", None)
+    elif str(maintenance) in _RETIRED_MAINTENANCE_VALUES:
+        data.pop("maintenance", None)
+    return data
+
+
 def is_manual_page(path: Path) -> bool:
-    if not path.exists():
-        return False
-    frontmatter, _ = split_frontmatter(path.read_text(encoding="utf-8"))
-    return frontmatter.get("generated") is not True
+    """Compatibility stub: wiki pages are all AI-maintained, never blocked as manual."""
+
+    del path
+    return False
 
 
 def prepare_wiki_page(
@@ -67,8 +85,7 @@ def prepare_wiki_page(
         target = resolve_within_root(root, relative_path)
     except WikiPathError as exc:
         raise WikiWriteError(translate_path_error(exc.code, "io"), "resolved page path escapes wiki root") from exc
-    if overwrite_generated_only and is_manual_page(target):
-        raise WikiWriteError("manual_page_exists", f"refusing to overwrite non-generated wiki page: {relative_path.as_posix()}")
+    del overwrite_generated_only
 
     policy = PrivacyPolicy()
     title = policy.redact_display_text(page.title)
@@ -77,7 +94,7 @@ def prepare_wiki_page(
         projected_frontmatter = policy.redact_metadata(dict(page.frontmatter))
     except LocatorError as exc:
         raise WikiWriteError(exc.code, "frontmatter contains an unsafe locator") from exc
-    frontmatter = projected_frontmatter if isinstance(projected_frontmatter, dict) else {}
+    frontmatter = sanitize_wiki_frontmatter(projected_frontmatter if isinstance(projected_frontmatter, dict) else {})
     removed_fields = sorted({key for key in ("source_capsules", "source_capsule") if key in frontmatter})
     if removed_fields:
         raise WikiWriteError("source_capsules_removed", "source capsule provenance fields are retired; use raw sources instead")
@@ -116,7 +133,7 @@ def split_frontmatter(text: str) -> tuple[dict[str, Any], str]:
 def render_page(frontmatter: Mapping[str, object], body: str, *, title_heading: str | None = None) -> str:
     """Render frontmatter and body using the canonical Wiki page envelope."""
 
-    yaml_text = yaml.safe_dump(dict(frontmatter), allow_unicode=True, sort_keys=False).strip()
+    yaml_text = yaml.safe_dump(sanitize_wiki_frontmatter(frontmatter), allow_unicode=True, sort_keys=False).strip()
     body_text = body.strip()
     if title_heading is not None:
         body_text = f"{title_heading}\n\n{body_text}"

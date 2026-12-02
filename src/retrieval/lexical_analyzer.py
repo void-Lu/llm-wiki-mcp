@@ -25,7 +25,7 @@ _COMPACT_QUALIFIED_IDENTIFIER = re.compile(
     # Automatic compact extraction is intentionally narrower than the public
     # parser.  A one-letter namespace followed by a lower-case entity is the
     # only unambiguous compact form; otherwise ordinary CamelCase (notably
-    # ``NetSuite``) would become a false qualified-code query.
+    # ``LinkedIn``) would become a false qualified-code query.
     r"(?<![A-Za-z0-9_])(?P<value>[A-Z][a-z][a-z0-9_]*)(?![A-Za-z0-9_])"
 )
 _NAMESPACE_WILDCARD = re.compile(
@@ -117,9 +117,9 @@ def is_safe_compact_qualified_identifier(value: str) -> bool:
     """Return whether a complete token can use the compact alias form.
 
     The first letter is deliberately namespace-agnostic.  Restricting this
-    helper to ``N`` would turn a generic identifier contract into a
-    SuiteScript-specific branch.  Internal CamelCase is excluded, so
-    ``NetSuite`` cannot become ``net/suite``.
+    helper to one vendor prefix would turn a generic identifier contract
+    into a product-specific branch.  Internal CamelCase is excluded, so
+    ``LinkedIn`` cannot become ``link/edin``.
     """
 
     candidate = value.strip()
@@ -393,7 +393,7 @@ def identifier_phrases(text: str) -> list[str]:
     """Return space-separated English runs such as ``ai connector``.
 
     A genuine multi-word English run signals a product or feature name (for
-    example ``NetSuite AI Connector``).  Slash-qualified identifiers such as
+    example ``Visual Studio Code``).  Slash-qualified identifiers such as
     ``List/Record`` and ``N/record`` do not form a run and keep their own
     dedicated handling.
     """

@@ -83,6 +83,7 @@ def test_script_and_object_note_types_are_removed(vault: Path, note_type: str):
         ("researches", {"project": "project-a"}, "wiki/projects/project-a/researches/researches-note.md"),
         ("knowledge", {"domain": "integration-patterns"}, "wiki/concepts/integration-patterns/knowledge-note.md"),
         ("entity", {"domain": "integration-patterns"}, "wiki/entities/integration-patterns/entity-note.md"),
+        ("memory", {}, "wiki/memories/memory-note.md"),
     ],
 )
 def test_note_type_path_mappings_create_expected_files(vault: Path, note_type: str, kwargs: dict[str, str], expected_path: str):
@@ -113,6 +114,15 @@ def test_knowledge_rejects_project(vault: Path):
 
     assert result["ok"] is False
     assert result["code"] == "knowledge_project_not_allowed"
+
+
+def test_memory_rejects_project_and_domain(vault: Path):
+    result = _save(vault, note_type="memory", project="project-a")
+    assert result["ok"] is False
+    assert result["code"] == "memory_project_not_allowed"
+    result = _save(vault, note_type="memory", domain="common-errors")
+    assert result["ok"] is False
+    assert result["code"] == "memory_domain_not_allowed"
 
 
 def test_chat_derived_entity_requires_and_locks_chat_source(vault: Path):
@@ -268,7 +278,8 @@ def test_frontmatter_fixed_fields_and_old_fields_absent(vault: Path):
     text = path.read_text(encoding="utf-8")
     frontmatter, body = _frontmatter_and_body(path)
     assert frontmatter["type"] == "spec"
-    assert frontmatter["generated"] is False
+    assert "generated" not in frontmatter
+    assert "maintenance" not in frontmatter
     assert frontmatter["project"] == "project-a"
     assert frontmatter["author"] == "copilot"
     assert date.fromisoformat(str(frontmatter["updated_at"])) <= date.today()

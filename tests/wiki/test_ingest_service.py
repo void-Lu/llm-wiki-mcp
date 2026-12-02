@@ -76,7 +76,7 @@ def test_single_file_ingest_indexes_non_chat_sources_in_the_raw_store(tmp_path: 
 
 def test_registered_project_file_ingest_lands_under_projects(tmp_path: Path) -> None:
     root = tmp_path / "vault"
-    (root / "wiki" / "projects" / "Blue-Bottle-Coffee").mkdir(parents=True)
+    (root / "wiki" / "projects" / "Acme-Project").mkdir(parents=True)
     source = tmp_path / "evidence.md"
     source.write_text("transfer evidence", encoding="utf-8")
 
@@ -84,13 +84,13 @@ def test_registered_project_file_ingest_lands_under_projects(tmp_path: Path) -> 
         vault_root=root,
         source_path=source,
         source_name="2026-10-13-transfer",
-        project="blue-bottle-coffee",
+        project="acme-project",
         source_type="file",
     )
 
     assert result["ok"] is True
     assert result["source"] == (
-        "raw/sources/projects/Blue-Bottle-Coffee/2026-10-13-transfer/evidence.md"
+        "raw/sources/projects/Acme-Project/2026-10-13-transfer/evidence.md"
     )
     assert result["source_type"] == "projects"
     assert result["source_type_routed_from"] == "file"
@@ -99,7 +99,7 @@ def test_registered_project_file_ingest_lands_under_projects(tmp_path: Path) -> 
 
 def test_project_raw_namespace_also_routes_file_ingest_to_projects(tmp_path: Path) -> None:
     root = tmp_path / "vault"
-    (root / "raw" / "sources" / "projects" / "huideng").mkdir(parents=True)
+    (root / "raw" / "sources" / "projects" / "other-project").mkdir(parents=True)
     source = tmp_path / "note.md"
     source.write_text("project evidence", encoding="utf-8")
 
@@ -107,11 +107,11 @@ def test_project_raw_namespace_also_routes_file_ingest_to_projects(tmp_path: Pat
         vault_root=root,
         source_path=source,
         source_name="sdf",
-        project="huideng",
+        project="other-project",
         source_type="file",
     )
 
-    assert result["source"] == "raw/sources/projects/huideng/sdf/note.md"
+    assert result["source"] == "raw/sources/projects/other-project/sdf/note.md"
 
 
 def test_non_project_file_corpus_stays_under_file(tmp_path: Path) -> None:
@@ -123,11 +123,11 @@ def test_non_project_file_corpus_stays_under_file(tmp_path: Path) -> None:
         vault_root=root,
         source_path=source,
         source_name="suitecloud",
-        project="NetSuite Help Docs",
+        project="Vendor Help Docs",
         source_type="file",
     )
 
-    assert result["source"] == "raw/sources/file/NetSuite Help Docs/suitecloud/help.md"
+    assert result["source"] == "raw/sources/file/Vendor Help Docs/suitecloud/help.md"
     assert "source_type_routed_from" not in result
 
 

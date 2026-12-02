@@ -74,8 +74,8 @@ def test_query_filters_rejects_non_sequence_or_non_string_tags() -> None:
 
 
 def test_query_filters_accepts_path_prefix() -> None:
-    filters = QueryFilters.from_mapping({"path_prefix": "wiki/concepts/netsuite-script-types/"})
-    assert filters.path_prefix == "wiki/concepts/netsuite-script-types/"
+    filters = QueryFilters.from_mapping({"path_prefix": "wiki/concepts/script-types/"})
+    assert filters.path_prefix == "wiki/concepts/script-types/"
 
 
 def test_query_filters_normalizes_path_prefix_backslashes() -> None:
