@@ -1361,6 +1361,95 @@ def test_catalog_projects_shared_spec_applicability_without_reading_pages(
     anyio.run(check)
 
 
+def test_shared_spec_mcp_contract_keeps_scripts_out_of_query_and_exposes_stable_errors(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from retrieval.retrieval_index import RetrievalIndexStore
+
+    registry, root = _registry(tmp_path)
+    monkeypatch.setattr(server_module, "CONFIG_REGISTRY", registry)
+    prefix = "wiki/entities/shared-specs/netsuite/"
+    script_path = prefix + "scripts/ledgercheck.py"
+    spec_path = prefix + "specs/common/layout.md"
+    origin_rel = "wiki/projects/demo/specs/layout.md"
+    raw_rel = "raw/sources/file/layout.txt"
+    for relative in (origin_rel, raw_rel):
+        target = root / relative
+        target.parent.mkdir(parents=True)
+        target.write_text("layout requirements", encoding="utf-8")
+    RetrievalIndexStore(root).build([])
+    script = "print('ledgercheckunique')\n"
+
+    async def check() -> None:
+        async with Client(mcp) as client:
+            tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+            assert len(tools) == 11
+            schema = tools["wiki_manage_shared_spec"].input_schema
+            assert schema["additionalProperties"] is False
+            assert schema["properties"]["asset_kind"]["default"] == "spec"
+            assert {"type": "array", "items": {"type": "string"}} in schema["properties"]["sources"]["anyOf"]
+
+            async def manage_error(**fields):
+                args = {"operation": "upsert", "page_path": script_path, "vault": "primary", **fields}
+                return _tool_result_payload(await client.call_tool("wiki_manage_shared_spec", args))
+
+            for fields, code, message in (
+                ({"sources": "secret-value"}, "invalid_sources", "the sources value is invalid"),
+                ({"sources": [3]}, "invalid_sources", "the sources value is invalid"),
+                ({"asset_kind": "unknown"}, "invalid_asset_kind", "asset_kind must be spec or script"),
+                ({"asset_kind": "script"}, "invalid_shared_script", "the shared-script payload is invalid"),
+                ({"asset_kind": "script", "page_path": spec_path}, "shared_script_path_required", "the script must be under shared-specs/<scope>/scripts/"),
+                ({"asset_kind": "script", "body": "x" * 200_001}, "shared_script_too_large", "the shared script exceeds the maximum allowed size"),
+            ):
+                failure = await manage_error(**fields)
+                assert (failure["ok"], failure["code"], failure["message"]) == (False, code, message)
+                assert "secret-value" not in json.dumps(failure)
+            unknown = await manage_error(unexpected=True)
+            assert unknown["code"] == "validation_error"
+            assert unknown["unknown_arguments"] == ["unexpected"]
+
+            async def manage(**fields):
+                args = {"operation": "upsert", "vault": "primary", **fields}
+                return _tool_result_payload(await client.call_tool("wiki_manage_shared_spec", args))
+
+            spec = await manage(
+                page_path=spec_path,
+                title="Layout",
+                body="Layout rule.",
+                sources=[raw_rel],
+                derived_from=[{"project": "demo", "path": origin_rel, "rule": "Layout"}],
+            )
+            assert (await manage(page_path=spec_path, action="apply", plan_id=spec["plan_id"]))["ok"] is True
+            preview = await manage(page_path=script_path, asset_kind="script", body=script)
+            assert (await manage(page_path=script_path, action="apply", plan_id=preview["plan_id"]))["ok"] is True
+
+            listed = _tool_result_payload(await client.call_tool(
+                "wiki_list", {"vault": "primary", "filters": {"path_prefix": prefix}}
+            ))
+            items = {item["identity"]: item for item in listed["items"]}
+            assert set(items) == {script_path, spec_path}
+            entry = items[script_path]
+            fetched = _tool_result_payload(await client.call_tool(
+                "wiki_get", {"content_ref": entry["content_ref"], "include_body": True}
+            ))
+            assert fetched["body"] == script
+            assert fetched["round_trip_safe"] is True
+
+            status = _tool_result_payload(await client.call_tool(
+                "wiki_status", {"vault": "primary", "detail": "indexes", "verify_content": True}
+            ))
+            consistency = status["retrieval"]["active"]["content_consistency"]
+            assert (consistency["state"], consistency["checked_count"]) == ("verified", 2)
+
+            query = _tool_result_payload(await client.call_tool(
+                "wiki_query", {"vault": "primary", "question": "ledgercheckunique", "filters": {"path_prefix": script_path}}
+            ))
+            assert query["ok"] is True
+            assert query["results"] == []
+
+    anyio.run(check)
+
+
 def test_wiki_sync_specs_excludes_directories_from_preview_and_apply(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

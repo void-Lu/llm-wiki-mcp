@@ -61,6 +61,8 @@ def probe_hit(
 
 
 def eligible(hit: PassageHit, metadata: Mapping[str, Mapping[str, Any]], *, scope: str) -> bool:
+    if hit.source_kind == "shared_script":
+        return False
     fm = metadata.get(hit.page_path, {})
     if scope == "raw":
         normalized_path = hit.page_path.replace("\\", "/")

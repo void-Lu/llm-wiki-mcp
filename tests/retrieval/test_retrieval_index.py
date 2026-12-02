@@ -1,4 +1,6 @@
 import os
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 from retrieval.lexical_analyzer import raw_prefix_fts_query
@@ -46,6 +48,32 @@ def test_active_store_build_search_update_delete_and_reconcile(tmp_path: Path, m
     deleted = store.delete_page("wiki/concepts/invoice.md")
     assert deleted["ok"] is True
     assert not store.search_fts("custbody_invoice_id")
+
+
+def test_shared_script_build_and_update_project_catalog_rows_only(tmp_path: Path) -> None:
+    relative = "wiki/entities/shared-specs/general/scripts/ledger-marker.py"
+    script = _write(tmp_path, relative, "ledger marker [[wiki/concepts/example]]\n")
+    _write(tmp_path, "wiki/entities/shared-specs/general/scripts/unsupported.txt", "ignored")
+    _write(tmp_path, "wiki/entities/shared-specs/general/scripts/sub/ignored.py", "ignored")
+    store = RetrievalIndexStore(tmp_path)
+
+    assert store.build(store.iter_vault_pages())["page_count"] == 1
+    row = store.get_catalog_item(relative)
+    assert row is not None
+    assert row["title"] == "ledger-marker.py"
+    assert row["frontmatter"] == {"type": "shared_script", "domain": "shared-specs", "scope": "general"}
+    assert row["corpus"] == "knowledge"
+    assert row["authority"] == "high"
+    assert store.search_fts("ledger marker") == []
+    assert store.status(verify_content=True)["content_consistency"]["state"] == "verified"
+
+    script.write_bytes(b"updated marker")
+    assert store.status(verify_content=True)["content_consistency"]["state"] == "drift"
+    assert store.update_page_from_file(script)["ok"] is True
+    assert store.status(verify_content=True)["content_consistency"]["state"] == "verified"
+    with closing(sqlite3.connect(store.path)) as connection:
+        for table in ("passages", "passages_fts", "vector_dirty", "links"):
+            assert connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
 
 
 def test_incremental_rename_replaces_only_the_old_and_new_page_projection(tmp_path: Path) -> None:

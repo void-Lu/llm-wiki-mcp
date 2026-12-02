@@ -22,7 +22,13 @@ from wiki.content_reference import (
 )
 from wiki.spec_reuse import SpecReuseError, normalize_shared_spec_applies_to
 from wiki.wiki_io import split_frontmatter
-from wiki.wiki_paths import SHARED_SPEC_DIR, filesystem_path
+from wiki.wiki_paths import (
+    WikiPathError,
+    filesystem_path,
+    is_shared_spec_page_path,
+    is_shared_spec_script_path,
+    resolve_shared_asset_path,
+)
 
 DEFAULT_CATALOG_PAGE_SIZE = 20
 MAX_CATALOG_PAGE_SIZE = 100
@@ -265,7 +271,9 @@ class ContentCatalogService:
         target, archive_manifest = self._trusted_target(ref)
         if archive_manifest is not None:
             self._verify_archive_reference(ref, archive_manifest)
-        page, redactions_applied = self._read_current_page(ref, target, str(row["content_hash"]))
+        page, redactions_applied = self._read_current_page(
+            ref, target, str(row["content_hash"]), str(row["original_content_hash"])
+        )
         body = page.body
         content_hash = str(row["content_hash"])
         body_cursor = None
@@ -383,7 +391,7 @@ class ContentCatalogService:
         if (
             scope == "active"
             and page_type == "entity"
-            and Path(canonical).parent == SHARED_SPEC_DIR
+            and is_shared_spec_page_path(canonical, allow_legacy_flat=True)
             and isinstance(frontmatter, dict)
         ):
             applicability = frontmatter.get("applies_to")
@@ -434,7 +442,14 @@ class ContentCatalogService:
                 raise ContentCatalogError("content_ref_scope_mismatch")
             return target, manifest
         candidate = self.root / identity
-        target = candidate.resolve()
+        try:
+            target = (
+                resolve_shared_asset_path(self.root, Path(identity))
+                if ref.scope == "active" and is_shared_spec_script_path(identity)
+                else candidate.resolve()
+            )
+        except WikiPathError as exc:
+            raise ContentCatalogError("content_not_found") from exc
         if candidate.is_symlink() or not target.is_relative_to(self.root) or not target.is_file():
             raise ContentCatalogError("content_not_found")
         return target, None
@@ -496,14 +511,20 @@ class ContentCatalogService:
         if not any(getattr(item, "archive_path", None) == relative for item in items):
             raise ContentCatalogError("content_not_found")
 
-    def _read_current_page(self, ref: ContentRefV1, target: Path, expected_hash: int | str) -> tuple[Any, bool]:
+    def _read_current_page(
+        self, ref: ContentRefV1, target: Path, expected_hash: str, expected_original_hash: str
+    ) -> tuple[Any, bool]:
         fs_root = filesystem_path(self.root)
         fs_target = filesystem_path(target)
         page = page_from_file(fs_root, fs_target, scope=ref.scope)
         if page is None:
             raise ContentCatalogError("content_ref_scope_mismatch")
-        if page.redacted_content_hash != str(expected_hash):
+        if page.redacted_content_hash != expected_hash:
             raise ContentCatalogError("content_hash_mismatch")
+        if page.source_kind == "shared_script":
+            if page.original_content_hash != expected_original_hash:
+                raise ContentCatalogError("content_hash_mismatch")
+            return page, page.original_content_hash != page.redacted_content_hash
         try:
             raw_text = target.read_text(encoding="utf-8", errors="ignore")
             frontmatter, raw_body = split_frontmatter(raw_text)

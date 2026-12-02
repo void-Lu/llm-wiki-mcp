@@ -1,7 +1,7 @@
 """Kind-specific strategies for durable page mutations.
 
 The coordinator owns the journal, lock and recovery state machine.  This
-module owns the two write surfaces that differ in path policy, projection
+module owns the write surfaces that differ in path policy, projection
 profile, audit semantics and idempotency.
 """
 
@@ -22,10 +22,18 @@ from wiki.wiki_io import read_markdown_page, split_frontmatter
 from wiki.wiki_log import WikiLogStore, append_log_entry
 from wiki.wiki_models import WikiLogEntry
 from wiki.wiki_overview import refresh_overview
-from wiki.wiki_paths import WikiPathError, resolve_within_root, validate_wiki_page_path
+from wiki.wiki_paths import (
+    WikiPathError,
+    is_shared_spec_script_path,
+    resolve_shared_asset_path,
+    resolve_within_root,
+    validate_shared_spec_script_path,
+    validate_wiki_page_path,
+)
 
 
 Projection = Callable[[], Mapping[str, object] | None]
+DELETE_OPERATION_KINDS = frozenset({"delete", "shared_script_delete"})
 
 
 @dataclass(frozen=True)
@@ -224,20 +232,7 @@ class FormalPageAdapter:
             return {"ok": True, "state": "ready"}
 
         def retrieval() -> dict[str, object]:
-            from retrieval.retrieval_index import RetrievalIndexStore
-
-            store = RetrievalIndexStore(context.root, scope="active")
-            status = store.status()
-            if not status.get("ok"):
-                code = str(status.get("code") or "index_missing")
-                return {
-                    "ok": True,
-                    "state": "rebuild_required",
-                    "code": code,
-                    "operation": "delete",
-                    "repair_action": "rebuild_retrieval_index",
-                }
-            return store.delete_page(operation.page_path)
+            return _delete_active_retrieval_page(context.root, operation.page_path)
 
         def navigation() -> dict[str, object]:
             result = refresh_navigation(context.root, changed_path=operation.page_path)
@@ -278,6 +273,22 @@ class FormalPageAdapter:
             "audit_log": audit_log,
         }
 
+def _delete_active_retrieval_page(root: Path, page_path: str) -> dict[str, object]:
+    from retrieval.retrieval_index import RetrievalIndexStore
+
+    store = RetrievalIndexStore(root, scope="active")
+    status = store.status()
+    if not status.get("ok"):
+        return {
+            "ok": True,
+            "state": "rebuild_required",
+            "code": str(status.get("code") or "index_missing"),
+            "operation": "delete",
+            "repair_action": "rebuild_retrieval_index",
+        }
+    return store.delete_page(page_path)
+
+
 _ESCALATABLE_INCREMENTAL_CODES = frozenset(
     {
         "incremental_navigation_index_missing",
@@ -308,6 +319,76 @@ def _escalate_incremental_projection(
     rebuilt["escalated_to_full_rebuild"] = True
     rebuilt["escalated_from_code"] = str(code)
     return rebuilt
+
+
+class SharedScriptAdapter(FormalPageAdapter):
+    """Journal shared script bytes and project only their catalog and audit records."""
+
+    name = "shared_script"
+    _operation_kinds = frozenset({"shared_script_create", "shared_script_update", "shared_script_delete"})
+
+    def handles_path(self, page_path: str) -> bool:
+        return is_shared_spec_script_path(page_path)
+
+    def target(self, root: Path, page_path: str) -> Path:
+        return resolve_shared_asset_path(root, validate_shared_spec_script_path(page_path))
+
+    def request_key(
+        self,
+        *,
+        operation_kind: str,
+        page_path: str,
+        base_hash: str | None,
+        intended_hash: str,
+        text: str,
+        plan_id: str | None,
+        explicit_request_key: str | None,
+    ) -> str:
+        del text
+        if explicit_request_key or plan_id:
+            return explicit_request_key or plan_id or ""
+        if operation_kind == "shared_script_delete":
+            return f"shared_script_delete:{page_path}:{base_hash or 'missing'}"
+        return f"shared_script:{page_path}:{base_hash or 'missing'}:{intended_hash}"
+
+    def existing_operation_kind(self) -> str:
+        return "shared_script_update"
+
+    def build_projections(self, context: ProjectionContext, operation: PageOperation, target: Path) -> dict[str, Projection]:
+        action = operation.operation_kind.removeprefix("shared_script_")
+
+        def retrieval() -> dict[str, object]:
+            from retrieval.retrieval_index import RetrievalIndexStore
+
+            if action == "delete":
+                return _delete_active_retrieval_page(context.root, operation.page_path)
+            return RetrievalIndexStore(context.root, scope="active").update_page_from_file(target)
+
+        def not_applicable() -> dict[str, object]:
+            return {"ok": True, "state": "not_applicable", "code": "not_applicable"}
+
+        def audit_log() -> dict[str, object]:
+            return append_log_entry(
+                context.root,
+                WikiLogEntry(
+                    operation=action,
+                    title=Path(operation.page_path).name,
+                    paths=[operation.page_path],
+                    sources=[],
+                    project="",
+                    status="ok",
+                    operation_id=operation.operation_id,
+                ),
+                log_store=context.log_store,
+            )
+
+        return {
+            "dependencies": not_applicable,
+            "retrieval": retrieval,
+            "navigation": not_applicable,
+            "overview": not_applicable,
+            "audit_log": audit_log,
+        }
 
 
 class ChatSourceAdapter:
@@ -460,9 +541,9 @@ class WriteAdapterRegistry:
 
 
 def default_write_adapters() -> tuple[WriteAdapter, ...]:
-    """Return the two production write strategies in deterministic order."""
+    """Return the production write strategies in deterministic order."""
 
-    return (FormalPageAdapter(), ChatSourceAdapter())
+    return (FormalPageAdapter(), SharedScriptAdapter(), ChatSourceAdapter())
 
 
 def _source_hashes(frontmatter: Mapping[str, Any]) -> dict[str, str]:
@@ -484,6 +565,7 @@ __all__ = [
     "FormalPageAdapter",
     "Projection",
     "ProjectionContext",
+    "SharedScriptAdapter",
     "WriteAdapter",
     "WriteAdapterError",
     "WriteAdapterRegistry",

@@ -93,6 +93,27 @@ def test_navigation_projection_has_no_retrieval_rebuild_and_admin_path_is_explic
     assert calls == ["active", "raw"]
 
 
+def test_navigation_full_and_incremental_list_nested_shared_specs(tmp_path: Path) -> None:
+    page = "wiki/entities/shared-specs/general/specs/common/layout.md"
+    script = tmp_path / "wiki/entities/shared-specs/general/scripts/check.py"
+    script.parent.mkdir(parents=True)
+    script.write_text("print('check')\n", encoding="utf-8")
+    _write(tmp_path, page, "Layout")
+
+    index = tmp_path / "wiki/entities/index.md"
+    assert refresh_navigation(tmp_path)["ok"] is True
+    assert "[[shared-specs/general/specs/common/layout.md|Layout]]" in index.read_text(encoding="utf-8")
+    assert "check.py" not in index.read_text(encoding="utf-8")
+
+    _write(tmp_path, page, "Layout Revision")
+    assert refresh_navigation(tmp_path, changed_path=page)["ok"] is True
+    incremental = index.read_bytes()
+    assert b"[[shared-specs/general/specs/common/layout.md|Layout Revision]]" in incremental
+    assert b"check.py" not in incremental
+    assert refresh_navigation(tmp_path)["ok"] is True
+    assert index.read_bytes() == incremental
+
+
 def test_refresh_navigation_diffs_utf8_content_before_atomic_write(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     root = tmp_path / "vault"
     create_wiki_root(root)

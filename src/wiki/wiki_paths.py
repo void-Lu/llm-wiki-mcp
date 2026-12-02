@@ -57,6 +57,9 @@ VECTOR_INDEX_BY_CORPUS = {
     "archive": VECTOR_INDEX.with_name("archive-vector-index"),
 }
 SHARED_SPEC_DIR = Path("wiki/entities/shared-specs")
+SHARED_SPEC_SCOPES = frozenset({"general", "netsuite"})
+SHARED_SPEC_TIERS = frozenset({"common", "scenarios"})
+SHARED_SCRIPT_SUFFIXES = frozenset({".py", ".js", ".mjs", ".sh", ".ps1", ".json"})
 ADMIN_PLANS_DIR = Path(".llm-wiki/admin-plans")
 PRIVACY_AUDIT_DIR = Path(".llm-wiki/privacy-audit")
 MIGRATIONS_DIR = Path(".llm-wiki/migrations")
@@ -281,6 +284,71 @@ def validate_wiki_page_path(
         except ValueError as exc:
             raise WikiPathError("invalid_path_component", str(exc)) from exc
     return normalized
+
+
+def _shared_asset_relative(value: str | Path) -> Path:
+    parts = str(value).replace("\\", "/").split("/")
+    if any(part in {"", ".", ".."} for part in parts) or (len(parts[0]) >= 2 and parts[0][1] == ":"):
+        raise WikiPathError("path_escape", "shared asset path must be vault-relative")
+    for part in parts:
+        safe_segment(part)
+    return Path(*parts)
+
+
+def validate_shared_spec_page_path(value: str | Path, *, allow_legacy_flat: bool = False) -> Path:
+    path = validate_wiki_page_path(_shared_asset_relative(value), allow_navigation_index=False)
+    parts = path.parts
+    if _starts_with(path, SHARED_SPEC_DIR) and (
+        (allow_legacy_flat and len(parts) == 4)
+        or (len(parts) == 7 and parts[3] in SHARED_SPEC_SCOPES and parts[4] == "specs" and parts[5] in SHARED_SPEC_TIERS)
+    ):
+        return path
+    raise WikiPathError("shared_spec_path_required", "invalid shared spec path")
+
+
+def is_shared_spec_page_path(value: str | Path, *, allow_legacy_flat: bool = False) -> bool:
+    try:
+        validate_shared_spec_page_path(value, allow_legacy_flat=allow_legacy_flat)
+    except WikiPathError:
+        return False
+    return True
+
+
+def validate_shared_spec_script_path(value: str | Path) -> Path:
+    path = _shared_asset_relative(value)
+    parts = path.parts
+    if (
+        _starts_with(path, SHARED_SPEC_DIR)
+        and len(parts) == 6
+        and parts[3] in SHARED_SPEC_SCOPES
+        and parts[4] == "scripts"
+        and path.suffix.casefold() in SHARED_SCRIPT_SUFFIXES
+    ):
+        safe_segment(path.stem)
+        return path
+    raise WikiPathError("shared_script_path_required", "invalid shared script path")
+
+
+def is_shared_spec_script_path(value: str | Path) -> bool:
+    try:
+        validate_shared_spec_script_path(value)
+    except WikiPathError:
+        return False
+    return True
+
+
+def resolve_shared_asset_path(root: Path, relative: Path) -> Path:
+    candidate = root / relative
+    for path in (candidate, *candidate.parents):
+        if path == root:
+            break
+        is_junction = getattr(path, "is_junction", None)
+        if path.is_symlink() or (is_junction and is_junction()):
+            raise WikiPathError("path_escape", "shared asset path cannot contain a link")
+    target = resolve_within_root(root, relative)
+    if target != candidate:
+        raise WikiPathError("path_escape", "shared asset path cannot contain a link")
+    return target
 
 
 def admin_wiki_page_file(

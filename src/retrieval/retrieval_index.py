@@ -44,7 +44,14 @@ from retrieval.lexical_analyzer import (
 from retrieval.passage_chunker import CHUNK_SCHEMA_VERSION, PassageChunk, chunk_markdown
 from retrieval.metadata_filters import normalize_metadata_filters
 from wiki.wiki_io import split_frontmatter
-from wiki.wiki_paths import RETRIEVAL_DB_BY_SCOPE, filesystem_path
+from wiki.wiki_paths import (
+    RETRIEVAL_DB_BY_SCOPE,
+    SHARED_SPEC_DIR,
+    WikiPathError,
+    filesystem_path,
+    is_shared_spec_script_path,
+    resolve_shared_asset_path,
+)
 
 RETRIEVAL_SCHEMA_VERSION = 4
 StoreScope = Literal["active", "archive", "raw"]
@@ -134,7 +141,9 @@ class RetrievalIndexStore:
                     "fingerprint": meta.get("fingerprint", ""),
                     "schema_version": RETRIEVAL_SCHEMA_VERSION,
                 }
-                rows = connection.execute("SELECT path, redacted_content_hash FROM pages").fetchall() if verify_content else None
+                rows = connection.execute(
+                    "SELECT path, redacted_content_hash, original_content_hash FROM pages"
+                ).fetchall() if verify_content else None
         except (sqlite3.Error, RetrievalIndexError) as exc:
             code = exc.code if isinstance(exc, RetrievalIndexError) else "index_corrupt"
             return {"ok": False, "state": "incompatible", "code": code, "scope": self.scope, "error": str(exc)}
@@ -143,17 +152,20 @@ class RetrievalIndexStore:
             status["content_consistency"] = self._verify_indexed_content(rows)
         return status
 
-    def _verify_indexed_content(self, rows: list[tuple[str, str]]) -> dict[str, object]:
+    def _verify_indexed_content(self, rows: list[tuple[str, str, str]]) -> dict[str, object]:
         root = filesystem_path(self.root)
         checked = mismatches = missing = unreadable = 0
-        for relative, indexed_hash in rows:
+        for relative, indexed_hash, indexed_original_hash in rows:
             try:
                 candidate = root / normalize_vault_relative(relative)
                 target = filesystem_path(candidate)
                 if candidate.is_symlink() or not target.is_relative_to(root) or not stat.S_ISREG(target.stat().st_mode):
                     unreadable += 1
                     continue
-                page = page_from_file(root, target, scope=self.scope)
+                page_path = candidate if (
+                    self.scope == "active" and candidate.suffix.casefold() != ".md" and is_shared_spec_script_path(relative)
+                ) else target
+                page = page_from_file(root, page_path, scope=self.scope)
                 if page is None:
                     unreadable += 1
                     continue
@@ -164,7 +176,9 @@ class RetrievalIndexStore:
                 unreadable += 1
                 continue
             checked += 1
-            mismatches += page.redacted_content_hash != indexed_hash
+            mismatches += page.redacted_content_hash != indexed_hash or (
+                page.source_kind == "shared_script" and page.original_content_hash != indexed_original_hash
+            )
 
         return {
             "state": "drift" if mismatches or missing else "incomplete" if unreadable else "verified",
@@ -209,8 +223,12 @@ class RetrievalIndexStore:
         try:
             with self._connection() as connection:
                 self._ensure_schema(connection)
-                existing = connection.execute("SELECT redacted_content_hash FROM pages WHERE path = ?", (page.path,)).fetchone()
-                if existing and existing[0] == page.redacted_content_hash:
+                existing = connection.execute(
+                    "SELECT redacted_content_hash, source_kind, original_content_hash FROM pages WHERE path = ?", (page.path,)
+                ).fetchone()
+                if existing and existing[0] == page.redacted_content_hash and (
+                    page.source_kind != "shared_script" or existing[1:] == (page.source_kind, page.original_content_hash)
+                ):
                     return {**self.status(), "operation": "unchanged"}
                 self._upsert(connection, page)
                 self._set_meta(connection, {"fingerprint": self._fingerprint(connection), "state": "fresh"})
@@ -739,7 +757,14 @@ class RetrievalIndexStore:
         # indexed instead of silently dropped.
         root = filesystem_path(self.root)
         candidates = (
-            sorted([*root.glob("wiki/**/*.md"), *root.glob("raw/sources/chat/**/*")])
+            sorted([
+                *root.glob("wiki/**/*.md"),
+                *root.glob("raw/sources/chat/**/*"),
+                *(
+                    path for path in (root / SHARED_SPEC_DIR).glob("*/scripts/*")
+                    if is_shared_spec_script_path(path.relative_to(root))
+                ),
+            ])
             if self.scope == "active"
             else (
                 sorted(path for path in (root / "raw" / "sources").rglob("*") if not path.is_relative_to(root / "raw" / "sources" / "chat"))
@@ -805,6 +830,8 @@ class RetrievalIndexStore:
             connection.execute(f"DELETE FROM vector_dirty WHERE passage_id IN ({marks})", old_ids)
         connection.execute("DELETE FROM pages WHERE path = ?", (page.path,))
         connection.execute("INSERT INTO pages VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (page.path, page.redacted_content_hash, str(page.frontmatter.get("type") or page.source_kind), page.title, str(page.frontmatter.get("summary") or ""), str(page.frontmatter.get("project") or ""), page.corpus, page.authority, page.lifecycle_status, page.source_kind, json.dumps(page.frontmatter, ensure_ascii=False, sort_keys=True, default=str), str(page.frontmatter.get("freshness") or ""), page.original_content_hash, page.redacted_content_hash, page.session_id, page.occurred_at, page.mtime_ns, page.size_bytes))
+        if page.source_kind == "shared_script":
+            return
         aliases = page.frontmatter.get("aliases", [])
         keywords = page.frontmatter.get("tags", [])
         aliases_text = " ".join(map(str, aliases if isinstance(aliases, list) else [aliases]))
@@ -872,7 +899,15 @@ def page_from_file(root: Path, path: Path, *, scope: StoreScope) -> IndexedPage 
     rel = path.relative_to(root).as_posix()
     if not eligible_path(rel, scope=scope):
         return None
-    raw = path.read_text(encoding="utf-8", errors="ignore")
+    is_shared_script = scope == "active" and path.suffix.casefold() != ".md" and is_shared_spec_script_path(rel)
+    if is_shared_script:
+        try:
+            path = resolve_shared_asset_path(root, Path(rel))
+            raw = path.read_bytes().decode("utf-8")
+        except (WikiPathError, UnicodeDecodeError):
+            return None
+    else:
+        raw = path.read_text(encoding="utf-8", errors="ignore")
     policy = PrivacyPolicy()
     original_hash = sha256(raw.encode("utf-8")).hexdigest()
     if path.suffix.lower() == ".md":
@@ -887,7 +922,7 @@ def page_from_file(root: Path, path: Path, *, scope: StoreScope) -> IndexedPage 
             default=str,
         )
     else:
-        frontmatter = {}
+        frontmatter = {"type": "shared_script", "domain": "shared-specs", "scope": Path(rel).parts[3]} if is_shared_script else {}
         redacted_body = policy.redact_display_text(raw)
         redacted_projection = redacted_body
     redacted_hash = sha256(redacted_projection.encode("utf-8")).hexdigest()
@@ -915,7 +950,8 @@ def page_from_file(root: Path, path: Path, *, scope: StoreScope) -> IndexedPage 
     authority = "low" if is_chat or is_raw else "high"
     lifecycle = "active" if scope != "archive" else "archived"
     source_kind = "raw_chat" if is_chat else "raw" if is_raw else str(frontmatter.get("type") or "wiki")
-    return IndexedPage(rel, str(frontmatter.get("title") or path.stem), redacted_body, frontmatter, corpus, authority, lifecycle, source_kind, original_hash, redacted_hash, stat.st_mtime_ns, stat.st_size, _chat_session(rel) if is_chat else "", occurred_at)
+    title = path.name if is_shared_script else str(frontmatter.get("title") or path.stem)
+    return IndexedPage(rel, title, redacted_body, frontmatter, corpus, authority, lifecycle, source_kind, original_hash, redacted_hash, stat.st_mtime_ns, stat.st_size, _chat_session(rel) if is_chat else "", occurred_at)
 
 
 def eligible_path(relative_path: str, *, scope: StoreScope) -> bool:
@@ -939,7 +975,10 @@ def eligible_path(relative_path: str, *, scope: StoreScope) -> bool:
         return True
     if not path.startswith("wiki/") or path.startswith("wiki/archives/") or path.startswith("wiki/sources/"):
         return False
-    name = Path(path).name.casefold()
+    candidate = Path(path)
+    if candidate.suffix.casefold() != ".md" and candidate.is_relative_to(SHARED_SPEC_DIR):
+        return is_shared_spec_script_path(path)
+    name = candidate.name.casefold()
     if name in {"index.md", "overview.md", "log.md"}:
         return False
     return any(path.startswith(prefix) for prefix in ("wiki/concepts/", "wiki/entities/", "wiki/projects/", "wiki/memories/"))

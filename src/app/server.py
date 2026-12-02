@@ -60,7 +60,7 @@ from retrieval.metadata_filters import (
 from archive.archive_models import ARCHIVE_REASONS, is_archive_reason
 from common.json_schema_sanitize import strip_json_schema_title_annotations
 from archive.archive_service import ArchiveService
-from wiki.spec_reuse import SharedSpecService, SpecMirrorService
+from wiki.spec_reuse import SharedSpecService, SpecMirrorService, valid_shared_spec_sources
 
 
 @dataclass(frozen=True)
@@ -159,8 +159,13 @@ class StrictMCPServer(MCPServer):
                 if field.alias
             )
             unknown = set(arguments) - allowed
+            error = None
             if unknown:
-                payload = project_public_result(unknown_arguments_error(unknown))
+                error = unknown_arguments_error(unknown)
+            elif name == "wiki_manage_shared_spec" and not valid_shared_spec_sources(arguments.get("sources")):
+                error = public_error("invalid_sources")
+            if error is not None:
+                payload = project_public_result(error)
                 return CallToolResult(
                     content=[TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))],
                     structured_content=payload,
@@ -1052,14 +1057,43 @@ def wiki_sync_specs(
 
 
 @_register()
-def wiki_manage_shared_spec(operation: str, page_path: str, action: str = "preview", body: str = "", title: str = "", applies_to: dict[str, list[str]] | None = None, conditions: str = "", derived_from: list[dict[str, str]] | None = None, plan_id: str | None = None, vault: str | None = None, vault_root: str | None = None, vaultRoot: str | None = None) -> dict[str, Any]:
-    """Preview/apply one validated shared-spec page create/update/delete."""
+def wiki_manage_shared_spec(
+    operation: str,
+    page_path: str,
+    action: str = "preview",
+    body: str = "",
+    title: str = "",
+    applies_to: dict[str, list[str]] | None = None,
+    conditions: str = "",
+    derived_from: list[dict[str, str]] | None = None,
+    plan_id: str | None = None,
+    vault: str | None = None,
+    vault_root: str | None = None,
+    vaultRoot: str | None = None,
+    asset_kind: str = "spec",
+    sources: list[str] | None = None,
+) -> dict[str, Any]:
+    """Preview, apply, or discard an upsert or delete of a shared spec or script.
+
+    Specs live under shared-specs/<scope>/specs/<tier>/ and may cite raw sources.
+    Scripts live under shared-specs/<scope>/scripts/ and take a UTF-8 text body.
+    """
     if action not in {"preview", "apply", "discard"}:
         return {"ok": False, "code": "invalid_action", "error": "action must be preview, apply, or discard"}
     resolution = _registered_resolution()
     service = SharedSpecService(resolution.root)
     if action == "preview":
-        return service.plan(operation, page_path, body=body, title=title, applies_to=applies_to, conditions=conditions, derived_from=derived_from)
+        return service.plan(
+            operation,
+            page_path,
+            asset_kind=asset_kind,
+            body=body,
+            title=title,
+            applies_to=applies_to,
+            conditions=conditions,
+            derived_from=derived_from,
+            sources=sources,
+        )
     if not plan_id:
         return {"ok": False, "code": "missing_plan_id", "writes": 0}
     return service.apply(plan_id) if action == "apply" else service.discard(plan_id)

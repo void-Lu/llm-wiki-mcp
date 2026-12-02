@@ -185,7 +185,7 @@ def test_shared_spec_upsert_preview_warns_on_new_or_changed_title_only(tmp_path:
     origin.write_text("limits\n", encoding="utf-8")
     derived = [{"project": "demo", "path": "wiki/projects/demo/specs/limits.md", "rule": "limits"}]
     service = SharedSpecService(root)
-    page_path = "wiki/entities/shared-specs/limits.md"
+    page_path = "wiki/entities/shared-specs/general/specs/common/limits.md"
 
     created = service.plan("upsert", page_path, title="Rate Limiting", body="Limits.\n", derived_from=derived)
     assert [(item["path"], item["reason"]) for item in created["duplicate_warnings"]] == [("wiki/concepts/reliability/rate-limiting.md", "same_title_or_alias")]
@@ -195,5 +195,5 @@ def test_shared_spec_upsert_preview_warns_on_new_or_changed_title_only(tmp_path:
     assert "duplicate_warnings" not in unchanged
     retitled = service.plan("upsert", page_path, title="Carrier Gateway", body="Limits.\n", derived_from=derived)
     assert [item["path"] for item in retitled["duplicate_warnings"]] == ["wiki/entities/general/carrier-gateway.md"]
-    fresh = service.plan("upsert", "wiki/entities/shared-specs/unique.md", title="Label Printer Drivers", body="Drivers.\n", derived_from=derived)
+    fresh = service.plan("upsert", "wiki/entities/shared-specs/general/specs/common/unique.md", title="Label Printer Drivers", body="Drivers.\n", derived_from=derived)
     assert "duplicate_warnings" not in fresh

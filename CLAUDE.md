@@ -42,7 +42,9 @@ init/config、retrieval-eval、vector/index 生命周期、archive admin、repai
 - 故障注入只用 [atomic_file.py](src/wiki/atomic_file.py) 的 `fault_context`。
 - `wiki_update` 先 preview 再 apply。正文开头与标题不同的 H1 会被丢掉，warning 为 `title_heading_ignored`。`link_suggestions` 和 `duplicate_warnings` 只读、不改页面，失败不影响写入。
 - 导航或概览的结构缺口在 repair 重放时升级为全量重建，并写入 operation journal。
-- 规范镜像把调用方 `source_root` 精确镜像到 `wiki/projects/<project>/specs/`，源目录已删的页面同步删除。不假设来源是 `.trellis/spec`。公共页在 `wiki/entities/shared-specs/`。复用 coordinator 与 formal `delete`；`derived_from` 非空并指向项目镜像页。预览计划不保存审核状态或旧正文。
+- `wiki_sync_specs` 将调用方的 `source_root` 单向精确镜像到 `wiki/projects/<project>/specs/`，源目录已删的页面同步删除。仅 preview 接受 `exclude_paths`（如 `["frontend/"]`），在源与目标两侧排除目录，apply 沿用计划。项目脚本及其本地配置由 skill 的 `import` 分发。
+- `wiki_manage_shared_spec(asset_kind="spec", ...)` 写 `wiki/entities/shared-specs/<scope>/specs/<tier>/<file>.md`。`scope` 为 `general|netsuite`，`tier` 为 `common|scenarios`。`derived_from` 非空并指向已有项目镜像页。显式 `sources` 由服务校验并计算 `source_hashes`，更新时省略则保留现有溯源。旧扁平公共页支持 `operation="delete"`。
+- `wiki_manage_shared_spec(asset_kind="script", ...)` 写 `wiki/entities/shared-specs/<scope>/scripts/<file>`，保存 LF 行尾的 UTF-8 文本，由 `SharedScriptAdapter` 投影到目录和审计日志。`wiki_list` 和 `wiki_get` 可读取脚本，`wiki_query` 排除脚本正文。两种资产都通过 coordinator 应用计划。
 - `wiki_archive`/`wiki_restore` 只公开 `plan|apply`。purge、recover、rebuild-index、migration 在 CLI。
 - provenance/privacy 的 admin 维修走 [repair_plan.py](src/wiki/repair_plan.py)，不进 `PageMutationCoordinator`。`privacy-audit` 默认阻断未审批的 filename/wikilink 变更。
 
@@ -76,7 +78,7 @@ init/config、retrieval-eval、vector/index 生命周期、archive admin、repai
 
 ## 测试定位
 
-测试在 `tests/<package>/test_<module>.py`。单测：`uv run pytest tests/<package>/test_<module>.py`。
+测试在 `tests/<package>/test_<module>.py`。单测命令为 `uv run pytest tests/<package>/test_<module>.py`。
 
 ## Agent skills
 
