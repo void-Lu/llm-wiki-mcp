@@ -1,0 +1,13 @@
+repos:
+  - repo: local
+    hooks:
+      - id: ruff-check
+        name: ruff check src tests
+        entry: uv run ruff check src tests
+        language: system
+        pass_filenames: false
+      - id: spec-lint
+        name: backend spec lint
+        entry: uv run python .trellis/scripts/spec_lint.py
+        language: system
+        pass_filenames: false

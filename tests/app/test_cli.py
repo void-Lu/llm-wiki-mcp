@@ -429,6 +429,7 @@ def test_retrieval_eval_writes_json_and_markdown_reports(tmp_path: Path, capsys:
     assert Path(output["reports"]["markdown"]).is_file()
 
 
+@pytest.mark.slow
 def test_retrieval_eval_no_graph_expansion_flag_records_engine_ablation(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
     fixture_root = Path(__file__).parents[1] / "fixtures" / "retrieval" / "graph_v1"
     vault = tmp_path / "vault"

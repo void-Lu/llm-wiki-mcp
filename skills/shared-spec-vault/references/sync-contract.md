@@ -33,7 +33,7 @@ preview 只有路径和哈希时，读取源目标并补足正文及元数据 di
 `wiki_manage_shared_spec` 支持 `operation="upsert"` 或 `"delete"` 的 preview、apply 和 discard。apply 或 discard 时带上原 `operation`、`page_path` 和预览返回的 `plan_id`，服务按计划执行。
 
 - `asset_kind="spec"`（默认）写入 `wiki/entities/shared-specs/<scope>/specs/<tier>/<file>.md`，并要求非空 `derived_from` 指向存在的项目镜像页。旧扁平页可读，可用 `delete` 清理。显式传入 `sources` 时必须提供非空的 `raw/sources/**` 文件路径列表，服务会预检全部来源、计算 `source_hashes`，并在 apply 前复核来源；空列表 fail-closed，返回 `source_required`。更新时省略 `sources` 会保留现有来源。迁移到新路径属于新建，须显式传入要保留的 raw 来源。
-- `asset_kind="script"` 写入 `wiki/entities/shared-specs/<scope>/scripts/<file>`。upsert 的 `body` 是非空 UTF-8 文本，不含 BOM，最多 200,000 字节。服务统一为 LF 行尾，不注入 YAML frontmatter 或 H1。可选 `derived_from` 用于校验项目镜像来源及其漂移。脚本请求省略 `title`、`applies_to`、`conditions` 和 `sources`。脚本可通过 `wiki_list` 和 `wiki_get` 定位和读取，排除在 `wiki_query` 正文检索之外。
+- `asset_kind="script"` 写入 `wiki/entities/shared-specs/<scope>/scripts/<file>`。upsert 的 `body` 是非空 UTF-8 文本，不含 BOM 或 NUL（`\x00`），最多 200,000 字节。服务统一为 LF 行尾，不注入 YAML frontmatter 或 H1。可选 `derived_from` 用于校验项目镜像来源及其漂移。脚本请求省略 `title`、`applies_to`、`conditions` 和 `sources`。脚本可通过 `wiki_list` 和 `wiki_get` 定位和读取，排除在 `wiki_query` 正文检索之外。
 
 ### 其他写入约束
 

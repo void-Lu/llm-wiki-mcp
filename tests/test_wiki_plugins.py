@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+from contextlib import asynccontextmanager
 import importlib.util
 import json
 import os
@@ -9,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tomllib
+from types import SimpleNamespace
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -313,6 +315,7 @@ def test_wheel_whitelist_rejects_unexpected_top_level_package(
     assert not (tmp_path / "bad-wheel").exists()
 
 
+@pytest.mark.slow
 def test_builder_rejects_dirty_git_tree_by_default_and_allows_override(
     fixture_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -527,20 +530,173 @@ def test_builder_force_replaces_existing_directory_atomically_and_preserves_on_f
     assert list(tmp_path.glob(".fixed-bundle.stage-*")) == []
 
 
-def test_cli_accepts_output_dir_allow_dirty_and_force_only() -> None:
+def test_cli_accepts_output_dir_allow_dirty_force_and_stdio_verification() -> None:
     default = BUILDER.parse_args(["--output-dir", "out"])
     assert default.output_dir == Path("out")
     assert default.allow_dirty is False
     assert default.force is False
+    assert default.verify_stdio is False
 
     allowed = BUILDER.parse_args(["--output-dir", "out", "--allow-dirty", "--force"])
     assert allowed.allow_dirty is True
     assert allowed.force is True
+    verified = BUILDER.parse_args(["--output-dir", "out", "--verify-stdio"])
+    assert verified.verify_stdio is True
 
     with pytest.raises(SystemExit):
         BUILDER.parse_args(["--output-dir", "out", "--server-command", "custom-server"])
     with pytest.raises(SystemExit):
         BUILDER.parse_args(["--output-dir", "out", "--server-arg", "--flag"])
+
+
+def test_builder_runs_stdio_verification_before_publishing(
+    fixture_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[Path] = []
+
+    def verify(bundle_root: Path) -> None:
+        assert (bundle_root / "codex" / "server").is_dir()
+        seen.append(bundle_root)
+
+    monkeypatch.setattr(BUILDER, "_verify_stdio", verify)
+    output = _build(fixture_repo, tmp_path / "verified-bundle", verify_stdio=True)
+
+    assert len(seen) == 1
+    assert output.is_dir()
+
+
+def test_stdio_server_invocation_reads_codex_mcp_config_and_expands_plugin_root(
+    tmp_path: Path,
+) -> None:
+    bundle = tmp_path / "bundle with spaces"
+    config = bundle / "codex" / "mcp.json"
+    config.parent.mkdir(parents=True)
+    config.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "llm-wiki": {
+                        "command": "uvx",
+                        "args": ["--from", "${PLUGIN_ROOT}/server/app.whl", "server"],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    command, args = BUILDER._stdio_server_invocation(bundle)
+
+    assert command == "uvx"
+    assert args[0] == "--from"
+    assert Path(args[1]) == config.parent / "server" / "app.whl"
+    assert args[2] == "server"
+
+
+def test_stdio_server_invocation_rejects_invalid_mcp_config(tmp_path: Path) -> None:
+    config = tmp_path / "codex" / "mcp.json"
+    config.parent.mkdir()
+    config.write_text("not json", encoding="utf-8")
+
+    with pytest.raises(BUILDER.BuildError, match="invalid bundled Codex MCP config"):
+        BUILDER._stdio_server_invocation(tmp_path)
+
+
+def _patch_stdio_sdk(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    server_info: object,
+    tool_names: list[str],
+    initialize_error: Exception | None = None,
+) -> None:
+    import mcp
+
+    @asynccontextmanager
+    async def fake_stdio_client(_params):
+        yield object(), object()
+
+    class FakeSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def initialize(self):
+            if initialize_error:
+                raise initialize_error
+            return SimpleNamespace(server_info=server_info)
+
+        async def list_tools(self):
+            return SimpleNamespace(tools=[SimpleNamespace(name=name) for name in tool_names])
+
+    monkeypatch.setattr(mcp, "StdioServerParameters", lambda **kwargs: SimpleNamespace(**kwargs))
+    monkeypatch.setattr(mcp, "stdio_client", fake_stdio_client)
+    monkeypatch.setattr(mcp, "ClientSession", lambda *_args: FakeSession())
+
+
+def test_verify_stdio_rejects_missing_server_info_and_tool_list_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bundle = tmp_path / "bundle"
+    config = bundle / "codex" / "mcp.json"
+    config.parent.mkdir(parents=True)
+    config.write_text(
+        json.dumps({"mcpServers": {"llm-wiki": {"command": "uvx", "args": []}}}),
+        encoding="utf-8",
+    )
+    tool_names = sorted(BUILDER._registered_core_tools(ROOT / "src/app/server.py"))
+
+    _patch_stdio_sdk(monkeypatch, server_info=None, tool_names=tool_names)
+    with pytest.raises(BUILDER.BuildError, match="no server_info.name"):
+        BUILDER._verify_stdio(bundle)
+
+    _patch_stdio_sdk(
+        monkeypatch,
+        server_info=SimpleNamespace(name="llm-wiki-mcp"),
+        tool_names=tool_names[:-1],
+    )
+    with pytest.raises(BUILDER.BuildError, match="tools/list mismatch"):
+        BUILDER._verify_stdio(bundle)
+
+
+def test_verify_stdio_wraps_unexpected_sdk_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = tmp_path / "codex" / "mcp.json"
+    config.parent.mkdir()
+    config.write_text(
+        json.dumps({"mcpServers": {"llm-wiki": {"command": "uvx", "args": []}}}),
+        encoding="utf-8",
+    )
+    _patch_stdio_sdk(
+        monkeypatch,
+        server_info=None,
+        tool_names=[],
+        initialize_error=RuntimeError("transport failed"),
+    )
+
+    with pytest.raises(BUILDER.BuildError, match="stdio verification failed: transport failed"):
+        BUILDER._verify_stdio(tmp_path)
+
+
+def test_stdio_verification_failure_preserves_old_output_and_cleans_stage(
+    fixture_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    output = tmp_path / "existing-bundle"
+    output.mkdir()
+    sentinel = output / "keep.txt"
+    sentinel.write_text("old", encoding="utf-8")
+
+    def fail(_bundle_root: Path) -> None:
+        raise BUILDER.BuildError("stdio verification failed")
+
+    monkeypatch.setattr(BUILDER, "_verify_stdio", fail)
+    with pytest.raises(BUILDER.BuildError, match="stdio verification failed"):
+        _build(fixture_repo, output, force=True, verify_stdio=True)
+
+    assert sentinel.read_text(encoding="utf-8") == "old"
+    assert sorted(path.name for path in output.iterdir()) == ["keep.txt"]
+    assert list(tmp_path.glob(".existing-bundle.stage-*")) == []
+    assert list(tmp_path.glob(".existing-bundle.old-*")) == []
 
 
 @pytest.fixture(scope="module")
@@ -549,6 +705,7 @@ def real_bundle(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return BUILDER.build_plugins(ROOT, base / "wiki plugins", allow_dirty=True)
 
 
+@pytest.mark.slow
 def test_real_repo_bundle_wheel_and_constraints_are_clean(real_bundle: Path) -> None:
     project_version = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))[
         "project"
@@ -606,6 +763,7 @@ def _expand_host_mcp(host_root: Path, host: str) -> tuple[str, list[str]]:
     return command, args
 
 
+@pytest.mark.slow
 def test_bundled_stdio_server_handshake_and_concurrent_writes(
     real_bundle: Path, tmp_path: Path
 ) -> None:
@@ -717,6 +875,7 @@ def test_bundled_stdio_server_handshake_and_concurrent_writes(
     asyncio.run(asyncio.wait_for(_exercise(), timeout=180))
 
 
+@pytest.mark.slow
 def test_bundled_server_zero_config_auto_creates_default_vault(
     real_bundle: Path, tmp_path: Path
 ) -> None:

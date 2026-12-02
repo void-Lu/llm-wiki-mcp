@@ -189,6 +189,7 @@ def test_v2_evaluator_reads_existing_passage_store_without_telemetry_write(tmp_p
     assert not (vault / ".llm-wiki" / "state.sqlite3").exists()
 
 
+@pytest.mark.slow
 def test_reviewed_v2_forty_case_fixture_is_archive_only(tmp_path: Path) -> None:
     """Keep the historical label set out of active retrieval and test it only in archive scope."""
     vault, dataset_path, manifest_path = _copy_v2_40_fixture(tmp_path)
@@ -281,6 +282,7 @@ def test_graph_v1_fixture_is_a_self_consistent_active_scope_vault(tmp_path: Path
     assert not (vault / ".llm-wiki" / "raw-retrieval.sqlite3").exists()
 
 
+@pytest.mark.slow
 def test_graph_v1_evaluation_supports_graph_on_off_ablation(tmp_path: Path) -> None:
     """Graph on/off runs share one dataset; off must carry zero graph evidence."""
     vault, dataset = _copy_graph_v1_fixture(tmp_path)
@@ -752,6 +754,7 @@ def test_mcp_evaluation_uses_injected_adapter_without_importing_server_in_eval_p
     assert calls == [f"resolve:{vault}", "snapshot-enter", "query", "snapshot-exit"]
 
 
+@pytest.mark.slow
 def test_retrieval_eval_keeps_server_import_lazy_at_the_mcp_seam() -> None:
     repository = Path(__file__).parents[2]
     environment = os.environ.copy()

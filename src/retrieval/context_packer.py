@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from typing import Iterable, Mapping, Sequence
 
 from retrieval.body_budget import DEFAULT_INTENT_TARGET, INTENT_TARGETS
-from retrieval.token_units import _PASSAGE_UNIT_RE as _TOKEN_UNIT_PASSAGE_RE, count_response_tokens, passage_token_units
+from retrieval.token_units import _PASSAGE_UNIT_RE as _TOKEN_UNIT_PASSAGE_RE, count_response_tokens
 
 # The chunker repeats up to ``DEFAULT_OVERLAP_TOKENS`` (64) passage units of
 # the previous chunk at the start of the next one, re-joined with spaces, so

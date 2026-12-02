@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import argparse
+import ast
 from email.parser import Parser
 import json
 import os
@@ -273,6 +275,78 @@ def _bundled_server_invocation(host: str, wheel_name: str) -> tuple[str, list[st
     return UVX_COMMAND, args
 
 
+def _stdio_server_invocation(bundle_root: Path) -> tuple[str, list[str]]:
+    host_root = bundle_root / "codex"
+    try:
+        config = json.loads((host_root / "mcp.json").read_text(encoding="utf-8"))
+        server = config["mcpServers"]["llm-wiki"]
+        command, raw_args = server["command"], server["args"]
+        if not isinstance(command, str) or not isinstance(raw_args, list) or not all(
+            isinstance(arg, str) for arg in raw_args
+        ):
+            raise TypeError("expected a string command and string args")
+    except (OSError, UnicodeError, json.JSONDecodeError, KeyError, TypeError) as exc:
+        raise BuildError(f"invalid bundled Codex MCP config: {exc}") from exc
+
+    root_var = HOST_PLUGIN_ROOT_VARS["codex"]
+    return command, [arg.replace(root_var, str(host_root)) for arg in raw_args]
+
+
+def _registered_core_tools(server_path: Path) -> set[str]:
+    tree = ast.parse(server_path.read_text(encoding="utf-8"), filename=str(server_path))
+    tools: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if any("_register" in ast.unparse(decorator) for decorator in node.decorator_list):
+            tools.add(node.name)
+    return tools
+
+
+def _verify_stdio(bundle_root: Path) -> None:
+    """Handshake with the staged bundled server and verify its public tool list."""
+
+    from mcp import ClientSession, StdioServerParameters, stdio_client
+
+    command, args = _stdio_server_invocation(bundle_root)
+    expected_tools = _registered_core_tools(
+        Path(__file__).resolve().parents[1] / "src" / "app" / "server.py"
+    )
+
+    async def exercise(cwd: Path) -> None:
+        vault = cwd / "vault"
+        vault.mkdir()
+        env = os.environ | {
+            "LLM_WIKI_CONFIG_DIR": str(cwd / "config"),
+            "LLM_WIKI_USER_DATA_DIR": str(cwd / "data"),
+            "LLM_WIKI_DEFAULT_VAULT_ROOT": str(vault),
+            "LLM_WIKI_VAULT_ROOT": str(vault),
+        }
+        params = StdioServerParameters(command=command, args=args, env=env, cwd=cwd)
+        async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
+            initialized = await session.initialize()
+            if not initialized.server_info or not initialized.server_info.name:
+                raise BuildError("stdio initialize returned no server_info.name")
+            listed = await session.list_tools()
+            actual_tools = {tool.name for tool in listed.tools}
+            if actual_tools != expected_tools:
+                raise BuildError(
+                    "stdio tools/list mismatch "
+                    f"(missing={sorted(expected_tools - actual_tools)}, "
+                    f"unexpected={sorted(actual_tools - expected_tools)})"
+                )
+
+    try:
+        with tempfile.TemporaryDirectory(
+            prefix="llm-wiki-stdio-verify-", ignore_cleanup_errors=True
+        ) as temp_dir:
+            asyncio.run(asyncio.wait_for(exercise(Path(temp_dir)), timeout=180))
+    except Exception as exc:
+        if isinstance(exc, BuildError):
+            raise
+        raise BuildError(f"stdio verification failed: {exc}") from exc
+
+
 def _replace_declared_server(
     value: Any, *, command: str, args: Sequence[str]
 ) -> int:
@@ -414,6 +488,7 @@ def build_plugins(
     *,
     allow_dirty: bool = False,
     force: bool = False,
+    verify_stdio: bool = False,
 ) -> Path:
     """Build self-contained host plugin bundles into an output directory atomically."""
 
@@ -548,6 +623,8 @@ def build_plugins(
             _stamp_manifest_version(host_output, host, version)
 
         _write_marketplaces(staged_root, version=version)
+        if verify_stdio:
+            _verify_stdio(staged_root)
         if output.exists():
             backup_root = output.parent / f".{output.name}.old-{uuid.uuid4().hex}"
             output.rename(backup_root)
@@ -587,6 +664,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=False,
         help="atomically replace an existing output directory after staging succeeds",
     )
+    parser.add_argument(
+        "--verify-stdio",
+        action="store_true",
+        default=False,
+        help="handshake with the bundled server and verify its MCP tools before publishing",
+    )
     return parser.parse_args(argv)
 
 
@@ -599,6 +682,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             options.output_dir,
             allow_dirty=options.allow_dirty,
             force=options.force,
+            verify_stdio=options.verify_stdio,
         )
     except (BuildError, OSError) as exc:
         print(f"build failed: {exc}", file=sys.stderr)
