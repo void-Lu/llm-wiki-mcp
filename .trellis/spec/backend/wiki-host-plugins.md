@@ -9,7 +9,7 @@ Apply this contract when changing the plugin assembler, shared session guidance,
 ```text
 python scripts/build_wiki_plugins.py --output-dir <directory> [--allow-dirty] [--force] [--verify-stdio]
 python session_hook.py <codex|claude|copilot|antigravity>
-dsh plugin --profile <name> add <assembled-dsh-directory>
+dsh plugin --profile <name> add "file:<assembled-dsh-directory>"
 ```
 
 The Python hook emits the host protocol on stdout. DSH uses a Cordis profile adapter to inject `session-guidance.md`.
@@ -18,7 +18,8 @@ The Python hook emits the host protocol on stdout. DSH uses a Cordis profile ada
 
 - Each output contains the complete source `shared-spec-vault` directory. Host assets only translate installation or lifecycle contracts. The existing stdio command remains `llm-wiki-mcp-server` and the generated host config represents the executable and arguments as separate fields.
 - `--verify-stdio` optionally launches the generated Codex bundle before publishing it, performs the MCP initialize and tools/list handshake, and verifies the registered core tool names using isolated temporary config, data, and vault paths.
-- For an absolute server command, the Codex Agent Plugins manifest sets `command` to the bare executable `uv` and passes the path after `uv run --offline --no-project --no-python-downloads --`. The Codex parser accepts a bare name or a package-relative `./` command. Copilot selects native Bash or PowerShell commands so each shell can quote `PLUGIN_ROOT` using its own syntax.
+- Native Codex resolves `cwd: "."` to the installed plugin root and passes `./server/...` arguments directly to `uvx`. Claude uses `${CLAUDE_PLUGIN_ROOT}`, Copilot and Antigravity expand `${PLUGIN_ROOT}`, and DSH resolves the same token from the adapter's installed module directory.
+- The Codex integration test installs the native manifest into a temporary host profile, verifies the tool list, and calls `wiki_status` through app-server.
 - A hook injects stable, repository-authored text. Input such as a transcript path, prompt or tool result cannot become authorization. Hook execution performs no Wiki operation. The active assistant uses the normal MCP authorization and mutation paths when the current user request authorizes the action.
 - A new host uses the existing logical vault selector. Tool arguments use logical `vault`, and the real server loads its existing configuration. Preserve stdio for MCP protocol traffic.
 - Use existing note categories, raw sources, preview/apply, and archive/restore. Treat a committed page with pending projections as a repair of the same operation.

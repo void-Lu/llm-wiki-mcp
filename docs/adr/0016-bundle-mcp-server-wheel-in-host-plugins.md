@@ -10,7 +10,7 @@ date: 2026-11-25
 ## 决策
 
 1. **自包含打包**：每个宿主插件目录自带 `server/llm_wiki_mcp-<version>-py3-none-any.whl` 与由 `uv.lock` 导出的 `server/constraints.txt`（不含 `dev` 与可选 `vector` 依赖）。构建时先出 sdist 再由 sdist 构建 wheel，并对 wheel 顶层条目执行 `src/` 白名单校验，杜绝残留构建产物（如已移除的 `codegraph`）混入。
-2. **统一可移植启动**：各宿主 MCP 配置统一改写为 `uvx --python ">=3.11" --with-requirements "<ROOT>/server/constraints.txt" --from "<ROOT>/server/<wheel>" llm-wiki-mcp-server`（Claude 使用 `${CLAUDE_PLUGIN_ROOT}`，Codex/Copilot/Antigravity/DSH 使用 `${PLUGIN_ROOT}`；DSH 由 `index.mjs` + `adapter.mjs` 在加载时按插件目录展开）。采用 `--with-requirements` 而非 `--constraints`，因为 `uv` 的 `--constraints` 在 Windows 下会对含空格路径按空白拆分；不传 `--no-python-downloads`，允许 `uvx` 首次自动准备 Python 3.11+。
+2. **可移植启动**。各包以 `uvx --python ">=3.11" --with-requirements "<ROOT>/server/constraints.txt" --from "<ROOT>/server/<wheel>" llm-wiki-mcp-server` 启动。原生 Codex 通过 `cwd: "."` 绑定插件根目录，参数使用 `./server/...`。Claude 使用 `${CLAUDE_PLUGIN_ROOT}`，Copilot/Antigravity/DSH 使用 `${PLUGIN_ROOT}`。DSH 由 `index.mjs` 和 `adapter.mjs` 在加载时按安装目录展开。使用 `--with-requirements` 保留 Windows 含空格路径，并允许 `uvx` 首次准备 Python 3.11+。
 3. **移除外部模式与绝对路径兜底**：删除构建脚本的 `--server-command` / `--server-arg`；任何宿主均不接受写死本机绝对路径的配置文件或兜底指引。无法以原生可移植方式暴露插件内置 MCP 的宿主入口（当前为 Google Antigravity for VS Code 扩展）暂缓支持，交由后续流程跟进。
 4. **构建门禁与目录裁剪**：构建默认拒绝脏 Git 工作区，仅显式传 `--allow-dirty` 放行。按宿主裁剪多余文件：`session_hook.py` 仅进入需要 Python hook 的宿主，`session-guidance.md` 仅进入 DSH，`skills/shared-spec-vault/agents/openai.yaml` 仅进入 Codex；各宿主附带面向插件用户的简短 `README.md`，仓库 `README.md` 与 `CHANGELOG.md` 不进包。
 

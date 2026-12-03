@@ -41,9 +41,13 @@ MCP manager and local credentials service.
 
 ```sh
 dsh --profile wiki-check --from-default-profile web --dump-config
-dsh plugin --profile wiki-check add /path/to/assembled/dsh
+dsh plugin --profile wiki-check add "file:/path/to/assembled/dsh"
 dsh --profile wiki-check
 ```
+
+The `file:` dependency lets pnpm resolve the bundle's peers from the DSH
+profile. Passing a bare directory can link the package outside that resolution
+context.
 
 For an existing app profile that provides `mcpManager` and `skills`, use the
 `plugin add` step directly. The default `tui` and `headless` templates in

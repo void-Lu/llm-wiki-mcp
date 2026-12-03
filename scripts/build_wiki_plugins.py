@@ -23,7 +23,6 @@ HOOK_HOSTS = frozenset({"codex", "claude", "copilot", "antigravity"})
 OPENAI_AGENT_META_HOSTS = frozenset({"codex"})
 SHARED_README_HOSTS = frozenset({"codex", "claude", "copilot", "antigravity"})
 HOST_PLUGIN_ROOT_VARS = {
-    "codex": "${PLUGIN_ROOT}",
     "claude": "${CLAUDE_PLUGIN_ROOT}",
     "copilot": "${PLUGIN_ROOT}",
     "antigravity": "${PLUGIN_ROOT}",
@@ -262,20 +261,21 @@ def _export_constraints(root: Path, destination: Path, *, uv_exe: str) -> None:
 
 
 def _bundled_server_invocation(host: str, wheel_name: str) -> tuple[str, list[str]]:
-    root_var = HOST_PLUGIN_ROOT_VARS[host]
+    # Native Codex resolves cwd against the plugin root and passes args verbatim.
+    server_dir = f"{HOST_PLUGIN_ROOT_VARS.get(host, '.')}/{SERVER_DIR_NAME}"
     args = [
         "--python",
         PYTHON_SPEC,
         "--with-requirements",
-        f"{root_var}/{SERVER_DIR_NAME}/{CONSTRAINTS_FILENAME}",
+        f"{server_dir}/{CONSTRAINTS_FILENAME}",
         "--from",
-        f"{root_var}/{SERVER_DIR_NAME}/{wheel_name}",
+        f"{server_dir}/{wheel_name}",
         DEFAULT_SERVER_COMMAND,
     ]
     return UVX_COMMAND, args
 
 
-def _stdio_server_invocation(bundle_root: Path) -> tuple[str, list[str]]:
+def _stdio_server_invocation(bundle_root: Path) -> tuple[str, list[str], Path]:
     host_root = bundle_root / "codex"
     try:
         config = json.loads((host_root / "mcp.json").read_text(encoding="utf-8"))
@@ -285,11 +285,12 @@ def _stdio_server_invocation(bundle_root: Path) -> tuple[str, list[str]]:
             isinstance(arg, str) for arg in raw_args
         ):
             raise TypeError("expected a string command and string args")
-    except (OSError, UnicodeError, json.JSONDecodeError, KeyError, TypeError) as exc:
+        if server["cwd"] != ".":
+            raise ValueError("expected the plugin root as cwd")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
         raise BuildError(f"invalid bundled Codex MCP config: {exc}") from exc
 
-    root_var = HOST_PLUGIN_ROOT_VARS["codex"]
-    return command, [arg.replace(root_var, str(host_root)) for arg in raw_args]
+    return command, raw_args, host_root
 
 
 def _registered_core_tools(server_path: Path) -> set[str]:
@@ -308,7 +309,7 @@ def _verify_stdio(bundle_root: Path) -> None:
 
     from mcp import ClientSession, StdioServerParameters, stdio_client
 
-    command, args = _stdio_server_invocation(bundle_root)
+    command, args, plugin_cwd = _stdio_server_invocation(bundle_root)
     expected_tools = _registered_core_tools(
         Path(__file__).resolve().parents[1] / "src" / "app" / "server.py"
     )
@@ -322,7 +323,7 @@ def _verify_stdio(bundle_root: Path) -> None:
             "LLM_WIKI_DEFAULT_VAULT_ROOT": str(vault),
             "LLM_WIKI_VAULT_ROOT": str(vault),
         }
-        params = StdioServerParameters(command=command, args=args, env=env, cwd=cwd)
+        params = StdioServerParameters(command=command, args=args, env=env, cwd=plugin_cwd)
         async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
             initialized = await session.initialize()
             if not initialized.server_info or not initialized.server_info.name:

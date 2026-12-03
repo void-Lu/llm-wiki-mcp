@@ -19,7 +19,7 @@ $wikiPluginBundle = (Resolve-Path dist/wiki-plugins).Path
 
 如需在未提交改动时做本地开发构建，可显式传入 `--allow-dirty`；如需原地原子覆盖已有输出目录（推荐固定使用 `dist/wiki-plugins` 以便各宿主复用同一本地路径），可传入 `--force`。
 
-输出包含 `codex`、`claude`、`copilot`、`antigravity`、`dsh` 五个自包含安装目录以及本地市场清单。每个宿主目录自带 `server/llm_wiki_mcp-<version>-py3-none-any.whl`、`server/constraints.txt` 与简短的 `README.md`，MCP 配置均通过 `uvx` 与宿主插件目录变量启动，不含本机绝对路径。升级新版本时可用 `--force` 覆盖同一输出目录，完成后重开宿主会话。建议在宿主中只保留一个 `llm-wiki` MCP 注册，避免插件与原手工配置同时暴露同一套工具。
+输出包含 `codex`、`claude`、`copilot`、`antigravity`、`dsh` 五个自包含安装目录以及本地市场清单。每个宿主目录自带 `server/llm_wiki_mcp-<version>-py3-none-any.whl`、`server/constraints.txt` 与简短的 `README.md`。Codex 通过 `cwd: "."` 将 `uvx` 的相对参数定位到已安装的插件目录。Claude 展开 `${CLAUDE_PLUGIN_ROOT}`，Copilot 和 Antigravity 展开 `${PLUGIN_ROOT}`，DSH 由适配器根据安装目录展开同一变量。升级新版本时可用 `--force` 覆盖同一输出目录，完成后重开宿主会话。建议在宿主中只保留一个 `llm-wiki` MCP 注册，避免插件与原手工配置同时暴露同一套工具。
 
 ## 零配置 Vault、自定义初始化与重命名
 
@@ -50,15 +50,17 @@ uvx --python ">=3.11" --with-requirements $req --from $wheel llm-wiki-mcp config
 
 | 入口 | 状态 | 安装或载入 | 启用和检查 |
 | --- | --- | --- | --- |
-| Codex 桌面 / CLI | 支持 | 从输出根目录注册本地市场：`codex plugin marketplace add "$wikiPluginBundle"` 与 `codex plugin add llm-wiki@llm-wiki-local`。重新打开桌面端后进入本地市场。 | `codex mcp list --json` 可确认 `${PLUGIN_ROOT}` 已展开为插件缓存路径；在桌面端或 `/hooks` 中审核并信任 hook 后重开新会话。Codex 包使用 `.codex-plugin/plugin.json` 的顶层 `hooks` 字段（不要放会抑制 hook 的根目录 Agent Plugins `plugin.json`）。[OpenAI 打包文档](https://developers.openai.com/plugins/build/plugins#bundled-mcp-servers-and-lifecycle-hooks) |
+| Codex 桌面 / CLI | 支持 | 从输出根目录注册本地市场：`codex plugin marketplace add "$wikiPluginBundle"` 与 `codex plugin add llm-wiki@llm-wiki-local`。重新打开桌面端后进入本地市场。 | `codex mcp get llm-wiki --json` 应显示安装缓存内的 `cwd` 和相对的 `./server/...` 参数。在桌面端或 `/hooks` 中审核并信任 hook 后重开新会话。Codex 包用 `.codex-plugin/plugin.json` 的顶层 `hooks` 字段。[原生 MCP 路径解析](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/codex-mcp/src/plugin_config.rs#L323-L331) |
 | Claude Code CLI | 支持 | 使用支持 hook 参数数组的 Claude Code 2.1.139 或以上版本。临时试用：`claude --plugin-dir "$wikiPluginBundle/claude"`。持久安装：先运行 `claude plugin marketplace add "$wikiPluginBundle"`，再运行 `claude plugin install llm-wiki@llm-wiki-local`。 | 通过 `claude plugin validate` 或 `/plugin` 查看插件，使用插件命名空间中的 `shared-spec-vault` skill。[Claude Code 插件](https://code.claude.com/docs/en/plugins/overview) |
 | GitHub Copilot CLI | 支持 | `copilot --plugin-dir "$wikiPluginBundle/copilot"` 临时载入；支持本地路径安装的版本可执行 `copilot plugin install "$wikiPluginBundle/copilot"`。 | 在同一 CLI 会话确认插件和 MCP。[Copilot CLI 插件参考](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-plugin-reference) |
 | VS Code Copilot | 支持 | 选 Copilot harness。运行 **Chat: Install Plugin from Source**，选择输出目录中的 `copilot`。 | 在 Agent Customizations 查看插件和捆绑组件，在实际 Copilot 会话验证 hooks。[VS Code 插件安装](https://code.visualstudio.com/docs/agent-customization/agent-plugins#install-a-plugin-from-source) |
 | Google Antigravity CLI | 支持 | `agy plugin install "$wikiPluginBundle/antigravity"`。 | 用 `agy plugin validate --strict`、`agy plugin list` 和新会话的 `/hooks` 查看已载入配置。[Antigravity 插件](https://antigravity.google/docs/plugins) |
 | Google Antigravity for VS Code | 暂缓支持 | — | 扩展 1.13.0 实测虽能加载 hook 与 skill，但未向模型暴露插件内置 MCP 工具；本方案不采用写死绝对路径的用户级配置兜底，该入口交由后续流程跟进。 |
-| DeepSeek Harness | 支持 | 新建 profile 时，先用 `dsh --profile wiki --from-default-profile web --dump-config` 从 Web 模板初始化；执行 `dsh plugin --profile wiki add "$wikiPluginBundle/dsh"`，再用 `dsh --profile wiki` 启动。已有 `mcpManager` 与 `skills` 的应用 profile 可直接添加。 | 用 `dsh --profile wiki --dump-config` 核对配置层。版本范围与 `dsh.cmd` 路径见生成包中的 `dsh/README.md`。[DSH profile bundle](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/develop/basic/publish.md) |
+| DeepSeek Harness | 支持 | 新建 profile 时，先用 `dsh --profile wiki --from-default-profile web --dump-config` 从 Web 模板初始化，再执行 `dsh plugin --profile wiki add "file:$wikiPluginBundle/dsh"` 和 `dsh --profile wiki`。已有 `mcpManager` 与 `skills` 的应用 profile 可直接添加。 | 用 `dsh --profile wiki --dump-config` 核对配置层。版本范围与 `dsh.cmd` 路径见生成包中的 `dsh/README.md`。[DSH profile bundle](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/develop/basic/publish.md) |
 
 ## 验证一次实际会话
+
+`uv run pytest -q tests/test_wiki_plugins.py -k installed_codex_plugin` 使用独立 Codex 配置安装构建产物，通过 app-server 发现并调用 `wiki_status`，需要本机安装 Codex CLI。`--verify-stdio` 单独验证内置服务握手和工具列表。
 
 1. 在各入口开启新会话，调用 `wiki_status`，核对逻辑 vault 名；再问一个已知知识库能回答的问题，查看是否实际调用 `wiki_query`。
 2. 显式调用 `shared-spec-vault`，确认加载该 skill 和参考资料。涉及写入或变更时沿用当前任务授权。
