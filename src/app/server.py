@@ -530,7 +530,9 @@ def wiki_status(
     vaultRoot: str | None = None,
     verify_content: bool = False,
 ) -> dict[str, Any]:
-    """Return read-only vault health. Retrieval index readiness leaves content consistency unchecked by default.
+    """Return read-only vault health. Omit ``vault`` to use the configured default logical vault.
+
+    Retrieval index readiness leaves content consistency unchecked by default.
 
     Use detail="indexes", verify_content=true to compare indexed active pages against disk and count
     checked, mismatched, missing, and unreadable files.
