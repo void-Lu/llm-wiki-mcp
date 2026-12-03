@@ -25,4 +25,4 @@ Read the relevant contract before changing its implementation. The backend specs
 
 ## Validation
 
-Run `python .trellis/scripts/spec_lint.py` to check every Markdown spec in this directory, its source anchors, and the frozen core MCP tool registry.
+Run `python .trellis/scripts/spec_lint.py` to check every local Markdown spec, its source anchors, and the frozen core MCP tool registry. Run the same command with `--delivery` to check the tracked specs and verify the index links against Git. Provide intentionally ignored specs as local review material. Keep links in this shipped index pointed at tracked files.

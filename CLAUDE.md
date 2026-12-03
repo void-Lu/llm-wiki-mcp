@@ -8,7 +8,7 @@
 - 快速测试：`uv run pytest -m "not slow"`
 - 全量测试：`uv run pytest -n auto`
 - 质量检查：`uv run ruff check src tests`
-- 规范契约：`uv run python .trellis/scripts/spec_lint.py`
+- 规范契约：`uv run python .trellis/scripts/spec_lint.py`（本地）；加 `--delivery` 核对随仓文件与索引链接。
 - 插件构建及 stdio 冒烟：`uv run python scripts/build_wiki_plugins.py --output-dir <TEMP_DIR> --allow-dirty --force --verify-stdio`
 - 测试定位：单测命令为 `uv run pytest tests/<package>/test_<module>.py`；若本机报 `uv trampoline failed to canonicalize script path`，改用 `uv run python -m pytest`。
 - 插件模板在 `plugins/`；安装步骤见 [docs/wiki-plugin-installation.md](docs/wiki-plugin-installation.md)。Codex 包使用 `.codex-plugin/plugin.json`，不要添加根级 `plugin.json`。
@@ -17,7 +17,7 @@
 
 - Python 3.11+，`src/` layout；运行依赖为 `mcp`、`PyYAML`，向量功能使用可选 `vector` extra。
 - `llm-wiki-mcp` 入口为 [cli.py](src/app/cli.py)，`llm-wiki-mcp-server` 入口为 [server.py](src/app/server.py)。公开工具和注册约定见 server；init/config、retrieval-eval、索引生命周期、archive/repair/privacy admin 与 migration 走 CLI。
-- 后端质量、错误、数据库和目录规则从 [.trellis/spec/backend/index.md](.trellis/spec/backend/index.md) 按改动范围读取；spec lint 同时校验全部 backend spec、源码锚点和 11 个核心工具。
+- 后端质量、错误、数据库和目录规则从 [.trellis/spec/backend/index.md](.trellis/spec/backend/index.md) 按改动范围读取；spec lint 默认校验本地全部 backend spec、源码锚点和 11 个核心工具。`--delivery` 仅校验随仓规范，并核对索引链接与源码锚点的 Git 跟踪状态。
 - Vault 配置与握手身份见 [runtime-configuration.md](.trellis/spec/backend/runtime-configuration.md) 和 [runtime-provenance.md](.trellis/spec/backend/runtime-provenance.md)。请求优先使用逻辑名 `vault`；`vault_root` 与 `vaultRoot` 是互斥兼容项。
 - `wiki_status` 只读已存在的 query execution registry；首次查询前不物化 registry，具体状态字段见 runtime configuration spec。
 - Wiki 写入由 [page_mutation.py](src/wiki/page_mutation.py) 协调；durable Markdown 使用 `atomic_file`。页面、来源、H1、repair、archive 和插件契约见相关 backend specs。
