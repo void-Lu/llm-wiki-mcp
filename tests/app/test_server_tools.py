@@ -160,13 +160,19 @@ def test_mcp_client_protocol_calls_status_and_query(monkeypatch: pytest.MonkeyPa
             tools = (await client.list_tools()).tools
             status_tool = next(tool for tool in tools if tool.name == "wiki_status")
             assert isinstance(status_tool.input_schema, dict)
+            assert "Omit ``vault`` to use the configured default logical vault." in (status_tool.description or "")
 
-            status_result = await client.call_tool("wiki_status", {"vault": "primary"})
+            status_result = await client.call_tool("wiki_status", {})
             query_result = await client.call_tool("wiki_query", {"vault": "primary", "question": "hello"})
 
             assert status_result.is_error is False
             assert query_result.is_error is False
-            assert _tool_result_payload(status_result)["vault"] == "primary"
+            status_payload = _tool_result_payload(status_result)
+            assert status_payload["ok"] is True
+            assert status_payload["vault"] == "primary"
+            config = status_payload["config"]
+            assert isinstance(config, dict)
+            assert config["resolution_source"] == "default"
             assert _tool_result_payload(query_result) == {
                 "ok": True,
                 "code": "no_results",

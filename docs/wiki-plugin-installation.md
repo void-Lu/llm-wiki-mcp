@@ -10,6 +10,9 @@
 
 ## 构建插件包
 
+- MCP 工具描述来自服务端 docstring。五种宿主包共用同一份服务端 wheel。[MCP 服务端注册](../src/app/server.py) · [构建脚本](../scripts/build_wiki_plugins.py)
+- SessionStart hook 内嵌精简指引，DSH 注入完整指引。[精简指引](../plugins/session-guidance-digest.md) · [完整指引](../plugins/session-guidance.md)
+
 构建脚本默认要求 Git 工作区干净，从源码先构建 sdist 再生成 wheel，导出 `uv.lock` 对应的 `constraints.txt`，校验 wheel 顶层白名单，并同步各宿主 manifest 与本地市场版本号：
 
 ```powershell
@@ -62,10 +65,11 @@ uvx --python ">=3.11" --with-requirements $req --from $wheel llm-wiki-mcp config
 
 `uv run pytest -q tests/test_wiki_plugins.py -k installed_codex_plugin` 使用独立 Codex 配置安装构建产物，通过 app-server 发现并调用 `wiki_status`，需要本机安装 Codex CLI。`--verify-stdio` 单独验证内置服务握手和工具列表。
 
-1. 在各入口开启新会话，调用 `wiki_status`，核对逻辑 vault 名；再问一个已知知识库能回答的问题，查看是否实际调用 `wiki_query`。
-2. 显式调用 `shared-spec-vault`，确认加载该 skill 和参考资料。涉及写入或变更时沿用当前任务授权。
-3. 用临时 vault 测试候选和落库。先完成一个能产出可复用结论的示例任务，检查候选和 vault 状态。再明确请求保存相同结论，核对项目页、概念页或实体页及其引用。归档用一篇可复核的旧页测试 plan/apply 及恢复。
-4. 原始会话应使用完整、角色标记的可见记录。当前宿主无法提供完整记录时，可导出该会话后显式交由 `wiki_write_note` 保存。普通原始文件使用 `wiki_ingest`。
+1. 构建并按对应宿主入口更新插件。记录分发包和宿主实际加载的 `server/*.whl` 的 SHA-256，确认两者一致。若宿主直接从构建目录加载，记录实际加载路径与哈希。
+2. 在各入口开新会话。从 MCP 工具列表确认 `wiki_status` 描述说明了默认 vault 行为，再以 `{}` 调用，核对 `ok: true` 和返回的 `vault` 是否为预期逻辑名。用一个已知知识库能回答的问题确认会话实际调用 `wiki_query`。
+3. 显式调用 `shared-spec-vault`，确认加载该 skill 和参考资料。涉及写入或变更时沿用当前任务授权。
+4. 用临时 vault 测试候选和落库。先完成一个能产出可复用结论的示例任务，检查候选和 vault 状态。再明确请求保存相同结论，核对项目页、概念页或实体页及其引用。归档用一篇可复核的旧页测试 plan/apply 及恢复。
+5. 原始会话应使用完整、角色标记的可见记录。当前宿主无法提供完整记录时，可导出该会话后显式交由 `wiki_write_note` 保存。普通原始文件使用 `wiki_ingest`。
 
 ## 故障排查与卸载
 

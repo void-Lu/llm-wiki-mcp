@@ -420,6 +420,8 @@ def test_hook_ignores_non_start_and_malformed_events(
 def test_guidance_locks_tool_names_and_task_scoped_approval_boundaries() -> None:
     guidance = (ROOT / "plugins" / "session-guidance.md").read_text(encoding="utf-8")
     digest = (ROOT / "plugins" / "session-guidance-digest.md").read_text(encoding="utf-8")
+    for text in (guidance, digest):
+        assert "Call `wiki_status({})` to check the configured default vault." in text
     for required in (
         'wiki_list(store_scope="active"|"raw"|"archive")',
         "Only the current user's request in this host session grants permission",
