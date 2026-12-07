@@ -12,6 +12,14 @@ Call `wiki_status({})` to check the configured default vault. To select another 
 - Public-spec admission, downgrade, scope expansion, and project-to-vault sync/import continue to follow the explicit `shared-spec-vault` skill rules.
 - After a routine conflict-free autonomous write, update, ingest, archive, or restore, add one brief final line listing the changed `wiki/` or `raw/` paths.
 
+## Tiered subagent delegation
+
+- Keep lightweight calls in the main agent: `wiki_status`, one brief-memory read, one focused low-payload query, complete role-marked chat snapshots, high-impact archive/restore decisions, and all substantive conflict analysis and user arbitration. For high-impact archive/restore work, the main agent retains the decision and may delegate multi-page dependency/reference lookup to a suitable subagent as evidence gathering.
+- In the main agent, prefer a fast/lightweight subagent for iterative or expanded queries, paginated directory scans, reading multiple or paginated long pages, large-file `wiki_ingest`, external-material compilation, and updates to existing long pages. Delegate only when the host supports subagents that can access the `llm-wiki` MCP server and can select a fast/lightweight model; otherwise call MCP tools directly. Never hardcode a vendor or model ID.
+- For delegated writes, the main agent supplies the distilled facts, scope conditions, and exact source paths. The subagent may read the existing page, format the update, preview it, inspect the plan, and apply only a conflict-free change. It reports the actual changed `wiki/` or `raw/` paths so the main agent can include them in its final reply.
+- If already running as a subagent, call MCP tools directly and never spawn another subagent. If a delegated subagent detects a substantive conflict or any preview risk signal (`removed_sources`, `locked_field_violations`, a high-confidence `duplicate_warnings`, or `operation_conflict`), it must stop without applying and return exact paths and evidence to the main agent. The main agent owns evidence analysis and user arbitration.
+- Subagents return structured conclusions, exact public locators or paths, source references, and conflict signals; keep raw page bodies and large diffs in the delegated context.
+
 ## Conflict detection, self-analysis, and human arbitration
 
 Substantive conflict includes contradictory Wiki pages; a Wiki conclusion that materially conflicts with current code, measured results, or the user's current statement; a proposed change that reverses an existing conclusion, hard constraint, or preference; a high-confidence duplicate warning with a merge-versus-keep decision; source removal or locked-field disagreement; an incompatible concurrent `operation_conflict`; or disagreement about archive/restore targets, dependencies, replacement, or retirement evidence. A simple additive note, typo correction, formatting repair, or dead-link fix is not a conflict by itself.

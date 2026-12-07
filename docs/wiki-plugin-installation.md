@@ -71,6 +71,12 @@ uvx --python ">=3.11" --with-requirements $req --from $wheel llm-wiki-mcp config
 4. 用临时 vault 验证自主维护：完成一个能产出稳定、可复用结论的示例任务，核对对应页面、引用和回复末尾的变更路径。更新既有页先检查 preview，再应用无冲突修改；存在实质冲突时核对双方证据和推荐判断，并等待用户裁定。归档用有明确替代依据的页面验证 plan/apply 及恢复。
 5. 仅在完整、角色标记的可见会话有长期追溯价值或用户要求时保存 chat snapshot；选段不是完整会话。普通原始文件可按需用 `wiki_ingest` 单文件摄入。会话结束不自动写入 `raw/`。
 
+## 分级子代理委派
+
+插件指引会建议主代理将多轮/分页检索、读取多篇或长篇正文、大文件来源摄入、外部资料整理及既有长页更新委派给能访问 `llm-wiki` MCP 的轻量子代理。健康检查、单次简报或精确查询、完整 chat snapshot、高影响归档/恢复决策及实质冲突裁定留在主代理。宿主不支持 MCP 可访问的轻量子代理时，直接调用现有 MCP 工具。
+
+写入任务由主代理提供事实要点、适用范围和精确来源。子代理只应用无冲突的 preview；遇到实质冲突、`removed_sources`、`locked_field_violations`、高置信 `duplicate_warnings` 或 `operation_conflict` 时停止并回传路径和证据。子代理直接使用 MCP，不再递归派生。五宿主清单不绑定模型 ID。
+
 ## 故障排查与卸载
 
 - 若宿主启动 MCP 失败或超时，先确认 `uv` / `uvx` 在宿主进程的 `PATH` 中可见，再按上方命令用内置 wheel 执行一次 `llm-wiki-mcp status` 预热缓存并核对 vault 配置。

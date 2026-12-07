@@ -23,6 +23,11 @@
 
 ## 场景：Chat raw snapshot 与自主知识页维护
 
+重度或分页 Wiki 读取、大文件摄入、外部资料整理及既有长页更新可由主会话优先委派给
+可访问 `llm-wiki` MCP 的轻量子代理。主代理提供精炼事实、范围和精确来源；轻量调用、完整
+chat snapshot、高影响归档/恢复决定与实质冲突仲裁仍由主代理负责。子代理发现冲突或 preview
+风险字段时必须停止 apply 并回传精确路径和证据；子代理内直接调用 MCP，不递归派生。
+
 ### 1. 范围 / 触发条件
 
 - 修改 `ChatMemoryService`、`wiki_ingest`、`wiki_write_note`、`wiki_update` 或 raw

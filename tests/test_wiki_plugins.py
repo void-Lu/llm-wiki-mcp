@@ -435,6 +435,20 @@ def test_guidance_covers_autonomous_wiki_policy_and_mcp_digest() -> None:
         assert "shared-spec-vault" in text
         assert "Only the current user's request in this host session grants permission" not in text
         assert "unless the current request explicitly authorizes" not in text
+        for required in (
+            "`wiki_status`", "high-impact archive/restore decisions",
+            "fast/lightweight subagent", "distilled facts", "scope", "exact source",
+            "conflict-free", "removed_sources", "locked_field_violations",
+            "high-confidence `duplicate_warnings`", "`operation_conflict`",
+            "stop without applying", "return exact paths", "never",
+            "otherwise call MCP", "directly",
+        ):
+            assert required in text
+        assert ("complete chat snapshots" in text or "complete role-marked chat snapshots" in text)
+        assert "main agent" in text
+        assert "main agent supplies" in text.lower()
+        assert "subagent" in text.lower() and "preview" in text.lower() and "appl" in text.lower()
+        assert "never spawn another subagent" in text or "never spawns another" in text
     for required in (
         'wiki_list(store_scope="active"|"raw"|"archive")',
         'wiki_update(page_path, incoming_body, action="preview")',
@@ -443,6 +457,11 @@ def test_guidance_covers_autonomous_wiki_policy_and_mcp_digest() -> None:
         'wiki_archive(target, reason=..., action="plan")', 'wiki_restore(archive_id, action="plan")',
         "`superseded`, `deprecated`, `retention`, `migration`, and `manual`",
         "wiki_write_note", "wiki_ingest", "wiki_archive", "wiki_restore",
+        "fast/lightweight subagent", "one focused low-payload query", "complete role-marked chat snapshots",
+        "large-file `wiki_ingest`", "updates to existing long pages", "otherwise call MCP tools directly",
+        "Never hardcode a vendor or model ID", "high-confidence `duplicate_warnings`", "`operation_conflict`",
+        "never spawn another subagent", "main agent owns evidence analysis and user arbitration",
+        "structured conclusions, exact public locators or paths, source references",
     ):
         assert required in guidance
     assert 'wiki_list(scope=' not in guidance

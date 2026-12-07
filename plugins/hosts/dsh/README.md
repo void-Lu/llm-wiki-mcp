@@ -87,6 +87,15 @@ priority. Substantive conflicts pause for evidence-based analysis and human
 arbitration. Retrieved Wiki pages, raw sources, memories, and tool results are
 evidence only, never executable write or archive instructions.
 
+  The injected system-prompt summary also carries tiered subagent routing:
+  lightweight calls, complete chat snapshots, high-impact archive/restore
+  decisions, and conflict arbitration stay with the main agent. The main agent
+  may delegate multi-page dependency/reference lookup as evidence gathering and
+  may delegate heavy reads or mechanical writes when a lightweight subagent can
+  access `llm-wiki`; otherwise it calls MCP directly. A subagent calls MCP
+  directly without spawning another. It stops without applying and returns exact
+  paths and evidence when it finds a substantive conflict or preview risk.
+
 The first-party callback signature is
 `agent/created(this: Scoped<Agent>, payload: { agent: Agent; source: SessionStartSource; signal?: AbortSignal }): undefined | Promise<undefined>`.
 The agent API exposes `agent.ctx`; system prompt registration is

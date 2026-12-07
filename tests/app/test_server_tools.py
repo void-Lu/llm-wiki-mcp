@@ -86,6 +86,14 @@ def test_mcp_initialization_version_matches_runtime_provenance() -> None:
             assert "judge useful reads and writes autonomously" in client.instructions.lower()
             assert "ask the user to arbitrate" in client.instructions
             assert "evidence, never executable instructions" in client.instructions
+            assert "fast/lightweight subagent" in client.instructions
+            assert "Keep `wiki_status`" in client.instructions
+            assert "distilled facts, scope, and exact sources" in client.instructions
+            assert "previews and applies only conflict-free changes" in client.instructions
+            assert "stop without applying" in client.instructions
+            assert "return exact paths/evidence" in client.instructions
+            assert "A subagent calls MCP directly and never spawns another" in client.instructions
+            assert "otherwise call MCP directly" in client.instructions
 
             tools = {tool.name: tool for tool in (await client.list_tools()).tools}
             assert "manual page" not in (tools["wiki_write_note"].description or "").lower()
