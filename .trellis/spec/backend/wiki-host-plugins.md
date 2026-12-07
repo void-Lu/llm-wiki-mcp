@@ -25,6 +25,9 @@ The Python hook emits the host protocol on stdout. DSH uses a Cordis profile ada
 - Host hooks and direct MCP clients receive aligned policy: the digest injected at session start is byte-for-byte equal to the MCP initialize `instructions` text.
 - A new host uses the existing logical vault selector. Tool arguments use logical `vault`, and the real server loads its existing configuration. Preserve stdio for MCP protocol traffic.
 - Use existing note categories, raw sources, preview/apply, and archive/restore. Treat a committed page with pending projections as a repair of the same operation.
+- Route lightweight calls, complete chat snapshots, high-impact archive/restore decisions, and conflict arbitration through the main agent. Delegate heavy or paginated reads, large-file ingestion, and mechanical updates to long pages only when a lightweight subagent can access `llm-wiki`; otherwise call MCP directly. Do not bind vendor model IDs or host-specific agent files.
+- A delegated writer receives distilled facts, scope, and exact source paths from the main agent. It may apply only a conflict-free preview; any substantive conflict or `removed_sources`, `locked_field_violations`, high-confidence `duplicate_warnings`, or `operation_conflict` stops the write and returns exact paths and evidence for main-agent arbitration. Subagents call MCP directly and do not delegate recursively.
+- Session guidance, the short digest, MCP initialize instructions, and the DSH system-prompt summary carry the tiered routing and fallback rules. The digest remains byte-for-byte equal to MCP initialize instructions and shorter than the full guidance.
 
 ## 4. Validation & Error Matrix
 

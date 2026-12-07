@@ -23,6 +23,8 @@ uv sync --extra dev --extra vector
 可将内置 MCP 服务端 wheel、完整的 `shared-spec-vault` 与会话 hooks 装配成自包含的本地插件，覆盖 Codex、Claude Code、GitHub Copilot、Google Antigravity CLI 和 DeepSeek Harness（无需克隆仓库或手工 `uv sync`）。
 安装入口、首次预热、验证步骤与暂缓项见[宿主插件安装](docs/wiki-plugin-installation.md)。
 
+会话指引按操作重量分流：主代理保留轻量查询、完整对话快照、高影响归档决策和实质冲突裁定；支持访问 `llm-wiki` MCP 且可选轻量模型时，重度读取、大文件摄入和既有长页机械更新优先交给子代理。子代理遇冲突或预览风险必须停止写入并回传证据；当前已在子代理中或宿主能力不足时直接调用 MCP。详见 [ADR-0018](docs/adr/0018-tiered-subagent-offload-for-wiki-operations.md)。
+
 ### MCP SDK 2.x
 
 运行依赖固定在 `mcp>=2,<3`。stdio 启动方式和现有 MCP 客户端配置保持不变；服务器握手版本由运行时 provenance 通过 `MCPServer(..., version=...)` 公开上报。
