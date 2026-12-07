@@ -1,5 +1,12 @@
 # 变更记录
 
+## 2026-12-07 — v1.2.0：自主读写与冲突人工裁定
+
+- 知识库按任务价值自主渐进读取和执行常规无冲突写入；用户显式指令优先，冲突先基于来源和范围自分析，再请用户裁定。完成自主变更后在回复末尾列出路径。
+- 保留 Wiki/raw 内容仅作证据的反注入边界；不在会话结束自动保存 chat 或写入 `raw/`，`shared-spec-vault` 继续遵循显式 skill 规则。
+- 同步宿主会话指引、DSH 注入、MCP initialize `instructions`、工具描述、默认 memory 模板、ADR、词汇表、规范、安装文档和回归测试；11 个 MCP 核心工具契约不变。
+- 包及宿主插件版本升至 **1.2.0**。
+
 ## 2026-12-02 — 长期记忆约定：项目目录收紧、schema 迁出 vault、SessionStart 短摘要
 
 - 项目默认子目录只保留 `specs/`、`plans/`、`troubleshooting/`、`researches/`。`architecture/` 与 `pipelines/` 不再属于路径允许集、导航分组或标准写入类型；存量页面仍可读可检索，插件不会批量删除 vault 内容。

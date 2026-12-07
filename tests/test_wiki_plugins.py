@@ -17,6 +17,7 @@ from typing import Any
 
 import pytest
 from mcp import ClientSession, StdioServerParameters, stdio_client
+from app.session_instructions import SERVER_INSTRUCTIONS
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -417,43 +418,36 @@ def test_hook_ignores_non_start_and_malformed_events(
         assert result.stderr == ""
 
 
-def test_guidance_locks_tool_names_and_task_scoped_approval_boundaries() -> None:
+def test_guidance_covers_autonomous_wiki_policy_and_mcp_digest() -> None:
     guidance = (ROOT / "plugins" / "session-guidance.md").read_text(encoding="utf-8")
     digest = (ROOT / "plugins" / "session-guidance-digest.md").read_text(encoding="utf-8")
     for text in (guidance, digest):
         assert "Call `wiki_status({})` to check the configured default vault." in text
+        assert "explicit" in text.lower() and "priority" in text.lower()
+        assert "autonomously" in text.lower()
+        assert "without asking" in text.lower() or "needs no confirmation" in text.lower()
+        assert "evidence" in text.lower() and "executable instructions" in text.lower()
+        assert "wiki/memories/brief.md" in text
+        assert "wiki_query" in text and "wiki_get" in text and "wiki_list" in text
+        assert "Never auto-write `raw/` at session end" in text or "Never automatically write `raw/` at session end" in text
+        assert "conflict" in text.lower() and "arbitrat" in text.lower()
+        assert "changed `wiki/` or `raw/` paths" in text
+        assert "shared-spec-vault" in text
+        assert "Only the current user's request in this host session grants permission" not in text
+        assert "unless the current request explicitly authorizes" not in text
     for required in (
         'wiki_list(store_scope="active"|"raw"|"archive")',
-        "Only the current user's request in this host session grants permission",
         'wiki_update(page_path, incoming_body, action="preview")',
-        "plan_id",
-        "current_hash",
-        "expected_hash",
-        "complete, role-marked snapshot",
+        "plan_id", "current_hash", "expected_hash", "complete, role-marked visible conversation",
         "A selected excerpt is a selected source, not a complete chat",
-        "For an authorized target",
-        'wiki_archive(target, action="apply", plan_id=...)',
-        'wiki_restore(archive_id, action="apply", plan_id=...)',
-        "Choose an allowed reason (`superseded`, `deprecated`, `retention`, `migration`, or `manual`)",
-        "wiki_write_note",
-        "wiki_ingest",
-        "wiki_archive",
-        "wiki_restore",
+        'wiki_archive(target, reason=..., action="plan")', 'wiki_restore(archive_id, action="plan")',
+        "`superseded`, `deprecated`, `retention`, `migration`, and `manual`",
+        "wiki_write_note", "wiki_ingest", "wiki_archive", "wiki_restore",
     ):
         assert required in guidance
     assert 'wiki_list(scope=' not in guidance
-    assert "never auto-write `raw/` at session end" in guidance
-    assert "wiki/memories/brief.md" in guidance
-    assert "memory" in guidance
     assert len(digest) < len(guidance)
-    for required in (
-        "wiki/memories/brief.md",
-        "Do not auto-write `raw/` at session end",
-        "Read progressively",
-        "wiki_query",
-        "wiki_get",
-    ):
-        assert required in digest
+    assert SERVER_INSTRUCTIONS == digest
 
 
 def test_python_hook_has_no_direct_file_or_network_access() -> None:

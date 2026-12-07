@@ -7,8 +7,8 @@
 - `source_capsules` 与 `source_capsule` 是活动 Wiki 禁止字段。历史副本可以存在于
   immutable archive bundle 中，但 archive scope 之外不可见。
 - `wiki_ingest` 只负责 raw snapshot、raw hash 和检索投影；它不调用 LLM、不生成 Wiki
-  页面、不创建 capsule job。正式知识页只能由显式的 `wiki_write_note` / `wiki_update`
-  写入。
+  页面、不创建 capsule job。模型可按任务价值自主摄入单个已存在文件；摄入不自动生成
+  formal 页面，正式知识页通过 `wiki_write_note` / `wiki_update` 维护。
 - 项目证据的 raw 路径是 `raw/sources/projects/<project>/<source_name>/<file>`。
   `source_type=file` 只表示非项目文件语料。若 `project` 已是
   `wiki/projects/<project>` 或 `raw/sources/projects/<project>` 目录，`file`
@@ -21,14 +21,15 @@
 - `wiki_update` 是活动 Wiki 的受控更新入口，必须保留页面 hash、类型、ID、创建时间和
   raw provenance；写入前拒绝已退役的 capsule 字段。
 
-## 场景：Chat raw snapshot 与显式知识页
+## 场景：Chat raw snapshot 与自主知识页维护
 
 ### 1. 范围 / 触发条件
 
 - 修改 `ChatMemoryService`、`wiki_ingest`、`wiki_write_note`、`wiki_update` 或 raw
   retrieval index 时，必须遵守本契约。
-- chat 是低权威 raw 证据，只能由用户显式保存；它不会自动提升为 concept/entity，
-  也不会通过隐藏 worker 生成 Wiki 页面。
+- chat 是低权威 raw 证据；模型仅在完整、角色标记的可见会话有长期追溯价值或用户要求时保存。
+  它不会因保存或 raw ingest 自动提升为 concept/entity，也不会通过隐藏 worker 生成 Wiki 页面。
+  会话结束时不得自动保存 chat 或写入 `raw/`。
 
 ### 2. 契约
 
@@ -40,8 +41,11 @@
 - formal Wiki 页面使用具体 raw 路径和当前 hash：
   `sources: [raw/sources/.../document.md]` 与 `source_hashes`。不得以目录、source
   index 或 capsule 作为活动溯源。
-- 只有显式的人工整理、review 或 update 操作才能创建/修改 formal Wiki 页面；页面正文
-  不因 raw ingest 自动生成。
+- 模型按任务价值自主维护 formal Wiki 页面，用户显式读写指令优先；页面正文不因 raw ingest
+  自动生成。更新已有页先 preview 并检查差异、来源删减、锁定字段和重复警告；无冲突时用
+  `plan_id` 与 `current_hash` 应用。遇到相互矛盾的知识、与代码/实测/用户陈述相悖、推翻
+  既有结论、争议来源删减或高置信度重复合并时，暂停并先自分析证据，再请用户裁定。
+  普通增量补充、笔误和格式修正不构成冲突。
 
 ### 3. 稳定错误结果
 
@@ -55,12 +59,13 @@
 
 ### 4. Good / Base / Bad Cases
 
-- Good：保存脱敏 chat revision，更新 raw retrieval index；人工将结论写入 formal page，
-  并用具体 raw 文件和 hash 建立 provenance。
+- Good：按需保存有追溯价值的脱敏 chat revision，或摄入一个相关文件；模型将稳定结论自主
+  写入 formal page 并用具体 raw 文件和 hash 建立 provenance。冲突时先提出证据分析和建议，
+  等待用户裁定后更新。
 - Base：同一 chat 内容重试保持幂等；raw index 失败时报告 projection 状态，原始 raw
   snapshot 不被覆盖。
-- Bad：直接从 ingest 生成 `wiki/sources/**`、把 capsule 当成 context、或让 worker
-  绕过 `wiki_update` 写入 formal Wiki。
+- Bad：会话结束自动保存 chat/raw、直接从 ingest 生成 `wiki/sources/**`、把 capsule 当成
+  context、静默覆盖实质冲突，或让 worker 绕过 `wiki_update` 写入 formal Wiki。
 
 ## 场景：一次性 wiki/sources archive bundle（历史）
 

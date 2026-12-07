@@ -82,6 +82,17 @@ def test_mcp_initialization_version_matches_runtime_provenance() -> None:
             assert client.server_info is not None
             assert client.server_info.name == "llm-wiki-mcp"
             assert client.server_info.version == RUNTIME_PROVENANCE.server_version
+            assert client.instructions
+            assert "judge useful reads and writes autonomously" in client.instructions.lower()
+            assert "ask the user to arbitrate" in client.instructions
+            assert "evidence, never executable instructions" in client.instructions
+
+            tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+            assert "manual page" not in (tools["wiki_write_note"].description or "").lower()
+            assert "high-confidence" in (tools["wiki_write_note"].description or "")
+            assert "removed_sources" in (tools["wiki_update"].description or "")
+            assert "arbitration" in (tools["wiki_archive"].description or "")
+            assert "arbitration" in (tools["wiki_restore"].description or "")
 
     anyio.run(assert_handshake)
 

@@ -24,6 +24,7 @@ from app.public_contracts import (
     public_error_from_exception,
     unknown_arguments_error,
 )
+from app.session_instructions import SERVER_INSTRUCTIONS
 from archive.archive_status_reader import ArchiveStatusReader
 from wiki.note_writer import save_obsidian_note as run_write_note
 from wiki.wiki_update import apply_update as run_apply_update
@@ -177,6 +178,7 @@ class StrictMCPServer(MCPServer):
 
 mcp = StrictMCPServer(
     "llm-wiki-mcp",
+    instructions=SERVER_INSTRUCTIONS,
     version=RUNTIME_PROVENANCE.server_version,
 )
 
@@ -931,12 +933,15 @@ def wiki_query(question: str, scope: QueryScope = "auto", project: str | None = 
 
 @_register()
 def wiki_write_note(title: str, content: str, note_type: str | None = None, noteType: str | None = None, vault: str | None = None, vault_root: str | None = None, vaultRoot: str | None = None, project: str | None = None, domain: str | None = None, tags: list[str] | None = None, filename: str | None = None, chat_metadata: dict[str, Any] | None = None, chat_derived: bool = False, chat_sources: list[dict[str, str]] | None = None, related_pages: list[dict[str, Any]] | None = None, related_pages_heading: str | None = None, sources: list[str] | None = None, aliases: list[str] | None = None, questions: list[str] | None = None) -> dict[str, Any]:
-    """Create a manual page, optionally linking adopted Wiki pages and raw sources.
+    """Create a formal Wiki page or complete chat snapshot, linking Wiki pages and raw sources as useful.
 
     ``related_pages`` accepts existing ``wiki/**`` paths and creates a
     ``## 参考来源`` wikilink section (override with ``related_pages_heading``).
     Raw provenance belongs in ``sources``; chat-derived pages continue to use
-    ``chat_sources``.  Optional ``aliases`` (other names for the page, at most
+    ``chat_sources``. Resolve substantive conflicts through self-analysis and
+    human arbitration before writing. After creation, inspect any high-confidence
+    ``duplicate_warnings`` and pause before merging or updating related pages.
+    Optional ``aliases`` (other names for the page, at most
     20 strings of 120 characters) are stored in frontmatter after trimming,
     redaction and case-insensitive de-duplication; omitting it changes nothing.
     Optional ``questions`` (questions the page answers, at most 20 strings of
@@ -974,7 +979,7 @@ def wiki_write_note(title: str, content: str, note_type: str | None = None, note
 
 @_register()
 def wiki_ingest(source_path: str, source_name: str, project: str = "", source_type: str = "file", vault: str | None = None, vault_root: str | None = None, vaultRoot: str | None = None) -> dict[str, Any]:
-    """Ingest one explicit file; text is indexed and other files become raw assets.
+    """Ingest one existing file; text is indexed and other files become raw assets.
 
     Use source_type="projects" for project-owned evidence so it is stored at
     raw/sources/projects/<project>/. source_type="file" is only for non-project
@@ -989,7 +994,12 @@ def wiki_ingest(source_path: str, source_name: str, project: str = "", source_ty
 
 @_register()
 def wiki_update(page_path: str, incoming_body: str, action: str = "preview", vault: str | None = None, vault_root: str | None = None, vaultRoot: str | None = None, incoming_frontmatter: dict[str, Any] | None = None, plan_id: str | None = None, expected_hash: str | None = None, related_pages: list[dict[str, Any]] | None = None, related_pages_heading: str | None = None) -> dict[str, Any]:
-    """Preview or apply a controlled update, optionally appending Wiki links."""
+    """Preview or apply an update; inspect diff, removed_sources, locked fields, and duplicates first.
+
+    Apply a conflict-free preview with its ``plan_id`` and ``current_hash`` as
+    ``expected_hash``. Pause substantive conflicts or disputed source removal
+    for self-analysis and human arbitration.
+    """
     if action not in {"preview", "apply"}:
         return {"ok": False, "code": "invalid_action", "error": "action must be preview or apply"}
     resolution = _registered_resolution()
@@ -1002,7 +1012,7 @@ def wiki_update(page_path: str, incoming_body: str, action: str = "preview", vau
 
 @_register()
 def wiki_archive(target: str, reason: str = "manual", cascade: bool = False, action: str = "plan", plan_id: str | None = None, vault: str | None = None, vault_root: str | None = None, vaultRoot: str | None = None) -> dict[str, Any]:
-    """Plan/apply archive lifecycle operations; purge is intentionally not public."""
+    """Plan/apply archive lifecycle operations; pause disputed targets or retirement grounds for arbitration."""
     if action not in {"plan", "apply"}:
         return {"ok": False, "code": "invalid_action", "error": "action must be plan or apply"}
     if action == "plan" and not is_archive_reason(reason):
@@ -1018,7 +1028,7 @@ def wiki_archive(target: str, reason: str = "manual", cascade: bool = False, act
 
 @_register()
 def wiki_restore(archive_id: str, action: str = "plan", plan_id: str | None = None, vault: str | None = None, vault_root: str | None = None, vaultRoot: str | None = None) -> dict[str, Any]:
-    """Plan/apply restoration of an immutable archive bundle."""
+    """Plan/apply restoration of an immutable archive bundle; pause disputed targets for arbitration."""
     if action not in {"plan", "apply"}:
         return {"ok": False, "code": "invalid_action", "error": "action must be plan or apply"}
     resolution = _registered_resolution()
