@@ -117,13 +117,13 @@ class ArchivePlanner:
             frontmatter, _ = split_frontmatter(path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError):
             return [{"code": "archive_content_unreadable", "target": rel}]
-        generated = frontmatter.get("generated") is True
         lifecycle = str(frontmatter.get("lifecycle") or frontmatter.get("status") or "")
-        if not generated and not explicit:
-            return [{"code": "manual_page_protected", "target": rel}]
         if lifecycle in {"stale", "review_required"}:
             return [{"code": "archive_lifecycle_ineligible", "target": rel, "lifecycle": lifecycle}]
-        if generated and lifecycle not in {"superseded", "deprecated", "archive-ready"}:
+        # Explicit authorized archives (including legacy migration) may retire
+        # an active wiki page. Non-explicit/cascade still requires a terminal
+        # lifecycle, now that generated no longer distinguishes page ownership.
+        if not explicit and lifecycle not in {"superseded", "deprecated", "archive-ready"}:
             return [{"code": "archive_lifecycle_ineligible", "target": rel, "lifecycle": lifecycle or "active"}]
         if lifecycle == "superseded" and not frontmatter.get("replaced_by"):
             return [{"code": "replaced_by_required", "target": rel}]

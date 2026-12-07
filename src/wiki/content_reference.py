@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from common.privacy_policy import LocatorError, normalize_vault_relative
+from wiki.wiki_paths import is_shared_spec_script_path
 
 StoreScope = Literal["active", "raw", "archive"]
 ObjectKind = Literal["page", "source", "asset"]
@@ -129,7 +130,7 @@ class ContentRefV1:
 def content_kind_for_identity(identity: str) -> ObjectKind:
     """Return the catalog kind for a normalized vault-relative identity."""
 
-    return "page" if Path(identity).suffix.casefold() in _TEXT_SUFFIXES else "asset"
+    return "page" if Path(identity).suffix.casefold() in _TEXT_SUFFIXES or is_shared_spec_script_path(identity) else "asset"
 
 
 def content_scope_for_query_hit(

@@ -55,18 +55,10 @@ def _refresh_overview_full(root: Path) -> dict[str, Any]:
             "error": "refusing to overwrite non-generated wiki page",
         }
     projects = [path for path in (wiki_root / "projects").iterdir() if path.is_dir()] if (wiki_root / "projects").exists() else []
-    markdown_pages = [path for path in wiki_root.rglob("*.md") if path.name not in {"index.md", "log.md", "overview.md"}]
-    generated = 0
-    manual = 0
-    for path in markdown_pages:
-        frontmatter = _read_frontmatter(path)
-        if frontmatter.get("generated") is True:
-            generated += 1
-        else:
-            manual += 1
+    pages = len([path for path in wiki_root.rglob("*.md") if path.name not in {"index.md", "log.md", "overview.md"}])
 
     recent = read_recent_log_entries(root, limit=5)
-    return _write_overview(target, len(projects), generated, manual, recent)
+    return _write_overview(target, len(projects), pages, recent)
 
 
 def _refresh_overview_incremental(
@@ -125,75 +117,65 @@ def _refresh_overview_incremental(
     projects_root = wiki_root / "projects"
     projects = [path for path in projects_root.iterdir() if path.is_dir()] if projects_root.exists() else []
 
-    current_generated: bool | None = None
-    if page.is_file():
-        current_generated = _read_frontmatter(page).get("generated") is True
-    else:
+    if not page.is_file():
         if created is False:
             # The deleted page is gone, so its count cannot be decremented
             # here; the repair full channel corrects the drift, as with
             # archive deletion below.
-            generated, manual = counts or (0, 0)
             recent = read_recent_log_entries(root, limit=5)
-            return _write_overview(target, len(projects), generated, manual, recent)
+            return _write_overview(target, len(projects), counts or 0, recent)
         return {
             "ok": False,
             "code": "changed_path_missing",
             "error": "changed Wiki page is missing",
         }
 
-    generated, manual = counts or (0, 0)
+    pages = counts or 0
     # Archive deletion is retrieval-only and does not enter this incremental
     # projection; G1's repair full channel corrects any count drift.
     if created is True:
-        if current_generated:
-            generated += 1
-        else:
-            manual += 1
+        pages += 1
 
     recent = read_recent_log_entries(root, limit=5)
-    return _write_overview(target, len(projects), generated, manual, recent)
+    return _write_overview(target, len(projects), pages, recent)
 
 
-def _write_overview(target: Path, projects: int, generated: int, manual: int, recent: list[str]) -> dict[str, Any]:
+def _write_overview(target: Path, projects: int, pages: int, recent: list[str]) -> dict[str, Any]:
     lines = [
         "# Overview",
         "",
         "## Counts",
         f"- Projects: {projects}",
-        f"- Generated pages: {generated}",
-        f"- Manual pages: {manual}",
+        f"- Pages: {pages}",
         "",
         "## Recent Log Entries",
         *(recent or ["- 无"]),
         "",
     ]
-    rendered = render_page({"type": "overview", "generated": True}, "\n".join(lines), title_heading=None)
+    rendered = render_page({"type": "overview"}, "\n".join(lines), title_heading=None)
     encoded = rendered.encode("utf-8")
     if not target.is_file() or target.read_bytes() != encoded:
         atomic_write_text(target, rendered)
     return {"ok": True, "path": "wiki/overview.md"}
 
 
-def _overview_counts(text: str) -> tuple[int, int] | None:
+def _overview_counts(text: str) -> int | None:
     values: dict[str, int] = {}
     for line in text.splitlines():
-        for label in ("Projects", "Generated pages", "Manual pages"):
+        for label in ("Projects", "Pages", "Generated pages", "Manual pages"):
             prefix = f"- {label}: "
             if line.startswith(prefix):
                 try:
                     values[label] = int(line[len(prefix) :])
                 except ValueError:
                     return None
-    if set(values) == set():
+    if not values:
         frontmatter, body = split_frontmatter(text)
-        if frontmatter.get("type") == "overview" and frontmatter.get("generated") is True and body.strip() == _OVERVIEW_BOOTSTRAP_BODY:
-            return 0, 0
-    if set(values) != {"Projects", "Generated pages", "Manual pages"}:
-        return None
-    return values["Generated pages"], values["Manual pages"]
+        if frontmatter.get("type") == "overview" and body.strip() == _OVERVIEW_BOOTSTRAP_BODY:
+            return 0
+    if "Pages" in values:
+        return values["Pages"]
+    if "Generated pages" in values and "Manual pages" in values:
+        return values["Generated pages"] + values["Manual pages"]
+    return None
 
-
-def _read_frontmatter(path: Path) -> dict[str, Any]:
-    frontmatter, _ = split_frontmatter(path.read_text(encoding="utf-8"))
-    return frontmatter

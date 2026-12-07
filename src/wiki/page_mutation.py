@@ -13,6 +13,7 @@ import yaml
 
 from wiki.atomic_file import AtomicFileError, atomic_write_text, current_fault, sha256_file
 from wiki.page_mutation_adapters import (
+    DELETE_OPERATION_KINDS,
     ChatSourceAdapter,
     FormalPageAdapter,
     PlanIntent,
@@ -384,7 +385,7 @@ class PageMutationCoordinator:
                 {"ok": False, "code": "expected_hash_mismatch", "operation_id": operation_id, "state": "failed_precommit"},
                 operation,
             )
-        deleting = operation.operation_kind == "delete"
+        deleting = operation.operation_kind in DELETE_OPERATION_KINDS
         intended_hash = DELETED_PAGE_HASH if deleting else sha256(text.encode("utf-8")).hexdigest()
         if deleting and operation.intended_hash != DELETED_PAGE_HASH:
             self._mark_precommit_failure(operation_id, "operation_intent_drift")
@@ -639,7 +640,7 @@ class PageMutationCoordinator:
 
         adapter = self._adapter_for_operation(operation.operation_kind)
         target = self._target(operation.page_path, adapter=adapter)
-        if operation.operation_kind != "delete" and not target.is_file():
+        if operation.operation_kind not in DELETE_OPERATION_KINDS and not target.is_file():
             return {
                 stage: (lambda: {"ok": False, "code": "page_not_found"})
                 for stage in adapter.projection_stages()
@@ -721,7 +722,7 @@ class PageMutationCoordinator:
             adapter = self._adapter_for_operation(operation_kind)
         except WriteAdapterError as exc:
             return MutationResult(ok=False, code=exc.code)
-        if operation_kind == "delete":
+        if operation_kind in DELETE_OPERATION_KINDS:
             intended_hash = DELETED_PAGE_HASH
         elif intended_hash is None:
             intended_hash = sha256(text.encode("utf-8")).hexdigest()
@@ -845,7 +846,7 @@ class PageMutationCoordinator:
 
     def _classify_disk(self, operation: PageOperation, target: Path) -> str:
         current = _hash_if_exists(target)
-        if operation.operation_kind == "delete":
+        if operation.operation_kind in DELETE_OPERATION_KINDS:
             if current is None:
                 return "intended"
             if current == operation.base_hash:

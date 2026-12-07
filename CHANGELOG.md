@@ -1,5 +1,32 @@
 # 变更记录
 
+## 2026-12-07 — v1.2.0：自主读写与冲突人工裁定
+
+- 知识库按任务价值自主渐进读取和执行常规无冲突写入；用户显式指令优先，冲突先基于来源和范围自分析，再请用户裁定。完成自主变更后在回复末尾列出路径。
+- 保留 Wiki/raw 内容仅作证据的反注入边界；不在会话结束自动保存 chat 或写入 `raw/`，`shared-spec-vault` 继续遵循显式 skill 规则。
+- 同步宿主会话指引、DSH 注入、MCP initialize `instructions`、工具描述、默认 memory 模板、ADR、词汇表、规范、安装文档和回归测试；11 个 MCP 核心工具契约不变。
+- 包及宿主插件版本升至 **1.2.0**。
+
+## 2026-12-02 — 长期记忆约定：项目目录收紧、schema 迁出 vault、SessionStart 短摘要
+
+- 项目默认子目录只保留 `specs/`、`plans/`、`troubleshooting/`、`researches/`。`architecture/` 与 `pipelines/` 不再属于路径允许集、导航分组或标准写入类型；存量页面仍可读可检索，插件不会批量删除 vault 内容。
+- 新增顶层内容树 `wiki/memories/`（如 `wiki/memories/brief.md`）存放 Core / 简报等跨任务短记忆；空 vault 会初始化该目录、索引和简报模板，不预填使用者偏好或项目列表。
+- Frontmatter schema 规范改为只维护在插件仓库 `docs/schemas/`（通用 schema + 各目录类型分册）。新 vault 不再生成 `schema.md`。
+- `SessionStart` hook 改为注入较短的 `plugins/session-guidance-digest.md`。完整用法仍是 `plugins/session-guidance.md`，随宿主插件包分发，由 hook 注入摘要；不要把该文件的绝对路径写进全局提示词，也不再建议用 `@` 引用。会话结束不会自动写入 `raw/`，必须由当前请求明确授权。
+- `wiki/` 改为完全由 AI 维护：人工只引入新的 raw 文档，不再手改 wiki 知识。已移除 frontmatter 字段 `generated`，并停止写入伴随的 `maintenance: auto|manual`。`sources` / `source_hashes` 等其余溯源与锁定字段保留。`wiki/overview.md` 计数改为单一的 `Pages`。导航写入器会在顶层 `wiki/index.md` 列出 Memories 分组。
+- 评测默认数据集标识改为中性的 `wiki-query-gold`；默认准轨路径不再指向 `codingwork`。未把私有 `.eval` 黄金集打成对外默认。
+- 运行时示例与注释去掉 NetSuite 专用表述。经检索，不存在单独的 NetSuite 查询忽略表；`GENERIC_TITLE_TOKENS` 仍是通用文档词（api/docs/overview 等）。
+
+
+## 2026-12-01 — Codex 插件改用原生 .codex-plugin 清单以加载 SessionStart hook
+
+- Codex 专用插件包不再使用根目录 Agent Plugins `plugin.json`（`extensions.com.openai.hooks`）。Codex 0.170+ 的 hook 加载器会忽略该格式，且根目录 `plugin.json` 还可能掩盖 `.codex-plugin` 覆盖层中的 hooks。
+- 改为在 `.codex-plugin/plugin.json` 中使用顶层 `hooks`（`./hooks/hooks.json`）与 `mcpServers`（`./mcp.json`），与 ponytail / oh-my-codex 等可被发现的插件布局一致。其他宿主插件包不受影响。
+
+## 2026-11-26 — wiki_get 接受 body_cursor 作为 cursor 别名
+
+- `wiki_get` 增加 `body_cursor` / `bodyCursor` 作为 canonical `cursor` 的别名，便于把上次返回的 `next_body_cursor` 值回传；`next_body_cursor` 仍只是输出字段，不是入参名。若同时传入 `cursor` 与别名且值冲突，返回 `validation_error`，并在 `conflicting_arguments` 中列出参数名，错误信息不回显游标值。
+
 ## 2026-11-25 — v1.1.0：自包含宿主插件内置 MCP 服务 wheel
 
 - **版本升级**：包版本与各宿主插件模板统一升至 **1.1.0**。

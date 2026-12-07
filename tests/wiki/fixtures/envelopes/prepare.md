@@ -1,7 +1,6 @@
 ---
 title: 标题
 type: concept
-generated: true
 tags:
 - 写路径
 ---

@@ -75,7 +75,8 @@ def test_plan_and_apply_replace_tree_rebind_sources_and_body_links(tmp_path: Pat
     rewritten = (vault / "wiki/concepts/example.md").read_text(encoding="utf-8")
     assert f"sources:\n- {new_locator}" in rewritten
     assert f"source_hashes:\n  {new_locator}: {sha256((external / 'new/new-name.md').read_bytes()).hexdigest()}" in rewritten
-    assert "freshness: review_required" in rewritten
+    assert "freshness: stale" in rewritten
+    assert "generated:" not in rewritten
     assert "[Keep this label](" + new_locator + ")" in rewritten
     body_only = (vault / "wiki/concepts/body-only.md").read_text(encoding="utf-8")
     assert "title: Body only" in body_only

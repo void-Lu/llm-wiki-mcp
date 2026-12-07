@@ -20,8 +20,15 @@ from wiki.content_reference import (
     StoreScope,
     content_kind_for_identity,
 )
+from wiki.spec_reuse import SpecReuseError, normalize_shared_spec_applies_to
 from wiki.wiki_io import split_frontmatter
-from wiki.wiki_paths import filesystem_path
+from wiki.wiki_paths import (
+    WikiPathError,
+    filesystem_path,
+    is_shared_spec_page_path,
+    is_shared_spec_script_path,
+    resolve_shared_asset_path,
+)
 
 DEFAULT_CATALOG_PAGE_SIZE = 20
 MAX_CATALOG_PAGE_SIZE = 100
@@ -60,9 +67,11 @@ class CatalogItem:
     session_id: str
     occurred_at: str
     body_available: bool
+    applies_to: dict[str, list[str]] | None = None
+    conditions: str | None = None
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        item: dict[str, object] = {
             "content_ref": self.content_ref,
             "page_ref": self.page_ref,
             "identity": self.identity,
@@ -85,6 +94,11 @@ class CatalogItem:
             "occurred_at": self.occurred_at,
             "body_available": self.body_available,
         }
+        if self.applies_to is not None:
+            item["applies_to"] = self.applies_to
+        if self.conditions is not None:
+            item["conditions"] = self.conditions
+        return item
 
 
 def _safe_tags(frontmatter: object) -> tuple[str, ...]:
@@ -257,7 +271,9 @@ class ContentCatalogService:
         target, archive_manifest = self._trusted_target(ref)
         if archive_manifest is not None:
             self._verify_archive_reference(ref, archive_manifest)
-        page, redactions_applied = self._read_current_page(ref, target, str(row["content_hash"]))
+        page, redactions_applied = self._read_current_page(
+            ref, target, str(row["content_hash"]), str(row["original_content_hash"])
+        )
         body = page.body
         content_hash = str(row["content_hash"])
         body_cursor = None
@@ -368,7 +384,25 @@ class ContentCatalogService:
             raise ContentCatalogError("invalid_content_ref", "catalog contains an unsafe identity") from exc
         kind = _kind_for(canonical)
         ref = ContentRefV1(self.logical_vault, scope, kind, canonical).encode()
-        frontmatter = row.get("frontmatter") if isinstance(row.get("frontmatter"), dict) else {}
+        frontmatter = row.get("frontmatter")
+        page_type = str(row.get("page_type") or "")
+        applies_to = None
+        conditions = None
+        if (
+            scope == "active"
+            and page_type == "entity"
+            and is_shared_spec_page_path(canonical, allow_legacy_flat=True)
+            and isinstance(frontmatter, dict)
+        ):
+            applicability = frontmatter.get("applies_to")
+            if applicability is not None:
+                try:
+                    applies_to = normalize_shared_spec_applies_to(applicability)
+                except SpecReuseError:
+                    pass
+            condition = frontmatter.get("conditions")
+            if isinstance(condition, str):
+                conditions = condition
         return CatalogItem(
             content_ref=ref,
             page_ref=ref,
@@ -376,7 +410,7 @@ class ContentCatalogService:
             scope=scope,
             kind=kind,
             title=str(row.get("title") or ""),
-            page_type=str(row.get("page_type") or ""),
+            page_type=page_type,
             summary=str(row.get("summary") or ""),
             project=str(row.get("project") or ""),
             tags=_safe_tags(frontmatter),
@@ -391,6 +425,8 @@ class ContentCatalogService:
             session_id=str(row.get("session_id") or ""),
             occurred_at=str(row.get("occurred_at") or ""),
             body_available=kind == "page",
+            applies_to=applies_to,
+            conditions=conditions,
         )
 
     def _trusted_target(self, ref: ContentRefV1) -> tuple[Path, object | None]:
@@ -406,7 +442,14 @@ class ContentCatalogService:
                 raise ContentCatalogError("content_ref_scope_mismatch")
             return target, manifest
         candidate = self.root / identity
-        target = candidate.resolve()
+        try:
+            target = (
+                resolve_shared_asset_path(self.root, Path(identity))
+                if ref.scope == "active" and is_shared_spec_script_path(identity)
+                else candidate.resolve()
+            )
+        except WikiPathError as exc:
+            raise ContentCatalogError("content_not_found") from exc
         if candidate.is_symlink() or not target.is_relative_to(self.root) or not target.is_file():
             raise ContentCatalogError("content_not_found")
         return target, None
@@ -468,14 +511,20 @@ class ContentCatalogService:
         if not any(getattr(item, "archive_path", None) == relative for item in items):
             raise ContentCatalogError("content_not_found")
 
-    def _read_current_page(self, ref: ContentRefV1, target: Path, expected_hash: int | str) -> tuple[Any, bool]:
+    def _read_current_page(
+        self, ref: ContentRefV1, target: Path, expected_hash: str, expected_original_hash: str
+    ) -> tuple[Any, bool]:
         fs_root = filesystem_path(self.root)
         fs_target = filesystem_path(target)
         page = page_from_file(fs_root, fs_target, scope=ref.scope)
         if page is None:
             raise ContentCatalogError("content_ref_scope_mismatch")
-        if page.redacted_content_hash != str(expected_hash):
+        if page.redacted_content_hash != expected_hash:
             raise ContentCatalogError("content_hash_mismatch")
+        if page.source_kind == "shared_script":
+            if page.original_content_hash != expected_original_hash:
+                raise ContentCatalogError("content_hash_mismatch")
+            return page, page.original_content_hash != page.redacted_content_hash
         try:
             raw_text = target.read_text(encoding="utf-8", errors="ignore")
             frontmatter, raw_body = split_frontmatter(raw_text)

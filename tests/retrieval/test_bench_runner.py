@@ -58,18 +58,18 @@ def test_ci_profile_skips_accuracy_and_latency(
 
     monkeypatch.setattr(runner, "run_weak_label_track", fake_weak)
 
-    codingwork = Path("/tmp/sag2-eval/codingwork-vault-should-not-be-touched-by-ci")
+    eval_vault = Path("/tmp/sag2-eval/wiki-query-gold-vault-should-not-be-touched-by-ci")
     exit_code, summary = run_bench(
         profile="ci",
         output_dir=tmp_path / "out",
-        vault=codingwork,
+        vault=eval_vault,
     )
     assert exit_code == 0
     assert summary["tracks"]["accuracy"]["status"] == "skipped"
     assert summary["tracks"]["latency"]["status"] == "skipped"
     assert summary["tracks"]["weak_label"]["status"] == "report_only"
     assert summary["tracks"]["regression"]["status"] == "pass"
-    assert not codingwork.exists()
+    assert not eval_vault.exists()
 
 
 def test_regression_failure_sets_exit_code_2(

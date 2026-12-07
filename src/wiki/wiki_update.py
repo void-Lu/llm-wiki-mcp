@@ -256,9 +256,9 @@ def _render_final(
 
     final = dict(existing)
     final.update(incoming)
-    if existing.get("generated") is True:
-        final["generated"] = existing["generated"]
-        final["maintenance"] = "manual"
+    final.pop("generated", None)
+    if final.get("maintenance") in {None, "", "auto", "manual"}:
+        final.pop("maintenance", None)
         final.setdefault("generation_provenance", {key: existing.get(key) for key in ("prompt_version", "schema_version", "source_hash") if key in existing})
     stamp_source_hashes: Mapping[str, object] | None = None
     if resolved_sources is not None:

@@ -231,6 +231,7 @@ def test_persisted_edges_rebuild_the_legacy_graph(kind: str, project: str | None
 
 
 @pytest.mark.parametrize("kind", VAULTS)
+@pytest.mark.slow
 def test_query_rankings_and_scores_match_the_legacy_graph(kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     root = _vault(kind, tmp_path)
     questions = _questions(kind)
@@ -324,6 +325,7 @@ def test_edges_follow_incremental_update_rename_and_delete(tmp_path: Path) -> No
         assert connection.execute("SELECT count(*) FROM links WHERE src NOT IN (SELECT path FROM pages)").fetchone()[0] == 0
 
 
+@pytest.mark.slow
 def test_stale_edges_fall_back_to_the_snapshot_body(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     root = _vault("synthetic", tmp_path)
     store = RetrievalIndexStore(root)

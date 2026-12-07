@@ -5,7 +5,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from wiki.atomic_file import sha256_file
-from wiki.page_mutation_adapters import build_plan_intent
+from wiki.page_mutation_adapters import SharedScriptAdapter, build_plan_intent
 from wiki.page_mutation import (
     DELETED_PAGE_HASH,
     ChatSourceAdapter,
@@ -38,12 +38,17 @@ def _chat_page(tmp_path: Path) -> Path:
     return page
 
 
-def test_coordinator_registers_formal_and_chat_adapters(tmp_path: Path) -> None:
+def test_coordinator_registers_formal_script_and_chat_adapters(tmp_path: Path) -> None:
     coordinator = PageMutationCoordinator(tmp_path)
 
-    assert [type(adapter) for adapter in coordinator._adapters.adapters] == [FormalPageAdapter, ChatSourceAdapter]
+    assert [type(adapter) for adapter in coordinator._adapters.adapters] == [FormalPageAdapter, SharedScriptAdapter, ChatSourceAdapter]
     assert coordinator._adapters.adapters[0].projection_stages() is projection_stages("formal")
-    assert coordinator._adapters.adapters[1].projection_stages() is projection_stages("chat")
+    assert coordinator._adapters.adapters[1].projection_stages() is projection_stages("shared_script_create")
+    assert coordinator._adapters.adapters[2].projection_stages() is projection_stages("chat")
+    assert isinstance(
+        coordinator._adapters.for_path("wiki/entities/shared-specs/general/scripts/check.py"),
+        SharedScriptAdapter,
+    )
     intent = build_plan_intent(body="body", frontmatter={"title": "Title"})
     assert intent.body == "body"
     assert intent.frontmatter == {"title": "Title"}

@@ -4,7 +4,8 @@
     "llm-wiki": {
       "type": "stdio",
       "command": "llm-wiki-mcp-server",
-      "args": []
+      "args": [],
+      "cwd": "."
     }
   }
 }

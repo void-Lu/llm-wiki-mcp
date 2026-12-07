@@ -9,6 +9,10 @@ import tomllib
 import zipfile
 from pathlib import Path
 
+import pytest
+
+pytestmark = pytest.mark.slow
+
 FULL_REVISION = "b" * 40
 BUILD_REVISION_ENV = "LLM_WIKI_BUILD_REVISION"
 BUILD_DIRTY_ENV = "LLM_WIKI_BUILD_DIRTY"

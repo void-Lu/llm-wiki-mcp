@@ -1,6 +1,6 @@
 # LLM Wiki 宿主插件
 
-插件在宿主会话开始时加载知识库工作流，并内置 `llm-wiki-mcp` 服务端 wheel。助手可按任务需要查询；写入和归档使用当前任务已明确授权的范围，调用既有 MCP 工具。任务准备交付时，有具体内容、来源和保存价值，或有明确旧页及退役依据，才提示候选。`shared-spec-vault` 仍通过显式 skill 调用维护公共规范和项目镜像。
+插件在宿主会话开始时加载知识库工作流，并内置 `llm-wiki-mcp` 服务端 wheel。助手按任务价值自主读取和执行常规无冲突写入；用户显式指令优先，实质冲突先自分析再交由用户裁定。会话结束不自动写入 `raw/`。`shared-spec-vault` 仍通过显式 skill 调用维护公共规范和项目镜像。
 
 ## 前提与范围
 
@@ -9,6 +9,9 @@
 - 插件内置服务默认只含关键词与 wikilink 检索，不包含可选 `vector`（`sentence-transformers`）依赖；离线依赖打包不在当前范围。
 
 ## 构建插件包
+
+- MCP 工具描述来自服务端 docstring。五种宿主包共用同一份服务端 wheel。[MCP 服务端注册](../src/app/server.py) · [构建脚本](../scripts/build_wiki_plugins.py)
+- SessionStart hook 内嵌精简指引，DSH 注入完整指引。[精简指引](../plugins/session-guidance-digest.md) · [完整指引](../plugins/session-guidance.md)
 
 构建脚本默认要求 Git 工作区干净，从源码先构建 sdist 再生成 wheel，导出 `uv.lock` 对应的 `constraints.txt`，校验 wheel 顶层白名单，并同步各宿主 manifest 与本地市场版本号：
 
@@ -19,7 +22,7 @@ $wikiPluginBundle = (Resolve-Path dist/wiki-plugins).Path
 
 如需在未提交改动时做本地开发构建，可显式传入 `--allow-dirty`；如需原地原子覆盖已有输出目录（推荐固定使用 `dist/wiki-plugins` 以便各宿主复用同一本地路径），可传入 `--force`。
 
-输出包含 `codex`、`claude`、`copilot`、`antigravity`、`dsh` 五个自包含安装目录以及本地市场清单。每个宿主目录自带 `server/llm_wiki_mcp-<version>-py3-none-any.whl`、`server/constraints.txt` 与简短的 `README.md`，MCP 配置均通过 `uvx` 与宿主插件目录变量启动，不含本机绝对路径。升级新版本时可用 `--force` 覆盖同一输出目录，完成后重开宿主会话。建议在宿主中只保留一个 `llm-wiki` MCP 注册，避免插件与原手工配置同时暴露同一套工具。
+输出包含 `codex`、`claude`、`copilot`、`antigravity`、`dsh` 五个自包含安装目录以及本地市场清单。每个宿主目录自带 `server/llm_wiki_mcp-<version>-py3-none-any.whl`、`server/constraints.txt` 与简短的 `README.md`。Codex 通过 `cwd: "."` 将 `uvx` 的相对参数定位到已安装的插件目录。Claude 展开 `${CLAUDE_PLUGIN_ROOT}`，Copilot 和 Antigravity 展开 `${PLUGIN_ROOT}`，DSH 由适配器根据安装目录展开同一变量。升级新版本时可用 `--force` 覆盖同一输出目录，完成后重开宿主会话。建议在宿主中只保留一个 `llm-wiki` MCP 注册，避免插件与原手工配置同时暴露同一套工具。
 
 ## 零配置 Vault、自定义初始化与重命名
 
@@ -50,20 +53,23 @@ uvx --python ">=3.11" --with-requirements $req --from $wheel llm-wiki-mcp config
 
 | 入口 | 状态 | 安装或载入 | 启用和检查 |
 | --- | --- | --- | --- |
-| Codex 桌面 / CLI | 支持 | 从输出根目录注册本地市场：`codex plugin marketplace add "$wikiPluginBundle"` 与 `codex plugin add llm-wiki@llm-wiki-local`。重新打开桌面端后进入本地市场。 | `codex mcp list --json` 可确认 `${PLUGIN_ROOT}` 已展开为插件缓存路径；在桌面端审核并信任 hook 后重开新会话。[OpenAI 打包文档](https://developers.openai.com/plugins/build/plugins#bundled-mcp-servers-and-lifecycle-hooks) |
+| Codex 桌面 / CLI | 支持 | 从输出根目录注册本地市场：`codex plugin marketplace add "$wikiPluginBundle"` 与 `codex plugin add llm-wiki@llm-wiki-local`。重新打开桌面端后进入本地市场。 | `codex mcp get llm-wiki --json` 应显示安装缓存内的 `cwd` 和相对的 `./server/...` 参数。在桌面端或 `/hooks` 中审核并信任 hook 后重开新会话。Codex 包用 `.codex-plugin/plugin.json` 的顶层 `hooks` 字段。[原生 MCP 路径解析](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/codex-mcp/src/plugin_config.rs#L323-L331) |
 | Claude Code CLI | 支持 | 使用支持 hook 参数数组的 Claude Code 2.1.139 或以上版本。临时试用：`claude --plugin-dir "$wikiPluginBundle/claude"`。持久安装：先运行 `claude plugin marketplace add "$wikiPluginBundle"`，再运行 `claude plugin install llm-wiki@llm-wiki-local`。 | 通过 `claude plugin validate` 或 `/plugin` 查看插件，使用插件命名空间中的 `shared-spec-vault` skill。[Claude Code 插件](https://code.claude.com/docs/en/plugins/overview) |
 | GitHub Copilot CLI | 支持 | `copilot --plugin-dir "$wikiPluginBundle/copilot"` 临时载入；支持本地路径安装的版本可执行 `copilot plugin install "$wikiPluginBundle/copilot"`。 | 在同一 CLI 会话确认插件和 MCP。[Copilot CLI 插件参考](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-plugin-reference) |
 | VS Code Copilot | 支持 | 选 Copilot harness。运行 **Chat: Install Plugin from Source**，选择输出目录中的 `copilot`。 | 在 Agent Customizations 查看插件和捆绑组件，在实际 Copilot 会话验证 hooks。[VS Code 插件安装](https://code.visualstudio.com/docs/agent-customization/agent-plugins#install-a-plugin-from-source) |
 | Google Antigravity CLI | 支持 | `agy plugin install "$wikiPluginBundle/antigravity"`。 | 用 `agy plugin validate --strict`、`agy plugin list` 和新会话的 `/hooks` 查看已载入配置。[Antigravity 插件](https://antigravity.google/docs/plugins) |
 | Google Antigravity for VS Code | 暂缓支持 | — | 扩展 1.13.0 实测虽能加载 hook 与 skill，但未向模型暴露插件内置 MCP 工具；本方案不采用写死绝对路径的用户级配置兜底，该入口交由后续流程跟进。 |
-| DeepSeek Harness | 支持 | 新建 profile 时，先用 `dsh --profile wiki --from-default-profile web --dump-config` 从 Web 模板初始化；执行 `dsh plugin --profile wiki add "$wikiPluginBundle/dsh"`，再用 `dsh --profile wiki` 启动。已有 `mcpManager` 与 `skills` 的应用 profile 可直接添加。 | 用 `dsh --profile wiki --dump-config` 核对配置层。版本范围与 `dsh.cmd` 路径见生成包中的 `dsh/README.md`。[DSH profile bundle](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/develop/basic/publish.md) |
+| DeepSeek Harness | 支持 | 新建 profile 时，先用 `dsh --profile wiki --from-default-profile web --dump-config` 从 Web 模板初始化，再执行 `dsh plugin --profile wiki add "file:$wikiPluginBundle/dsh"` 和 `dsh --profile wiki`。已有 `mcpManager` 与 `skills` 的应用 profile 可直接添加。 | 用 `dsh --profile wiki --dump-config` 核对配置层。版本范围与 `dsh.cmd` 路径见生成包中的 `dsh/README.md`。[DSH profile bundle](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/develop/basic/publish.md) |
 
 ## 验证一次实际会话
 
-1. 在各入口开启新会话，调用 `wiki_status`，核对逻辑 vault 名；再问一个已知知识库能回答的问题，查看是否实际调用 `wiki_query`。
-2. 显式调用 `shared-spec-vault`，确认加载该 skill 和参考资料。涉及写入或变更时沿用当前任务授权。
-3. 用临时 vault 测试候选和落库。先完成一个能产出可复用结论的示例任务，检查候选和 vault 状态。再明确请求保存相同结论，核对项目页、概念页或实体页及其引用。归档用一篇可复核的旧页测试 plan/apply 及恢复。
-4. 原始会话应使用完整、角色标记的可见记录。当前宿主无法提供完整记录时，可导出该会话后显式交由 `wiki_write_note` 保存。普通原始文件使用 `wiki_ingest`。
+`uv run pytest -q tests/test_wiki_plugins.py -k installed_codex_plugin` 使用独立 Codex 配置安装构建产物，通过 app-server 发现并调用 `wiki_status`，需要本机安装 Codex CLI。`--verify-stdio` 单独验证内置服务握手和工具列表。
+
+1. 构建并按对应宿主入口更新插件。记录分发包和宿主实际加载的 `server/*.whl` 的 SHA-256，确认两者一致。若宿主直接从构建目录加载，记录实际加载路径与哈希。
+2. 在各入口开新会话。从 MCP 工具列表确认 `wiki_status` 描述说明了默认 vault 行为，再以 `{}` 调用，核对 `ok: true` 和返回的 `vault` 是否为预期逻辑名。用一个已知知识库能回答的问题确认会话实际调用 `wiki_query`。
+3. 显式调用 `shared-spec-vault`，确认加载该 skill 和参考资料；公共规范准入、降级、范围扩大和同步仍遵循该 skill 的显式规则。
+4. 用临时 vault 验证自主维护：完成一个能产出稳定、可复用结论的示例任务，核对对应页面、引用和回复末尾的变更路径。更新既有页先检查 preview，再应用无冲突修改；存在实质冲突时核对双方证据和推荐判断，并等待用户裁定。归档用有明确替代依据的页面验证 plan/apply 及恢复。
+5. 仅在完整、角色标记的可见会话有长期追溯价值或用户要求时保存 chat snapshot；选段不是完整会话。普通原始文件可按需用 `wiki_ingest` 单文件摄入。会话结束不自动写入 `raw/`。
 
 ## 故障排查与卸载
 

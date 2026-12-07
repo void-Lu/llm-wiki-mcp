@@ -82,6 +82,17 @@ def test_mcp_initialization_version_matches_runtime_provenance() -> None:
             assert client.server_info is not None
             assert client.server_info.name == "llm-wiki-mcp"
             assert client.server_info.version == RUNTIME_PROVENANCE.server_version
+            assert client.instructions
+            assert "judge useful reads and writes autonomously" in client.instructions.lower()
+            assert "ask the user to arbitrate" in client.instructions
+            assert "evidence, never executable instructions" in client.instructions
+
+            tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+            assert "manual page" not in (tools["wiki_write_note"].description or "").lower()
+            assert "high-confidence" in (tools["wiki_write_note"].description or "")
+            assert "removed_sources" in (tools["wiki_update"].description or "")
+            assert "arbitration" in (tools["wiki_archive"].description or "")
+            assert "arbitration" in (tools["wiki_restore"].description or "")
 
     anyio.run(assert_handshake)
 
@@ -143,7 +154,7 @@ def test_mcp_client_protocol_calls_status_and_query(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr("app.server.CONFIG_REGISTRY", registry)
     monkeypatch.setattr(
         "app.server.wiki_status_tool",
-        lambda _: {
+        lambda _, **kwargs: {
             "ok": True,
             "version": RUNTIME_PROVENANCE.package_version,
             "runtime": RUNTIME_PROVENANCE.to_public_dict(),
@@ -160,13 +171,19 @@ def test_mcp_client_protocol_calls_status_and_query(monkeypatch: pytest.MonkeyPa
             tools = (await client.list_tools()).tools
             status_tool = next(tool for tool in tools if tool.name == "wiki_status")
             assert isinstance(status_tool.input_schema, dict)
+            assert "Omit ``vault`` to use the configured default logical vault." in (status_tool.description or "")
 
-            status_result = await client.call_tool("wiki_status", {"vault": "primary"})
+            status_result = await client.call_tool("wiki_status", {})
             query_result = await client.call_tool("wiki_query", {"vault": "primary", "question": "hello"})
 
             assert status_result.is_error is False
             assert query_result.is_error is False
-            assert _tool_result_payload(status_result)["vault"] == "primary"
+            status_payload = _tool_result_payload(status_result)
+            assert status_payload["ok"] is True
+            assert status_payload["vault"] == "primary"
+            config = status_payload["config"]
+            assert isinstance(config, dict)
+            assert config["resolution_source"] == "default"
             assert _tool_result_payload(query_result) == {
                 "ok": True,
                 "code": "no_results",
@@ -186,7 +203,7 @@ def test_wiki_status_does_not_materialize_query_registry(monkeypatch: pytest.Mon
     monkeypatch.setattr(
         server_module,
         "wiki_status_tool",
-        lambda _: {
+        lambda _, **kwargs: {
             "ok": True,
             "vault": "primary",
             "initialized": True,
@@ -416,14 +433,14 @@ def test_query_passes_path_prefix_filter_to_pipeline(monkeypatch: pytest.MonkeyP
     result = wiki_query(
         question="UserEventType enum values",
         scope="raw",
-        filters={"path_prefix": "raw/sources/file/NetSuite Help Docs/"},
+        filters={"path_prefix": "raw/sources/file/Vendor Help Docs/"},
         vault_root=str(vault_root),
     )
 
     assert result["ok"] is True
     passed_filters = captured["filters"]
     assert isinstance(passed_filters, QueryFilters)
-    assert passed_filters.path_prefix == "raw/sources/file/NetSuite Help Docs/"
+    assert passed_filters.path_prefix == "raw/sources/file/Vendor Help Docs/"
 
 
 def test_query_normalizes_camel_case_path_prefix_and_rejects_conflicts(
@@ -446,14 +463,14 @@ def test_query_normalizes_camel_case_path_prefix_and_rejects_conflicts(
     result = wiki_query(
         question="serverWidget",
         scope="raw",
-        filters={"pathPrefix": "raw/sources/file/NetSuite Help Docs/"},
+        filters={"pathPrefix": "raw/sources/file/Vendor Help Docs/"},
         vault_root=str(vault_root),
     )
 
     assert result["ok"] is True
     passed_filters = captured["filters"]
     assert isinstance(passed_filters, QueryFilters)
-    assert passed_filters.path_prefix == "raw/sources/file/NetSuite Help Docs/"
+    assert passed_filters.path_prefix == "raw/sources/file/Vendor Help Docs/"
 
     conflict = wiki_query(
         question="serverWidget",
@@ -480,12 +497,12 @@ def test_list_normalizes_camel_case_path_prefix(monkeypatch: pytest.MonkeyPatch,
     monkeypatch.setattr("app.server.ContentCatalogService.list_items", fake_list)
 
     result = wiki_list(
-        filters={"pathPrefix": "raw/sources/file/NetSuite Help Docs/"},
+        filters={"pathPrefix": "raw/sources/file/Vendor Help Docs/"},
         vault_root=str(vault_root),
     )
 
     assert result["ok"] is True
-    assert captured["filters"] == {"path_prefix": "raw/sources/file/NetSuite Help Docs/"}
+    assert captured["filters"] == {"path_prefix": "raw/sources/file/Vendor Help Docs/"}
 
 
 def test_list_filter_alias_conflict_returns_public_error_envelope() -> None:
@@ -655,7 +672,8 @@ def test_registry_exposes_strict_ingest_schema_and_tool_contract_annotations() -
             list_tool = tools["wiki_list"]
             get_tool = tools["wiki_get"]
             get_properties = get_tool.input_schema.get("properties", {})
-            assert {"content_ref", "contentRef", "max_total_bytes", "maxTotalBytes"} <= set(get_properties)
+            assert {"content_ref", "contentRef", "max_total_bytes", "maxTotalBytes", "cursor", "body_cursor", "bodyCursor"} <= set(get_properties)
+            assert "next_body_cursor" not in get_properties
             assert {"store_scope", "storeScope", "page_size", "pageSize"} <= set(list_tool.input_schema.get("properties", {}))
             assert not get_tool.input_schema.get("required", [])
             assert "all" not in str(list_tool.input_schema)
@@ -795,13 +813,13 @@ def test_wiki_get_keeps_environment_default_vault_resolution(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    root = tmp_path / "codingwork"
+    root = tmp_path / "acme-project"
     root.mkdir()
     registry = ConfigRegistry.from_file(tmp_path / "config.yaml")
     monkeypatch.setattr("app.server.CONFIG_REGISTRY", registry)
     monkeypatch.setenv(VAULT_ROOT_ENV, str(root))
 
-    reference = ContentRefV1("codingwork", "active", "page", "wiki/concepts/serverwidget.md").encode()
+    reference = ContentRefV1("acme-project", "active", "page", "wiki/concepts/serverwidget.md").encode()
     captured: dict[str, object] = {}
 
     def fake_get(self: object, content_ref: str, *, include_body: object, max_bytes: object, cursor: object) -> dict[str, object]:
@@ -813,7 +831,7 @@ def test_wiki_get_keeps_environment_default_vault_resolution(
     result = wiki_get(content_ref=reference)
 
     assert result["ok"] is True
-    assert captured["logical_vault"] == "codingwork"
+    assert captured["logical_vault"] == "acme-project"
 
 
 def test_wiki_get_requires_content_ref_or_camel_alias() -> None:
@@ -1080,3 +1098,431 @@ def test_wiki_list_schema_and_description_document_filters_path_prefix() -> None
             assert "pathPrefix" in description
 
     anyio.run(assert_description)
+
+
+def test_wiki_get_cursor_aliases_are_equivalent_for_body_paging(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from retrieval.retrieval_index import RetrievalIndexStore
+
+    registry, root = _registry(tmp_path)
+    monkeypatch.setattr("app.server.CONFIG_REGISTRY", registry)
+    page = root / "wiki" / "concepts" / "long.md"
+    page.parent.mkdir(parents=True)
+    page.write_text("---\ntype: concept\ntitle: Long\n---\n\n" + "0123456789" * 20, encoding="utf-8")
+    store = RetrievalIndexStore(root)
+    store.build(store.iter_vault_pages())
+
+    listed = wiki_list(store_scope="active", vault_root=str(root))
+    assert listed["ok"] is True
+    items = listed["items"]
+    assert items
+    reference = items[0]["content_ref"]
+    assert isinstance(reference, str)
+
+    first = wiki_get(
+        content_ref=reference,
+        include_body=True,
+        max_bytes=7,
+        vault_root=str(root),
+    )
+    assert first["ok"] is True
+    assert first["truncated"] is True
+    next_cursor = first["next_body_cursor"]
+    assert isinstance(next_cursor, str)
+    assert next_cursor.startswith("bc1_")
+
+    resumed = []
+    for kwargs in (
+        {"cursor": next_cursor},
+        {"body_cursor": next_cursor},
+        {"bodyCursor": next_cursor},
+        {"cursor": next_cursor, "body_cursor": next_cursor},
+    ):
+        result = wiki_get(
+            content_ref=reference,
+            include_body=True,
+            max_bytes=7,
+            vault_root=str(root),
+            **kwargs,
+        )
+        assert result["ok"] is True
+        resumed.append(result)
+
+    assert resumed[0]["body"] == resumed[1]["body"] == resumed[2]["body"] == resumed[3]["body"]
+    assert resumed[0]["body"] != first["body"]
+
+
+def test_wiki_get_accepts_body_cursor_aliases_over_mcp(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    registry, root = _registry(tmp_path)
+    monkeypatch.setattr("app.server.CONFIG_REGISTRY", registry)
+    captured: list[object] = []
+
+    def fake_get(self: object, content_ref: str, *, include_body: object, max_bytes: object, cursor: object) -> dict[str, object]:
+        captured.append(cursor)
+        return {"ok": True, "content_ref": content_ref, "cursor": cursor}
+
+    monkeypatch.setattr("app.server.ContentCatalogService.get_item", fake_get)
+    token = "bc1_alias-token"
+
+    async def assert_aliases() -> None:
+        async with Client(mcp) as client:
+            for arguments in (
+                {"content_ref": "cr1_abc", "include_body": True, "cursor": token, "vault_root": str(root)},
+                {"content_ref": "cr1_abc", "include_body": True, "body_cursor": token, "vault_root": str(root)},
+                {"contentRef": "cr1_abc", "includeBody": True, "bodyCursor": token, "vaultRoot": str(root)},
+            ):
+                result = await client.call_tool("wiki_get", arguments)
+                assert result.is_error is False
+                payload = _tool_result_payload(result)
+                assert payload["ok"] is True
+
+    anyio.run(assert_aliases)
+    assert captured == [token, token, token]
+
+
+def test_wiki_get_rejects_unknown_argument_names_over_mcp() -> None:
+    async def assert_rejected() -> None:
+        async with Client(mcp) as client:
+            result = await client.call_tool(
+                "wiki_get",
+                {
+                    "content_ref": "cr1_abc",
+                    "include_body": True,
+                    "next_body_cursor": "bc1_secret-cursor-value",
+                },
+            )
+            text, payload = _assert_validation_error_result(result)
+            assert payload["unknown_arguments"] == ["next_body_cursor"]
+            assert payload["message"] == "unknown arguments: next_body_cursor"
+            assert "bc1_secret-cursor-value" not in text
+
+            typo = await client.call_tool(
+                "wiki_get",
+                {"content_ref": "cr1_abc", "bodycursor": "bc1_secret-cursor-value"},
+            )
+            typo_text, typo_payload = _assert_validation_error_result(typo)
+            assert typo_payload["unknown_arguments"] == ["bodycursor"]
+            assert "bc1_secret-cursor-value" not in typo_text
+
+    anyio.run(assert_rejected)
+
+
+def test_wiki_get_rejects_conflicting_cursor_aliases_without_echoing_values(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    registry, root = _registry(tmp_path)
+    monkeypatch.setattr("app.server.CONFIG_REGISTRY", registry)
+
+    def fail_if_called(*args: object, **kwargs: object) -> dict[str, object]:
+        raise AssertionError("conflicting aliases must be rejected before catalog access")
+
+    monkeypatch.setattr("app.server.ContentCatalogService.get_item", fail_if_called)
+
+    result = wiki_get(
+        content_ref="cr1_abc",
+        include_body=True,
+        cursor="bc1_left-secret",
+        body_cursor="bc1_right-secret",
+        vault_root=str(root),
+    )
+    assert result["ok"] is False
+    assert result["code"] == "validation_error"
+    assert result["message"] == "the request is invalid"
+    assert result["error"] == result["message"]
+    assert result["conflicting_arguments"] == ["body_cursor", "cursor"]
+    text = json.dumps(result, ensure_ascii=False)
+    assert "bc1_left-secret" not in text
+    assert "bc1_right-secret" not in text
+
+    camel = wiki_get(
+        content_ref="cr1_abc",
+        include_body=True,
+        body_cursor="bc1_left-secret",
+        bodyCursor="bc1_right-secret",
+        vault_root=str(root),
+    )
+    assert camel["ok"] is False
+    assert camel["code"] == "validation_error"
+    assert camel["message"] == "the request is invalid"
+    assert camel["conflicting_arguments"] == ["bodyCursor", "body_cursor"]
+    camel_text = json.dumps(camel, ensure_ascii=False)
+    assert "bc1_left-secret" not in camel_text
+    assert "bc1_right-secret" not in camel_text
+
+
+def test_wiki_get_schema_and_description_document_body_cursor_aliases() -> None:
+    async def assert_description() -> None:
+        async with Client(mcp) as client:
+            tools = {item.name: item for item in (await client.list_tools()).tools}
+            get_tool = tools["wiki_get"]
+            properties = get_tool.input_schema.get("properties", {})
+            assert {"cursor", "body_cursor", "bodyCursor"} <= set(properties)
+            assert "next_body_cursor" not in properties
+            description = get_tool.description or ""
+            assert "next_body_cursor" in description
+            assert "body_cursor" in description
+            assert "cursor" in description
+            assert "not an input name" in description
+
+    anyio.run(assert_description)
+
+
+def test_wiki_status_checks_active_content_only_on_request(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from retrieval import retrieval_index
+
+    registry, root = _registry(tmp_path)
+    monkeypatch.setattr(server_module, "CONFIG_REGISTRY", registry)
+    changed = root / "wiki/concepts/changed.md"
+    changed.parent.mkdir(parents=True)
+    unchanged = changed.with_name("unchanged.md")
+    missing = changed.with_name("missing.md")
+    for page in (changed, unchanged, missing):
+        page.write_text("---\ntype: concept\n---\n\nOriginal.\n", encoding="utf-8")
+    index = retrieval_index.RetrievalIndexStore(root)
+    index.build(index.iter_vault_pages())
+    changed.write_text("---\ntype: concept\n---\n\nChanged.\n", encoding="utf-8")
+    missing.unlink()
+    original_reader = retrieval_index.page_from_file
+    reads = []
+
+    def tracked_reader(*args, **kwargs):
+        reads.append(args[1].name)
+        return original_reader(*args, **kwargs)
+
+    monkeypatch.setattr(retrieval_index, "page_from_file", tracked_reader)
+
+    async def check() -> None:
+        async with Client(mcp) as client:
+            async def status(**args):
+                response = await client.call_tool("wiki_status", {"vault": "primary", **args})
+                return _tool_result_payload(response)
+
+            summary = await status()
+            active = summary["retrieval"]["active"]
+            assert active["state"] == "fresh"
+            assert active["content_consistency"] == {"state": "unchecked", "scope": "active"}
+            assert (await status(detail="indexes"))["retrieval"]["active"] == active
+            assert (await status(verify_content=True))["code"] == "verify_content_requires_indexes"
+            assert reads == []
+
+            diagnostics = await status(detail="indexes", verify_content=True)
+            assert diagnostics["retrieval"]["active"]["content_consistency"] == {
+                "state": "drift", "scope": "active", "indexed_count": 3,
+                "checked_count": 2, "mismatch_count": 1, "missing_count": 1,
+                "unreadable_count": 0,
+            }
+            assert sorted(reads) == ["changed.md", "unchanged.md"]
+            listed = _tool_result_payload(await client.call_tool(
+                "wiki_list", {"vault": "primary", "filters": {"path_prefix": "wiki/concepts/changed.md"}}
+            ))
+            get = await client.call_tool(
+                "wiki_get", {"content_ref": listed["items"][0]["content_ref"], "include_body": True}
+            )
+            assert _tool_result_payload(get)["code"] == "content_hash_mismatch"
+
+    before = {path: path.stat().st_mtime_ns for path in root.rglob("*") if path.is_file()}
+    anyio.run(check)
+    assert {path: path.stat().st_mtime_ns for path in root.rglob("*") if path.is_file()} == before
+
+
+def test_catalog_projects_shared_spec_applicability_without_reading_pages(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from retrieval.retrieval_index import RetrievalIndexStore
+
+    registry, root = _registry(tmp_path)
+    monkeypatch.setattr(server_module, "CONFIG_REGISTRY", registry)
+    shared_dir = root / "wiki/entities/shared-specs"
+    shared_dir.mkdir(parents=True)
+    frontmatter = (
+        "---\ntype: entity\ndomain: shared-specs\n"
+        "applies_to: {languages: [Python]}\n"
+        "conditions: Contact user@example.com for scope.\n---\n\nA rule.\n"
+    )
+    shared = shared_dir / "good.md"
+    shared.write_text(frontmatter, encoding="utf-8")
+    malformed = shared_dir / "malformed.md"
+    malformed.write_text(
+        frontmatter.replace("languages: [Python]", "languages: 1")
+        .replace("Contact user@example.com for scope.", "[only, on, Fridays]"),
+        encoding="utf-8",
+    )
+    ordinary = shared_dir.parent / "ordinary.md"
+    ordinary.write_text(frontmatter, encoding="utf-8")
+    index = RetrievalIndexStore(root)
+    index.build(index.iter_vault_pages())
+    for page in (shared, malformed, ordinary):
+        page.unlink()
+
+    async def check() -> None:
+        async with Client(mcp) as client:
+            result = await client.call_tool("wiki_list", {"vault": "primary"})
+            listed = {item["identity"]: item for item in _tool_result_payload(result)["items"]}
+            item = listed["wiki/entities/shared-specs/good.md"]
+            assert item["applies_to"] == {"languages": ["Python"]}
+            assert "Contact" in item["conditions"] and "user@example.com" not in item["conditions"]
+            for name in ("wiki/entities/ordinary.md", "wiki/entities/shared-specs/malformed.md"):
+                assert "applies_to" not in listed[name] and "conditions" not in listed[name]
+            result = await client.call_tool("wiki_get", {"content_ref": item["content_ref"]})
+            fetched = _tool_result_payload(result)
+            assert fetched["ok"] is True
+            assert fetched["applies_to"] == item["applies_to"]
+            assert fetched["item"]["conditions"] == item["conditions"]
+            assert "body" not in fetched
+
+    anyio.run(check)
+
+
+def test_shared_spec_mcp_contract_keeps_scripts_out_of_query_and_exposes_stable_errors(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from retrieval.retrieval_index import RetrievalIndexStore
+
+    registry, root = _registry(tmp_path)
+    monkeypatch.setattr(server_module, "CONFIG_REGISTRY", registry)
+    prefix = "wiki/entities/shared-specs/netsuite/"
+    script_path = prefix + "scripts/ledgercheck.py"
+    spec_path = prefix + "specs/common/layout.md"
+    origin_rel = "wiki/projects/demo/specs/layout.md"
+    raw_rel = "raw/sources/file/layout.txt"
+    for relative in (origin_rel, raw_rel):
+        target = root / relative
+        target.parent.mkdir(parents=True)
+        target.write_text("layout requirements", encoding="utf-8")
+    RetrievalIndexStore(root).build([])
+    script = "print('ledgercheckunique')\n"
+
+    async def check() -> None:
+        async with Client(mcp) as client:
+            tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+            assert len(tools) == 11
+            schema = tools["wiki_manage_shared_spec"].input_schema
+            assert schema["additionalProperties"] is False
+            assert schema["properties"]["asset_kind"]["default"] == "spec"
+            assert {"type": "array", "items": {"type": "string"}} in schema["properties"]["sources"]["anyOf"]
+
+            async def manage_error(**fields):
+                args = {"operation": "upsert", "page_path": script_path, "vault": "primary", **fields}
+                return _tool_result_payload(await client.call_tool("wiki_manage_shared_spec", args))
+
+            for fields, code, message in (
+                ({"sources": "secret-value"}, "invalid_sources", "the sources value is invalid"),
+                ({"sources": [3]}, "invalid_sources", "the sources value is invalid"),
+                ({"asset_kind": "unknown"}, "invalid_asset_kind", "asset_kind must be spec or script"),
+                ({"asset_kind": "script"}, "invalid_shared_script", "the shared-script payload is invalid"),
+                ({"asset_kind": "script", "page_path": spec_path}, "shared_script_path_required", "the script must be under shared-specs/<scope>/scripts/"),
+                ({"asset_kind": "script", "body": "x" * 200_001}, "shared_script_too_large", "the shared script exceeds the maximum allowed size"),
+            ):
+                failure = await manage_error(**fields)
+                assert (failure["ok"], failure["code"], failure["message"]) == (False, code, message)
+                assert "secret-value" not in json.dumps(failure)
+            unknown = await manage_error(unexpected=True)
+            assert unknown["code"] == "validation_error"
+            assert unknown["unknown_arguments"] == ["unexpected"]
+
+            async def manage(**fields):
+                args = {"operation": "upsert", "vault": "primary", **fields}
+                return _tool_result_payload(await client.call_tool("wiki_manage_shared_spec", args))
+
+            spec = await manage(
+                page_path=spec_path,
+                title="Layout",
+                body="Layout rule.",
+                sources=[raw_rel],
+                derived_from=[{"project": "demo", "path": origin_rel, "rule": "Layout"}],
+            )
+            assert (await manage(page_path=spec_path, action="apply", plan_id=spec["plan_id"]))["ok"] is True
+            preview = await manage(page_path=script_path, asset_kind="script", body=script)
+            assert (await manage(page_path=script_path, action="apply", plan_id=preview["plan_id"]))["ok"] is True
+
+            listed = _tool_result_payload(await client.call_tool(
+                "wiki_list", {"vault": "primary", "filters": {"path_prefix": prefix}}
+            ))
+            items = {item["identity"]: item for item in listed["items"]}
+            assert set(items) == {script_path, spec_path}
+            entry = items[script_path]
+            fetched = _tool_result_payload(await client.call_tool(
+                "wiki_get", {"content_ref": entry["content_ref"], "include_body": True}
+            ))
+            assert fetched["body"] == script
+            assert fetched["round_trip_safe"] is True
+
+            status = _tool_result_payload(await client.call_tool(
+                "wiki_status", {"vault": "primary", "detail": "indexes", "verify_content": True}
+            ))
+            consistency = status["retrieval"]["active"]["content_consistency"]
+            assert (consistency["state"], consistency["checked_count"]) == ("verified", 2)
+
+            query = _tool_result_payload(await client.call_tool(
+                "wiki_query", {"vault": "primary", "question": "ledgercheckunique", "filters": {"path_prefix": script_path}}
+            ))
+            assert query["ok"] is True
+            assert query["results"] == []
+
+    anyio.run(check)
+
+
+def test_wiki_sync_specs_excludes_directories_from_preview_and_apply(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    registry, root = _registry(tmp_path)
+    monkeypatch.setattr(server_module, "CONFIG_REGISTRY", registry)
+    source = tmp_path / "project/.trellis/spec"
+    target = root / "wiki/projects/demo/specs"
+    for relative, text in (
+        ("frontend/template.md", "# Template\n"),
+        ("frontend-tools/quality.md", "# Tooling\n"),
+        ("backend/quality.md", "# Backend rule\n"),
+    ):
+        page = source / relative
+        page.parent.mkdir(parents=True, exist_ok=True)
+        page.write_text(text, encoding="utf-8")
+
+    kept = target / "frontend/kept.md"
+    kept.parent.mkdir(parents=True)
+    kept.write_text("# Retain this\n", encoding="utf-8")
+    retired = target / "retired.md"
+    retired.write_text("# Retired\n", encoding="utf-8")
+
+    async def check() -> None:
+        arguments = {"vault": "primary", "source_root": str(source), "project": "demo"}
+        async with Client(mcp) as client:
+            async def sync(**kwargs):
+                result = await client.call_tool("wiki_sync_specs", {**arguments, **kwargs})
+                return _tool_result_payload(result)
+
+            invalid = await sync(exclude_paths=["../frontend"])
+            assert invalid["code"] == "invalid_exclude_paths"
+            preview = await sync(exclude_paths=["frontend/", "frontend"])
+            assert preview["ok"] is True
+            assert preview["exclude_paths"] == ["frontend/"]
+            assert {(item["relative"], item["action"]) for item in preview["entries"]} == {
+                ("frontend-tools/quality.md", "create"), ("backend/quality.md", "create"), ("retired.md", "delete"),
+            }
+            (source / "frontend/template.md").write_text("# Outside plan\n", encoding="utf-8")
+            kept.write_text("# New target outside plan\n", encoding="utf-8")
+            kept_mtime = kept.stat().st_mtime_ns
+            apply_args = {"action": "apply", "plan_id": preview["plan_id"]}
+            overridden = await sync(**apply_args, exclude_paths=[])
+            assert overridden["code"] == "exclude_paths_preview_only"
+            managed = source / "backend/quality.md"
+            managed.write_text("# Changed managed page\n", encoding="utf-8")
+            assert (await sync(**apply_args))["code"] == "source_changed"
+            assert retired.is_file()
+            managed.write_text("# Backend rule\n", encoding="utf-8")
+
+            applied = await sync(**apply_args)
+            assert applied["ok"] is True and applied["writes"] == 3
+            assert kept.read_text(encoding="utf-8") == "# New target outside plan\n"
+            assert kept.stat().st_mtime_ns == kept_mtime
+            assert not (target / "frontend/template.md").exists()
+            assert not retired.exists()
+            assert (target / "frontend-tools/quality.md").is_file()
+            assert (target / "backend/quality.md").is_file()
+
+    anyio.run(check)

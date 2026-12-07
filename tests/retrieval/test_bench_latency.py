@@ -14,7 +14,7 @@ TIMING_FIXTURE = REPO_ROOT / "tests" / "fixtures" / "bench" / "timing_queries.js
 def test_load_timing_queries_and_percentiles() -> None:
     queries = load_timing_queries(TIMING_FIXTURE)
     assert len(queries) == 5
-    assert queries[0]["id"] == "codingwork-0015"
+    assert queries[0]["id"] == "wiki-query-gold-0015"
     assert percentile_ms([10.0, 20.0, 30.0, 40.0, 50.0], 50) == 30.0
     assert percentile_ms([10.0, 20.0, 30.0, 40.0, 50.0], 95) >= 50.0
 

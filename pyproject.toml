@@ -5,7 +5,7 @@ backend-path = ["."]
 
 [project]
 name = "llm-wiki-mcp"
-version = "1.1.0"
+version = "1.2.0"
 description = "Local MCP server for Obsidian LLM Wiki maintenance"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -30,6 +30,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=8.3.4",
+    "pytest-xdist>=3.6.0",
     "ruff>=0.8.0",
 ]
 vector = [
@@ -51,6 +52,7 @@ sdist = "build_backend.Sdist"
 [tool.pytest.ini_options]
 pythonpath = ["src", "."]
 testpaths = ["tests"]
+markers = ["slow: subprocess, wheel build, or heavy integration tests"]
 
 [tool.ruff]
 target-version = "py311"

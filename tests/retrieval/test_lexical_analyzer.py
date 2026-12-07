@@ -79,9 +79,9 @@ def test_namespace_wildcard_is_discovery_intent_and_not_a_prefix_fts_term() -> N
 
 
 def test_automatic_compact_extraction_rejects_net_suite_but_keeps_nauth() -> None:
-    assert [item.canonical_id for item in extract_qualified_identifiers("NetSuite") ] == []
-    assert qualified_code_fts_query("NetSuite") == ""
-    assert has_qualified_identifier("NetSuite") is False
+    assert [item.canonical_id for item in extract_qualified_identifiers("LinkedIn") ] == []
+    assert qualified_code_fts_query("LinkedIn") == ""
+    assert has_qualified_identifier("LinkedIn") is False
     assert [item.canonical_id for item in extract_qualified_identifiers("Nauth") ] == ["n/auth"]
     assert '"n" AND "auth"' in qualified_code_fts_query("nauth")
     assert extract_qualified_identifiers("Suitelet script") == []

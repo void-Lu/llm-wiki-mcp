@@ -48,24 +48,28 @@ def test_refresh_indexes_groups_only_active_wiki_categories(tmp_path: Path):
     _write(root, "wiki/projects/alpha/specs/spec.md", "Spec", "spec summary")
     _write(root, "wiki/concepts/suitescript/module.md", "SuiteScript", "concept summary")
     _write(root, "wiki/entities/customer/customer.md", "Customer", "entity summary")
+    _write(root, "wiki/memories/brief.md", "Core / 简报", "standing memory")
 
     result = refresh_indexes(root)
 
     assert result["ok"] is True
     index = (root / "wiki/index.md").read_text(encoding="utf-8")
-    for heading in ["## Projects", "## Concepts", "## Entities"]:
+    for heading in ["## Projects", "## Concepts", "## Entities", "## Memories"]:
         assert heading in index
     assert "## Sources" not in index
     assert "sources/index.md" not in index
     assert "[[projects/alpha/index.md|alpha]]" in index
     assert "[[concepts/index.md|Concepts]]" in index
     assert "[[entities/index.md|Entities]]" in index
+    assert "[[memories/index.md|Memories]]" in index
     assert "[[archives/log.md|Archives Log]]" in index
     assert not (root / "wiki/archives").exists()
     concepts_index = (root / "wiki/concepts/index.md").read_text(encoding="utf-8")
     assert "[[suitescript/index.md|suitescript]]" in concepts_index
     entities_index = (root / "wiki/entities/index.md").read_text(encoding="utf-8")
     assert "[[customer/customer.md|Customer]]" in entities_index
+    memories_index = (root / "wiki/memories/index.md").read_text(encoding="utf-8")
+    assert "[[brief.md|Core / 简报]]" in memories_index
 
 
 def test_navigation_projection_has_no_retrieval_rebuild_and_admin_path_is_explicit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -87,6 +91,27 @@ def test_navigation_projection_has_no_retrieval_rebuild_and_admin_path_is_explic
     assert rebuilt["active"]["operation"] == "build"
     assert rebuilt["raw"]["operation"] == "build"
     assert calls == ["active", "raw"]
+
+
+def test_navigation_full_and_incremental_list_nested_shared_specs(tmp_path: Path) -> None:
+    page = "wiki/entities/shared-specs/general/specs/common/layout.md"
+    script = tmp_path / "wiki/entities/shared-specs/general/scripts/check.py"
+    script.parent.mkdir(parents=True)
+    script.write_text("print('check')\n", encoding="utf-8")
+    _write(tmp_path, page, "Layout")
+
+    index = tmp_path / "wiki/entities/index.md"
+    assert refresh_navigation(tmp_path)["ok"] is True
+    assert "[[shared-specs/general/specs/common/layout.md|Layout]]" in index.read_text(encoding="utf-8")
+    assert "check.py" not in index.read_text(encoding="utf-8")
+
+    _write(tmp_path, page, "Layout Revision")
+    assert refresh_navigation(tmp_path, changed_path=page)["ok"] is True
+    incremental = index.read_bytes()
+    assert b"[[shared-specs/general/specs/common/layout.md|Layout Revision]]" in incremental
+    assert b"check.py" not in incremental
+    assert refresh_navigation(tmp_path)["ok"] is True
+    assert index.read_bytes() == incremental
 
 
 def test_refresh_navigation_diffs_utf8_content_before_atomic_write(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -266,8 +291,6 @@ def test_refresh_indexes_creates_project_index_grouped_by_subdirectories(tmp_pat
     for subdir, filename, title in (
         ("specs", "spec.md", "Spec"),
         ("plans", "plan.md", "Plan"),
-        ("architecture", "arch.md", "Architecture"),
-        ("pipelines", "pipeline.md", "Pipeline"),
         ("troubleshooting", "issue.md", "Issue"),
         ("researches", "investigation.md", "Investigation"),
     ):
@@ -276,23 +299,25 @@ def test_refresh_indexes_creates_project_index_grouped_by_subdirectories(tmp_pat
     refresh_indexes(root)
 
     project_index = (root / "wiki/projects/alpha/index.md").read_text(encoding="utf-8")
-    for heading in ["## Specs", "## Plans", "## Architecture", "## Pipelines", "## Troubleshooting", "## Researches"]:
+    for heading in ["## Specs", "## Plans", "## Troubleshooting", "## Researches"]:
         assert heading in project_index
     assert "## Sources" not in project_index
+    assert "## Architecture" not in project_index
+    assert "## Pipelines" not in project_index
 
 
-def test_refresh_indexes_refuses_to_overwrite_manual_top_index(tmp_path: Path):
+def test_refresh_indexes_overwrites_former_manual_top_index(tmp_path: Path):
     root = tmp_path / "vault"
     create_wiki_root(root)
     (root / "wiki/index.md").write_text("---\ngenerated: false\n---\n\n# Manual Index\n", encoding="utf-8")
 
     result = refresh_indexes(root)
 
-    assert result["ok"] is False
-    assert result["code"] == "manual_page_exists"
-    assert "Manual Index" in (root / "wiki/index.md").read_text(encoding="utf-8")
-
-
+    assert result["ok"] is True
+    index = (root / "wiki/index.md").read_text(encoding="utf-8")
+    assert "Manual Index" not in index
+    assert "## Memories" in index
+    assert "generated:" not in index
 def test_refresh_indexes_does_not_crash_on_malformed_frontmatter_page(tmp_path: Path):
     root = tmp_path / "vault"
     create_wiki_root(root)

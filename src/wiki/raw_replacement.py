@@ -18,7 +18,7 @@ from wiki.atomic_file import atomic_write_bytes, atomic_write_text, sha256_file
 from wiki.knowledge_dependencies import KnowledgeDependencies
 from wiki.page_policy import derive_page_policy
 from wiki.repair_plan import RepairPlanOwner
-from wiki.wiki_io import split_frontmatter
+from wiki.wiki_io import sanitize_wiki_frontmatter, split_frontmatter
 from wiki.wiki_log import append_log_entry
 from wiki.wiki_models import WikiLogEntry
 from wiki.wiki_paths import MIGRATIONS_DIR, WikiPathError, admin_wiki_page_file, filesystem_path, safe_segment
@@ -528,7 +528,7 @@ def _plan_page_rewrites(
         new_source_hashes = _planned_source_hashes(frontmatter, page_rewrites, new_by_key, raw_prefix=raw_prefix)
         has_frontmatter_change = bool(source_locators) and bool(page_rewrites)
         if has_frontmatter_change:
-            desired = "review_required" if frontmatter.get("maintenance") == "manual" or frontmatter.get("generated") is not True else "stale"
+            desired = "stale"
         else:
             desired = str(frontmatter.get("freshness") or "")
         if page_rewrites or has_frontmatter_change:
@@ -635,7 +635,7 @@ def _rewrite_page(raw_bytes: bytes, entry: Mapping[str, object]) -> bytes:
             freshness = str(entry.get("freshness") or "")
             if freshness:
                 frontmatter["freshness"] = freshness
-        yaml_text = yaml.safe_dump(frontmatter, allow_unicode=True, sort_keys=False).strip()
+        yaml_text = yaml.safe_dump(sanitize_wiki_frontmatter(frontmatter), allow_unicode=True, sort_keys=False).strip()
         text = f"---\n{yaml_text}\n---\n{_rewrite_body(body, rewrites)}"
     elif frontmatter:
         text = frontmatter_prefix + _rewrite_body(body, rewrites)
@@ -761,8 +761,6 @@ def _restore_dependency(dependencies: KnowledgeDependencies, page_path: str, sna
         {
             "freshness": snapshot.get("freshness"),
             "lifecycle": snapshot.get("lifecycle"),
-            "generated": snapshot.get("generated"),
-            "maintenance": snapshot.get("maintenance"),
             "replaced_by": snapshot.get("replaced_by"),
         }
     )

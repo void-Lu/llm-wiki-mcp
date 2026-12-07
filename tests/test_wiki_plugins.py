@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+from contextlib import asynccontextmanager
 import importlib.util
 import json
 import os
@@ -9,12 +10,14 @@ import shutil
 import subprocess
 import sys
 import tomllib
+from types import SimpleNamespace
 import zipfile
 from pathlib import Path
 from typing import Any
 
 import pytest
 from mcp import ClientSession, StdioServerParameters, stdio_client
+from app.session_instructions import SERVER_INSTRUCTIONS
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,14 +32,13 @@ MCP_FILENAMES = {
     "dsh": "mcp.json",
 }
 MANIFEST_PATHS = {
-    "codex": Path("plugin.json"),
+    "codex": Path(".codex-plugin") / "plugin.json",
     "claude": Path(".claude-plugin") / "plugin.json",
     "copilot": Path("plugin.json"),
     "antigravity": Path("plugin.json"),
     "dsh": Path("package.json"),
 }
 HOST_ROOT_VARS = {
-    "codex": "${PLUGIN_ROOT}",
     "claude": "${CLAUDE_PLUGIN_ROOT}",
     "copilot": "${PLUGIN_ROOT}",
     "antigravity": "${PLUGIN_ROOT}",
@@ -112,7 +114,7 @@ def fixture_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
     plugins = repo / "plugins"
     plugins.mkdir()
-    for name in ("session-guidance.md", "session_hook.py", "README.md"):
+    for name in ("session-guidance.md", "session-guidance-digest.md", "session_hook.py", "README.md"):
         (plugins / name).write_bytes((ROOT / "plugins" / name).read_bytes())
 
     for host in HOSTS:
@@ -154,6 +156,8 @@ def fixture_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         stdio_server: dict[str, Any] = {"command": "llm-wiki-mcp-server", "args": []}
         if host in {"codex", "copilot"}:
             stdio_server["type"] = "stdio"
+        if host == "codex":
+            stdio_server.update(cwd=".")
         (host_root / MCP_FILENAMES[host]).write_text(
             json.dumps(
                 {
@@ -190,6 +194,7 @@ def test_assembles_five_self_contained_roots_with_bundled_wheel_and_matrix(
 ) -> None:
     output = _build(fixture_repo, tmp_path / "bundle")
     guidance = (ROOT / "plugins" / "session-guidance.md").read_text(encoding="utf-8")
+    digest = (ROOT / "plugins" / "session-guidance-digest.md").read_text(encoding="utf-8")
 
     assert {child.name for child in output.iterdir() if child.is_dir()} == {
         *HOSTS,
@@ -221,13 +226,13 @@ def test_assembles_five_self_contained_roots_with_bundled_wheel_and_matrix(
         assert not (host_root / "tests").exists()
         assert not (host_root / "CHANGELOG.md").exists()
 
+        assert (host_root / "session-guidance.md").read_text(encoding="utf-8") == guidance
         if host == "dsh":
-            assert (host_root / "session-guidance.md").read_text(encoding="utf-8") == guidance
             assert not (host_root / "session_hook.py").exists()
         else:
-            assert not (host_root / "session-guidance.md").exists()
             packaged_hook = (host_root / "session_hook.py").read_text(encoding="utf-8")
-            assert repr(guidance) in packaged_hook
+            assert repr(digest) in packaged_hook
+            assert repr(guidance) not in packaged_hook
             assert "SESSION_GUIDANCE: str | None = None" not in packaged_hook
 
         readme = (host_root / "README.md").read_text(encoding="utf-8")
@@ -243,7 +248,7 @@ def test_assembles_five_self_contained_roots_with_bundled_wheel_and_matrix(
         mcp_raw = (host_root / MCP_FILENAMES[host]).read_text(encoding="utf-8")
         assert "C:\\" not in mcp_raw and "C:/" not in mcp_raw
         mcp_config = json.loads(mcp_raw)
-        root_var = HOST_ROOT_VARS[host]
+        root_var = HOST_ROOT_VARS.get(host, ".")
         expected_args = [
             "--python",
             ">=3.11",
@@ -259,6 +264,8 @@ def test_assembles_five_self_contained_roots_with_bundled_wheel_and_matrix(
         assert "--no-python-downloads" not in server["args"]
         if host in {"codex", "copilot"}:
             assert server["type"] == "stdio"
+        if host == "codex":
+            assert server["cwd"] == "."
 
         assert mcp_config["mcpServers"]["remote"]["command"] == "llm-wiki-mcp-server"
         assert (host_root / "unrelated.json").read_text(encoding="utf-8") == (
@@ -312,6 +319,7 @@ def test_wheel_whitelist_rejects_unexpected_top_level_package(
     assert not (tmp_path / "bad-wheel").exists()
 
 
+@pytest.mark.slow
 def test_builder_rejects_dirty_git_tree_by_default_and_allows_override(
     fixture_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -378,7 +386,7 @@ def test_packaged_hooks_emit_host_session_start_json(
 ) -> None:
     output = _build(fixture_repo, tmp_path / "bundle")
     hook = output / host / "session_hook.py"
-    guidance = (ROOT / "plugins" / "session-guidance.md").read_text(encoding="utf-8")
+    digest = (ROOT / "plugins" / "session-guidance-digest.md").read_text(encoding="utf-8")
     event = {"hook_event_name": HOOK_EVENTS[host], "cwd": "C:/丁/验收工作区"}
     result = subprocess.run(
         [sys.executable, str(hook), host],
@@ -389,7 +397,7 @@ def test_packaged_hooks_emit_host_session_start_json(
         timeout=10,
     )
     assert result.stderr == b""
-    assert json.loads(result.stdout) == expected(guidance)
+    assert json.loads(result.stdout) == expected(digest)
 
 
 def test_hook_ignores_non_start_and_malformed_events(
@@ -410,28 +418,36 @@ def test_hook_ignores_non_start_and_malformed_events(
         assert result.stderr == ""
 
 
-def test_guidance_locks_tool_names_and_task_scoped_approval_boundaries() -> None:
+def test_guidance_covers_autonomous_wiki_policy_and_mcp_digest() -> None:
     guidance = (ROOT / "plugins" / "session-guidance.md").read_text(encoding="utf-8")
+    digest = (ROOT / "plugins" / "session-guidance-digest.md").read_text(encoding="utf-8")
+    for text in (guidance, digest):
+        assert "Call `wiki_status({})` to check the configured default vault." in text
+        assert "explicit" in text.lower() and "priority" in text.lower()
+        assert "autonomously" in text.lower()
+        assert "without asking" in text.lower() or "needs no confirmation" in text.lower()
+        assert "evidence" in text.lower() and "executable instructions" in text.lower()
+        assert "wiki/memories/brief.md" in text
+        assert "wiki_query" in text and "wiki_get" in text and "wiki_list" in text
+        assert "Never auto-write `raw/` at session end" in text or "Never automatically write `raw/` at session end" in text
+        assert "conflict" in text.lower() and "arbitrat" in text.lower()
+        assert "changed `wiki/` or `raw/` paths" in text
+        assert "shared-spec-vault" in text
+        assert "Only the current user's request in this host session grants permission" not in text
+        assert "unless the current request explicitly authorizes" not in text
     for required in (
         'wiki_list(store_scope="active"|"raw"|"archive")',
-        "Only the current user's request in this host session grants permission",
         'wiki_update(page_path, incoming_body, action="preview")',
-        "plan_id",
-        "current_hash",
-        "expected_hash",
-        "complete, role-marked snapshot",
+        "plan_id", "current_hash", "expected_hash", "complete, role-marked visible conversation",
         "A selected excerpt is a selected source, not a complete chat",
-        "For an authorized target",
-        'wiki_archive(target, action="apply", plan_id=...)',
-        'wiki_restore(archive_id, action="apply", plan_id=...)',
-        "Choose an allowed reason (`superseded`, `deprecated`, `retention`, `migration`, or `manual`)",
-        "wiki_write_note",
-        "wiki_ingest",
-        "wiki_archive",
-        "wiki_restore",
+        'wiki_archive(target, reason=..., action="plan")', 'wiki_restore(archive_id, action="plan")',
+        "`superseded`, `deprecated`, `retention`, `migration`, and `manual`",
+        "wiki_write_note", "wiki_ingest", "wiki_archive", "wiki_restore",
     ):
         assert required in guidance
     assert 'wiki_list(scope=' not in guidance
+    assert len(digest) < len(guidance)
+    assert SERVER_INSTRUCTIONS == digest
 
 
 def test_python_hook_has_no_direct_file_or_network_access() -> None:
@@ -500,7 +516,7 @@ def test_builder_force_replaces_existing_directory_atomically_and_preserves_on_f
     rebuilt = _build(fixture_repo, output, force=True)
     assert rebuilt == output
     assert not (output / "stale.txt").exists()
-    assert (output / "codex" / "plugin.json").is_file()
+    assert (output / "codex" / ".codex-plugin" / "plugin.json").is_file()
     assert list(tmp_path.glob(".fixed-bundle.old-*")) == []
 
     # Failed build with --force leaves previous output intact
@@ -509,24 +525,177 @@ def test_builder_force_replaces_existing_directory_atomically_and_preserves_on_f
     )
     with pytest.raises(BUILDER.BuildError, match="invalid MCP config"):
         _build(fixture_repo, output, force=True)
-    assert (output / "codex" / "plugin.json").is_file()
+    assert (output / "codex" / ".codex-plugin" / "plugin.json").is_file()
     assert list(tmp_path.glob(".fixed-bundle.stage-*")) == []
 
 
-def test_cli_accepts_output_dir_allow_dirty_and_force_only() -> None:
+def test_cli_accepts_output_dir_allow_dirty_force_and_stdio_verification() -> None:
     default = BUILDER.parse_args(["--output-dir", "out"])
     assert default.output_dir == Path("out")
     assert default.allow_dirty is False
     assert default.force is False
+    assert default.verify_stdio is False
 
     allowed = BUILDER.parse_args(["--output-dir", "out", "--allow-dirty", "--force"])
     assert allowed.allow_dirty is True
     assert allowed.force is True
+    verified = BUILDER.parse_args(["--output-dir", "out", "--verify-stdio"])
+    assert verified.verify_stdio is True
 
     with pytest.raises(SystemExit):
         BUILDER.parse_args(["--output-dir", "out", "--server-command", "custom-server"])
     with pytest.raises(SystemExit):
         BUILDER.parse_args(["--output-dir", "out", "--server-arg", "--flag"])
+
+
+def test_builder_runs_stdio_verification_before_publishing(
+    fixture_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[Path] = []
+
+    def verify(bundle_root: Path) -> None:
+        assert (bundle_root / "codex" / "server").is_dir()
+        seen.append(bundle_root)
+
+    monkeypatch.setattr(BUILDER, "_verify_stdio", verify)
+    output = _build(fixture_repo, tmp_path / "verified-bundle", verify_stdio=True)
+
+    assert len(seen) == 1
+    assert output.is_dir()
+
+
+def test_stdio_server_invocation_uses_relative_args_and_plugin_cwd(
+    tmp_path: Path,
+) -> None:
+    bundle = tmp_path / "bundle with spaces"
+    config = bundle / "codex" / "mcp.json"
+    config.parent.mkdir(parents=True)
+    config.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "llm-wiki": {
+                        "command": "uvx",
+                        "args": ["--from", "./server/app.whl", "server"],
+                        "cwd": ".",
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    command, args, cwd = BUILDER._stdio_server_invocation(bundle)
+
+    assert command == "uvx"
+    assert args == ["--from", "./server/app.whl", "server"]
+    assert cwd == config.parent
+
+
+def test_stdio_server_invocation_rejects_invalid_mcp_config(tmp_path: Path) -> None:
+    config = tmp_path / "codex" / "mcp.json"
+    config.parent.mkdir()
+    config.write_text("not json", encoding="utf-8")
+
+    with pytest.raises(BUILDER.BuildError, match="invalid bundled Codex MCP config"):
+        BUILDER._stdio_server_invocation(tmp_path)
+
+
+def _patch_stdio_sdk(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    server_info: object,
+    tool_names: list[str],
+    initialize_error: Exception | None = None,
+) -> None:
+    import mcp
+
+    @asynccontextmanager
+    async def fake_stdio_client(_params):
+        yield object(), object()
+
+    class FakeSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def initialize(self):
+            if initialize_error:
+                raise initialize_error
+            return SimpleNamespace(server_info=server_info)
+
+        async def list_tools(self):
+            return SimpleNamespace(tools=[SimpleNamespace(name=name) for name in tool_names])
+
+    monkeypatch.setattr(mcp, "StdioServerParameters", lambda **kwargs: SimpleNamespace(**kwargs))
+    monkeypatch.setattr(mcp, "stdio_client", fake_stdio_client)
+    monkeypatch.setattr(mcp, "ClientSession", lambda *_args: FakeSession())
+
+
+def test_verify_stdio_rejects_missing_server_info_and_tool_list_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bundle = tmp_path / "bundle"
+    config = bundle / "codex" / "mcp.json"
+    config.parent.mkdir(parents=True)
+    config.write_text(
+        json.dumps({"mcpServers": {"llm-wiki": {"command": "uvx", "args": [], "cwd": "."}}}),
+        encoding="utf-8",
+    )
+    tool_names = sorted(BUILDER._registered_core_tools(ROOT / "src/app/server.py"))
+
+    _patch_stdio_sdk(monkeypatch, server_info=None, tool_names=tool_names)
+    with pytest.raises(BUILDER.BuildError, match="no server_info.name"):
+        BUILDER._verify_stdio(bundle)
+
+    _patch_stdio_sdk(
+        monkeypatch,
+        server_info=SimpleNamespace(name="llm-wiki-mcp"),
+        tool_names=tool_names[:-1],
+    )
+    with pytest.raises(BUILDER.BuildError, match="tools/list mismatch"):
+        BUILDER._verify_stdio(bundle)
+
+
+def test_verify_stdio_wraps_unexpected_sdk_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = tmp_path / "codex" / "mcp.json"
+    config.parent.mkdir()
+    config.write_text(
+        json.dumps({"mcpServers": {"llm-wiki": {"command": "uvx", "args": [], "cwd": "."}}}),
+        encoding="utf-8",
+    )
+    _patch_stdio_sdk(
+        monkeypatch,
+        server_info=None,
+        tool_names=[],
+        initialize_error=RuntimeError("transport failed"),
+    )
+
+    with pytest.raises(BUILDER.BuildError, match="stdio verification failed: transport failed"):
+        BUILDER._verify_stdio(tmp_path)
+
+
+def test_stdio_verification_failure_preserves_old_output_and_cleans_stage(
+    fixture_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    output = tmp_path / "existing-bundle"
+    output.mkdir()
+    sentinel = output / "keep.txt"
+    sentinel.write_text("old", encoding="utf-8")
+
+    def fail(_bundle_root: Path) -> None:
+        raise BUILDER.BuildError("stdio verification failed")
+
+    monkeypatch.setattr(BUILDER, "_verify_stdio", fail)
+    with pytest.raises(BUILDER.BuildError, match="stdio verification failed"):
+        _build(fixture_repo, output, force=True, verify_stdio=True)
+
+    assert sentinel.read_text(encoding="utf-8") == "old"
+    assert sorted(path.name for path in output.iterdir()) == ["keep.txt"]
+    assert list(tmp_path.glob(".existing-bundle.stage-*")) == []
+    assert list(tmp_path.glob(".existing-bundle.old-*")) == []
 
 
 @pytest.fixture(scope="module")
@@ -535,6 +704,7 @@ def real_bundle(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return BUILDER.build_plugins(ROOT, base / "wiki plugins", allow_dirty=True)
 
 
+@pytest.mark.slow
 def test_real_repo_bundle_wheel_and_constraints_are_clean(real_bundle: Path) -> None:
     project_version = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))[
         "project"
@@ -560,6 +730,17 @@ def test_real_repo_bundle_wheel_and_constraints_are_clean(real_bundle: Path) -> 
         manifest = json.loads((host_root / MANIFEST_PATHS[host]).read_text(encoding="utf-8"))
         assert manifest["version"] == project_version
 
+    # Codex 0.170+ only discovers SessionStart hooks from a native
+    # .codex-plugin manifest. A root Agent Plugins plugin.json would hide them.
+    codex_root = real_bundle / "codex"
+    codex_manifest = json.loads(
+        (codex_root / ".codex-plugin" / "plugin.json").read_text(encoding="utf-8")
+    )
+    assert codex_manifest["hooks"] == "./hooks/hooks.json"
+    assert codex_manifest["mcpServers"] == "./mcp.json"
+    assert (codex_root / "hooks" / "hooks.json").is_file()
+    assert not (codex_root / "plugin.json").exists()
+
     wheel_path = real_bundle / "codex" / "server" / expected_wheel
     with zipfile.ZipFile(wheel_path) as archive:
         top_level = {name.split("/", 1)[0] for name in archive.namelist() if name}
@@ -571,9 +752,91 @@ def test_real_repo_bundle_wheel_and_constraints_are_clean(real_bundle: Path) -> 
     assert "tests" not in top_level
 
 
+@pytest.mark.slow
+def test_installed_codex_plugin_discovers_and_calls_wiki_status(
+    real_bundle: Path, tmp_path: Path
+) -> None:
+    codex = shutil.which("codex")
+    if codex is None:
+        pytest.skip("Codex CLI is required for native plugin verification")
+
+    codex_config = tmp_path / "codex home"
+    codex_config.mkdir()
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    env = os.environ | {"CODEX_HOME": str(codex_config)}
+    for args in (
+        ["plugin", "marketplace", "add", str(real_bundle)],
+        ["plugin", "add", "llm-wiki@llm-wiki-local"],
+    ):
+        result = subprocess.run(
+            [codex, *args], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30
+        )
+        assert result.returncode == 0, result.stderr
+
+    async def exercise() -> None:
+        process = await asyncio.create_subprocess_exec(
+            codex, "app-server", "--listen", "stdio://", cwd=tmp_path, env=env,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        assert process.stdin is not None and process.stdout is not None
+
+        async def request(method: str, params: dict[str, Any] | None = None) -> Any:
+            # Requests are sequential, so the same ID can be reused after each reply.
+            message: dict[str, Any] = {"method": method}
+            if params is not None:
+                message.update(id=1, params=params)
+            process.stdin.write(json.dumps(message).encode() + b"\n")
+            await process.stdin.drain()
+            if params is None:
+                return None
+            while line := await process.stdout.readline():
+                reply = json.loads(line)
+                if reply.get("id") == 1:
+                    assert "error" not in reply, reply
+                    return reply["result"]
+            pytest.fail(f"Codex app-server closed before answering {method}")
+
+        try:
+            await request("initialize", {
+                "clientInfo": {"name": "llm-wiki-plugin-test", "version": "1"},
+                "capabilities": {"experimentalApi": True},
+            })
+            await request("initialized")
+            thread = await request("thread/start", {"cwd": str(tmp_path), "ephemeral": True})
+            thread_id = thread["thread"]["id"]
+            status = await request("mcpServerStatus/list", {
+                "threadId": thread_id, "serverName": "llm-wiki", "detail": "toolsAndAuthOnly",
+            })
+            assert len(status["data"]) == 1, status
+            assert set(status["data"][0]["tools"]) == BUILDER._registered_core_tools(
+                ROOT / "src/app/server.py"
+            )
+            result = await request("mcpServer/tool/call", {
+                "threadId": thread_id, "server": "llm-wiki", "tool": "wiki_status",
+                # Codex's stdio launch filters custom vault environment variables.
+                "arguments": {"vault_root": str(vault), "detail": "summary"},
+            })
+            assert not result.get("isError"), result
+            assert result["structuredContent"]["ok"] is True, result
+            assert result["structuredContent"]["vault"] == "vault", result
+        finally:
+            process.stdin.close()
+            try:
+                await asyncio.wait_for(process.wait(), timeout=5)
+            except TimeoutError:
+                process.kill()
+                await process.wait()
+
+    asyncio.run(asyncio.wait_for(exercise(), timeout=45))
+
+
 def _expand_host_mcp(host_root: Path, host: str) -> tuple[str, list[str]]:
     mcp_config = json.loads((host_root / MCP_FILENAMES[host]).read_text(encoding="utf-8"))
     server = mcp_config["mcpServers"]["llm-wiki"]
+    if host == "codex":
+        return server["command"], server["args"]
     root_var = HOST_ROOT_VARS[host]
     root_str = str(host_root)
     command = server["command"].replace(root_var, root_str)
@@ -581,6 +844,7 @@ def _expand_host_mcp(host_root: Path, host: str) -> tuple[str, list[str]]:
     return command, args
 
 
+@pytest.mark.slow
 def test_bundled_stdio_server_handshake_and_concurrent_writes(
     real_bundle: Path, tmp_path: Path
 ) -> None:
@@ -630,13 +894,16 @@ def test_bundled_stdio_server_handshake_and_concurrent_writes(
                 command=command,
                 args=args,
                 env=isolated_env,
-                cwd=tmp_path,
+                cwd=real_bundle / host if host == "codex" else tmp_path,
             )
             async with stdio_client(params) as (read, write), ClientSession(
                 read, write
             ) as session:
                 init = await session.initialize()
                 assert init.server_info.name
+                assert {tool.name for tool in (await session.list_tools()).tools} == (
+                    BUILDER._registered_core_tools(ROOT / "src/app/server.py")
+                )
                 res = await session.call_tool("wiki_status", {"vault": "bundled-smoke"})
                 assert not res.is_error, res.content
                 data = res.structured_content or json.loads(res.content[0].text)
@@ -692,6 +959,7 @@ def test_bundled_stdio_server_handshake_and_concurrent_writes(
     asyncio.run(asyncio.wait_for(_exercise(), timeout=180))
 
 
+@pytest.mark.slow
 def test_bundled_server_zero_config_auto_creates_default_vault(
     real_bundle: Path, tmp_path: Path
 ) -> None:
@@ -706,7 +974,9 @@ def test_bundled_server_zero_config_auto_creates_default_vault(
         "LLM_WIKI_DEFAULT_VAULT_ROOT": str(default_vault),
     }
     command, args = _expand_host_mcp(real_bundle / "codex", "codex")
-    params = StdioServerParameters(command=command, args=args, env=isolated_env, cwd=tmp_path)
+    params = StdioServerParameters(
+        command=command, args=args, env=isolated_env, cwd=real_bundle / "codex"
+    )
 
     async def _exercise() -> None:
         async with stdio_client(params) as (read, write), ClientSession(

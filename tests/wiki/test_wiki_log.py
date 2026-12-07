@@ -24,7 +24,7 @@ def test_append_log_entry_uses_parseable_heading_and_fields(tmp_path: Path):
         WikiLogEntry(
             operation="ingest",
             title="CodeGraph alpha",
-            paths=["wiki/projects/alpha/architecture/script.md"],
+            paths=["wiki/projects/alpha/specs/script.md"],
             sources=["raw/sources/projects/alpha/requirements/status.json"],
             project="alpha",
             status="ok",
@@ -37,7 +37,7 @@ def test_append_log_entry_uses_parseable_heading_and_fields(tmp_path: Path):
     assert "- project: alpha" in text
     assert "- status: ok" in text
     assert "- paths:" in text
-    assert "  - wiki/projects/alpha/architecture/script.md" in text
+    assert "  - wiki/projects/alpha/specs/script.md" in text
     assert "- sources:" in text
     assert "  - raw/sources/projects/alpha/requirements/status.json" in text
 

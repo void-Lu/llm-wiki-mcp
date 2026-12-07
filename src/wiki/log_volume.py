@@ -27,7 +27,7 @@ from wiki.wikilinks import format_wikilink
 
 _LOG_HEADING_RE = re.compile(r"^## \[([^\]]+)\] (\S+) \| (.+)$")
 _INDEX_PAGE_RE = re.compile(r"^index(?:-\d{2,})?\.md$")
-_ARCHIVE_HEADER = "---\ntype: log_archive\ngenerated: true\narchived: true\n---\n\n# Log archive"
+_ARCHIVE_HEADER = "---\ntype: log_archive\narchived: true\n---\n\n# Log archive"
 _ARCHIVE_NAVIGATION_INDEX = "archives/log/index.md"
 
 
@@ -294,10 +294,10 @@ def _append_archive_log(root: Path, archive_path: Path) -> None:
 def _write_archive_index(root: Path) -> None:
     directory = root / ARCHIVES_LOG_DIR
     target = directory / "index.md"
-    if target.exists() and not _is_generated_page(target):
+    if target.exists() and not _is_system_log_page(target):
         return
     if any(
-        path != target and _INDEX_PAGE_RE.match(path.name) and not _is_generated_page(path)
+        path != target and _INDEX_PAGE_RE.match(path.name) and not _is_system_log_page(path)
         for path in directory.glob("index-*.md")
     ):
         return
@@ -308,7 +308,7 @@ def _write_archive_index(root: Path) -> None:
                 continue
             rel = path.relative_to(root).as_posix()
             entries.append(f"- {format_wikilink(rel, path.stem)}")
-    base_header = "---\ntype: index\ngenerated: true\nnavigation: true\n---\n\n# Log archives"
+    base_header = "---\ntype: index\nnavigation: true\n---\n\n# Log archives"
     pages, oversized = partition_rendered_units(entries or ["- 无"], base_header, _index_footer_placeholder(), _archive_target_bytes())
     if oversized:
         raise ValueError("archive index entry cannot fit into a bounded page")
@@ -321,11 +321,11 @@ def _write_archive_index(root: Path) -> None:
         if utf8_size(rendered) > _archive_target_bytes() or utf8_size(rendered) > HARD_PAGE_BYTES:
             raise ValueError("archive index cannot fit into a bounded page")
         contents[directory / filename] = rendered
-    if any(path.exists() and not _is_generated_page(path) for path in contents):
+    if any(path.exists() and not _is_system_log_page(path) for path in contents):
         return
     _atomic_write_many(contents)
     for path in directory.glob("index-*.md"):
-        if path not in contents and _is_generated_page(path):
+        if path not in contents and _is_system_log_page(path):
             path.unlink()
 
 
@@ -349,10 +349,13 @@ def _index_footer(number: int, total: int) -> str:
     return " · ".join(links)
 
 
-def _is_generated_page(path: Path) -> bool:
+def _is_system_log_page(path: Path) -> bool:
     if not path.exists():
         return False
     frontmatter, _ = split_frontmatter(path.read_text(encoding="utf-8"))
+    if frontmatter.get("navigation") is True or frontmatter.get("archived") is True:
+        return True
+    # Legacy log archives used generated: true as a system-owned marker.
     return frontmatter.get("generated") is True
 
 

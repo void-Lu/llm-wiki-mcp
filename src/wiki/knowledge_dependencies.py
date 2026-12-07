@@ -142,8 +142,7 @@ class KnowledgeDependencies:
                 ).fetchall()
             paths = [row["path"] for row in rows]
             for path in paths:
-                row = conn.execute("SELECT generated,maintenance FROM knowledge_pages WHERE path=?", (path,)).fetchone()
-                freshness = "review_required" if not row["generated"] or row["maintenance"] == "manual" else "stale"
+                freshness = "stale"
                 conn.execute("UPDATE knowledge_pages SET freshness=?,lifecycle=?,updated_at=? WHERE path=?", (freshness, freshness, _now(), path))
             return paths
 
@@ -167,20 +166,18 @@ class KnowledgeDependencies:
         if state == "superseded" and not replaced_by:
             return {"ok": False, "code": "replaced_by_required"}
         with self._connection() as conn:
-            row = conn.execute("SELECT generated FROM knowledge_pages WHERE path=?", (path,)).fetchone()
+            row = conn.execute("SELECT path FROM knowledge_pages WHERE path=?", (path,)).fetchone()
             if row is None:
                 return {"ok": False, "code": "page_not_found"}
             if state == "archived":
                 return {"ok": False, "code": "archive_service_required"}
-            if state in {"superseded", "deprecated"} and not row["generated"]:
-                return {"ok": False, "code": "manual_page_protected"}
             conn.execute("UPDATE knowledge_pages SET lifecycle=?,replaced_by=?,updated_at=? WHERE path=?", (state, replaced_by, _now(), path))
             return {"ok": True, "archive_ready": state == "superseded" and bool(replaced_by)}
 
     def archive_ready(self, path: str) -> bool:
         with self._connection() as conn:
-            row = conn.execute("SELECT lifecycle,replaced_by,generated FROM knowledge_pages WHERE path=?", (path,)).fetchone()
-            return bool(row and row["generated"] and row["lifecycle"] == "superseded" and row["replaced_by"])
+            row = conn.execute("SELECT lifecycle,replaced_by FROM knowledge_pages WHERE path=?", (path,)).fetchone()
+            return bool(row and row["lifecycle"] == "superseded" and row["replaced_by"])
 
     def rebuild(self, pages: Iterable[tuple[str, str, Mapping[str, str] | Iterable[object], bool, str, str, str | None]]) -> None:
         with self._connection() as conn:

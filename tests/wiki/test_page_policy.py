@@ -11,7 +11,7 @@ from wiki.page_policy import PagePolicy, PagePolicySourceFacts, derive, derive_p
         (
             {},
             None,
-            PagePolicy(freshness="fresh", maintenance="manual", lifecycle="active", generated=False, replaced_by=None),
+            PagePolicy(freshness="fresh", maintenance="auto", lifecycle="active", generated=True, replaced_by=None),
         ),
         (
             {"generated": True},
@@ -21,37 +21,37 @@ from wiki.page_policy import PagePolicy, PagePolicySourceFacts, derive, derive_p
         (
             {"generated": True, "maintenance": "manual", "lifecycle": "stale", "freshness": "stale", "replaced_by": "wiki/new.md"},
             None,
-            PagePolicy(freshness="stale", maintenance="manual", lifecycle="stale", generated=True, replaced_by="wiki/new.md"),
+            PagePolicy(freshness="stale", maintenance="auto", lifecycle="stale", generated=True, replaced_by="wiki/new.md"),
         ),
         (
             {"maintenance": "custom"},
             None,
-            PagePolicy(freshness="fresh", maintenance="custom", lifecycle="active", generated=False, replaced_by=None),
+            PagePolicy(freshness="fresh", maintenance="auto", lifecycle="active", generated=True, replaced_by=None),
         ),
         (
             {"lifecycle": "not-a-lifecycle", "freshness": "not-freshness"},
             {"raw/sources/a.md": "hash"},
-            PagePolicy(freshness="review_required", maintenance="manual", lifecycle="review_required", generated=False, replaced_by=None),
+            PagePolicy(freshness="review_required", maintenance="auto", lifecycle="review_required", generated=True, replaced_by=None),
         ),
         (
             {},
             {"raw/sources/a.md": "hash"},
-            PagePolicy(freshness="fresh", maintenance="manual", lifecycle="active", generated=False, replaced_by=None),
+            PagePolicy(freshness="fresh", maintenance="auto", lifecycle="active", generated=True, replaced_by=None),
         ),
         (
             {},
             {},
-            PagePolicy(freshness="review_required", maintenance="manual", lifecycle="active", generated=False, replaced_by=None),
+            PagePolicy(freshness="review_required", maintenance="auto", lifecycle="active", generated=True, replaced_by=None),
         ),
         (
             {"freshness": "review_required"},
             {},
-            PagePolicy(freshness="review_required", maintenance="manual", lifecycle="active", generated=False, replaced_by=None),
+            PagePolicy(freshness="review_required", maintenance="auto", lifecycle="active", generated=True, replaced_by=None),
         ),
         (
             {"replaced_by": ""},
             None,
-            PagePolicy(freshness="fresh", maintenance="manual", lifecycle="active", generated=False, replaced_by=None),
+            PagePolicy(freshness="fresh", maintenance="auto", lifecycle="active", generated=True, replaced_by=None),
         ),
     ],
 )

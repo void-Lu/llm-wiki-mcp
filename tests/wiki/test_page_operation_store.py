@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
@@ -103,7 +104,11 @@ def test_stage_result_keeps_bounded_projection_summary_only(tmp_path: Path) -> N
     }
 
 
-def test_stage_result_keeps_relative_navigation_changes(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "invalid_path",
+    [r"C:\secret\index.md", "C:/secret/index.md", r"\\server\share\index.md", "/secret/index.md"],
+)
+def test_stage_result_omits_navigation_changes_with_absolute_path(tmp_path: Path, invalid_path: str) -> None:
     store = PageOperationStore(tmp_path)
     operation = store.create_operation(
         request_key="request-navigation-changes",
@@ -116,8 +121,34 @@ def test_stage_result_keeps_relative_navigation_changes(tmp_path: Path) -> None:
         operation.operation_id,
         "navigation",
         "succeeded",
-        result={"ok": True, "changed": ["wiki/concepts/index.md", "C:\\secret\\index.md"]},
+        result={"ok": True, "changed": ["wiki/concepts/index.md", invalid_path]},
     )
+
+    loaded = store.get_operation(operation.operation_id)
+    assert loaded is not None
+    assert loaded.stages["navigation"]["result"] == {"ok": True}
+
+
+def test_read_stage_result_omits_legacy_absolute_paths(tmp_path: Path) -> None:
+    store = PageOperationStore(tmp_path)
+    operation = store.create_operation(
+        request_key="request-legacy-summary",
+        operation_kind="update",
+        page_path="wiki/concepts/page.md",
+        base_hash="base",
+        intended_hash="intent",
+    )
+    store.record_stage(operation.operation_id, "navigation", "succeeded")
+    with store.connection() as connection:
+        connection.execute(
+            "UPDATE page_operation_stages SET result_json = ? WHERE operation_id = ? AND stage = ?",
+            (
+                json.dumps({"ok": True, "written": [r"C:\secret\index.md"], "changed": "/secret/index.md"}),
+                operation.operation_id,
+                "navigation",
+            ),
+        )
+        connection.commit()
 
     loaded = store.get_operation(operation.operation_id)
     assert loaded is not None

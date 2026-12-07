@@ -490,7 +490,7 @@ class PageOperationStore:
                 "state": str(stage["state"]),
                 "code": stage["code"],
                 "attempts": int(stage["attempts"]),
-                "result": result,
+                "result": _safe_stage_result(result),
                 "updated_at": str(stage["updated_at"]),
             }
         return PageOperation(
@@ -533,12 +533,17 @@ def _safe_stage_result(result: Mapping[str, Any] | None) -> dict[str, object]:
         "escalated_from_code",
     ):
         value = result.get(key)
-        if isinstance(value, (str, bool, int, float)) and value is not None:
-            safe[key] = value
-        elif key in {"written", "changed"} and isinstance(value, (list, tuple)):
-            paths = [item for item in value if isinstance(item, str) and not Path(item).is_absolute()]
+        if key in {"written", "changed"}:
+            if not isinstance(value, (list, tuple)):
+                continue
+            try:
+                paths = [normalize_vault_relative(item) for item in value if isinstance(item, str)]
+            except LocatorError:
+                continue
             if len(paths) == len(value):
                 safe[key] = paths[:64]
+        elif isinstance(value, (str, bool, int, float)) and value is not None:
+            safe[key] = value
         elif key == "batch" and isinstance(value, Mapping):
             batch: dict[str, object] = {}
             for name in ("kind", "boundary", "affected_count"):

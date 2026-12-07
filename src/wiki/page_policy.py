@@ -67,8 +67,10 @@ def _derive_policy(
     frontmatter: Mapping[str, object],
     source_hashes: Mapping[str, object] | None = None,
 ) -> PagePolicy:
-    generated = bool(frontmatter.get("generated"))
-    maintenance = str(frontmatter.get("maintenance") or ("auto" if generated else "manual"))
+    # generated/maintenance are retired from frontmatter; keep stable internal
+    # defaults so the dependency projection schema does not need a migration.
+    generated = True
+    maintenance = "auto"
 
     lifecycle_value = str(frontmatter.get("lifecycle") or "active")
     lifecycle = lifecycle_value if lifecycle_value in VALID_LIFECYCLE else "review_required"

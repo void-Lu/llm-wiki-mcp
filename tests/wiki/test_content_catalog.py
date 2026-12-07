@@ -60,6 +60,37 @@ def test_list_is_metadata_only_and_paginates_stably(tmp_path: Path) -> None:
     assert second["next_cursor"] is None
 
 
+def test_shared_spec_catalog_lists_nested_applicability_and_reads_script_as_text(tmp_path: Path) -> None:
+    prefix = "wiki/entities/shared-specs/general/"
+    spec_path = prefix + "specs/common/layout.md"
+    script_path = prefix + "scripts/check.py"
+    spec = tmp_path / spec_path
+    spec.parent.mkdir(parents=True)
+    spec.write_text(
+        "---\ntype: entity\napplies_to: {languages: [Python]}\nconditions: Production only\n---\n\nRule.\n",
+        encoding="utf-8",
+    )
+    script = tmp_path / script_path
+    script.parent.mkdir()
+    script_body = "---\n# revision check\n---\nprint('布局')"
+    script.write_bytes(script_body.encode("utf-8"))
+    store = RetrievalIndexStore(tmp_path)
+    store.build(store.iter_vault_pages())
+    catalog = ContentCatalogService(tmp_path, logical_vault="primary")
+
+    result = catalog.list_items(filters={"path_prefix": prefix})
+    items = {item["identity"]: item for item in result["items"]}
+    assert set(items) == {spec_path, script_path}
+    assert items[spec_path]["applies_to"] == {"languages": ["Python"]}
+    assert items[spec_path]["conditions"] == "Production only"
+    assert items[script_path]["kind"] == "page"
+    assert items[script_path]["source_kind"] == "shared_script"
+    assert "applies_to" not in items[script_path]
+    fetched = catalog.get_item(items[script_path]["content_ref"], include_body=True)
+    assert fetched["body"] == script_body
+    assert fetched["round_trip_safe"] is True
+
+
 def test_get_defaults_to_metadata_and_body_is_utf8_safe(tmp_path: Path) -> None:
     _build_active(tmp_path)
     service = ContentCatalogService(tmp_path, logical_vault="primary")

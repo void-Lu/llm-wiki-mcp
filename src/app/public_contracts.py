@@ -22,6 +22,7 @@ _ERROR_MESSAGES: dict[str, str] = {
     "archive_state_unavailable": "archive state is unavailable",
     "invalid_config": "runtime configuration is invalid",
     "invalid_status_detail": "detail must be summary, indexes, generation, or archive",
+    "verify_content_requires_indexes": "verify_content requires detail=indexes",
     "missing_default_vault": "no default vault is configured",
     "query_timeout": "query exceeded its execution limit",
     "query_cancelled": "query was cancelled",
@@ -65,6 +66,8 @@ _ERROR_MESSAGES: dict[str, str] = {
     "source_symlink": "the project spec tree contains a symlink",
     "target_symlink": "the mirrored spec tree contains a symlink",
     "source_file_invalid": "the project spec tree contains a non-Markdown file",
+    "invalid_exclude_paths": "exclude_paths must contain safe project-relative directory prefixes",
+    "exclude_paths_preview_only": "exclude_paths can only be supplied when previewing a mirror",
     "target_file_invalid": "the mirrored spec tree contains a non-Markdown file",
     "target_read_failed": "the mirrored spec could not be read",
     "plan_not_found": "the requested maintenance plan was not found",
@@ -74,6 +77,10 @@ _ERROR_MESSAGES: dict[str, str] = {
     "missing_plan_id": "plan_id is required for this action",
     "invalid_operation": "the requested shared-spec operation is invalid",
     "shared_spec_path_required": "the page must be under shared-specs",
+    "invalid_asset_kind": "asset_kind must be spec or script",
+    "shared_script_path_required": "the script must be under shared-specs/<scope>/scripts/",
+    "invalid_shared_script": "the shared-script payload is invalid",
+    "shared_script_too_large": "the shared script exceeds the maximum allowed size",
     "page_not_found": "the requested shared-spec page was not found",
     "invalid_shared_spec": "the shared-spec fields are invalid",
     "invalid_applies_to": "the shared-spec applicability labels are invalid",
@@ -265,6 +272,29 @@ def unknown_arguments_error(unknown_keys: Iterable[object]) -> dict[str, object]
     return payload
 
 
+def conflicting_arguments_error(names: Iterable[object]) -> dict[str, object]:
+    """Build a privacy-safe validation_error for conflicting alias values.
+
+    Only argument names are reported. Values are never included, and the public
+    message stays on the catalog text because tool-result projection rewrites
+    known error-code messages.
+    """
+
+    safe_names = sorted(
+        {
+            key
+            for key in names
+            if isinstance(key, str)
+            and _SAFE_ARGUMENT_NAME.fullmatch(key)
+            and redact_sensitive_text(key) == key
+        }
+    )
+    payload = public_error("validation_error")
+    if safe_names:
+        payload["conflicting_arguments"] = safe_names[:_MAX_PUBLIC_UNKNOWN_ARGUMENTS]
+    return payload
+
+
 def public_error_from_exception(exc: BaseException, *, fallback_code: str = "internal_error") -> dict[str, object]:
     return PublicError.from_exception(exc, fallback_code=fallback_code).to_payload()
 
@@ -287,4 +317,5 @@ __all__ = [
     "public_error",
     "public_error_from_exception",
     "unknown_arguments_error",
+    "conflicting_arguments_error",
 ]

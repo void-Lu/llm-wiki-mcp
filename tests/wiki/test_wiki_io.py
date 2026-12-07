@@ -14,7 +14,7 @@ from wiki.wiki_paths import create_wiki_root
 
 def test_render_page_uses_canonical_frontmatter_and_body_envelope() -> None:
     assert render_page({"type": "concept", "generated": True}, "\n正文\n") == (
-        "---\ntype: concept\ngenerated: true\n---\n\n正文\n"
+        "---\ntype: concept\n---\n\n正文\n"
     )
 
 
@@ -50,8 +50,8 @@ def test_write_test_page_writes_and_reads_markdown_page_with_frontmatter(tmp_pat
     root = tmp_path / "vault"
     create_wiki_root(root)
     page = WikiPage(
-        relative_path=Path("wiki/projects/alpha/architecture/script-a.md"),
-        frontmatter={"title": "Script A", "type": "architecture", "generated": True, "sources": ["raw/sources/projects/alpha/requirements/status.json"]},
+        relative_path=Path("wiki/projects/alpha/specs/script-a.md"),
+        frontmatter={"title": "Script A", "type": "spec", "generated": True, "sources": ["raw/sources/projects/alpha/requirements/status.json"]},
         title="Script A",
         body="Call 13800138000 before release.",
     )
@@ -60,14 +60,14 @@ def test_write_test_page_writes_and_reads_markdown_page_with_frontmatter(tmp_pat
 
     assert result["ok"] is True
     assert "retrieval_index" in result
-    target = root / "wiki/projects/alpha/architecture/script-a.md"
+    target = root / "wiki/projects/alpha/specs/script-a.md"
     assert target.is_file()
     text = target.read_text(encoding="utf-8")
     assert "[REDACTED_PHONE]" in text
     assert "13800138000" not in text
     parsed = read_markdown_page(target, root)
-    assert parsed.relative_path == Path("wiki/projects/alpha/architecture/script-a.md")
-    assert parsed.frontmatter["type"] == "architecture"
+    assert parsed.relative_path == Path("wiki/projects/alpha/specs/script-a.md")
+    assert parsed.frontmatter["type"] == "spec"
     assert parsed.title == "Script A"
     assert "[REDACTED_PHONE]" in parsed.body
 
@@ -113,26 +113,26 @@ def test_prepare_wiki_page_rejects_sensitive_locator_without_rewriting_it(tmp_pa
     assert not (root / "wiki/concepts/security/secret.md").exists()
 
 
-def test_prepare_wiki_page_refuses_to_overwrite_manual_page(tmp_path: Path):
+def test_prepare_wiki_page_allows_overwrite_of_former_manual_page(tmp_path: Path):
     root = tmp_path / "vault"
     create_wiki_root(root)
     target = root / "wiki/projects/alpha/specs/manual.md"
     target.parent.mkdir(parents=True)
     target.write_text("---\ngenerated: false\n---\n\n# Manual\n\nKeep me", encoding="utf-8")
 
-    with pytest.raises(WikiWriteError) as exc_info:
-        prepare_wiki_page(
-            root,
-            WikiPage(
-                relative_path=Path("wiki/projects/alpha/specs/manual.md"),
-                frontmatter={"generated": True, "type": "spec", "sources": []},
-                title="Replacement",
-                body="new",
-            ),
-        )
+    prepared = prepare_wiki_page(
+        root,
+        WikiPage(
+            relative_path=Path("wiki/projects/alpha/specs/manual.md"),
+            frontmatter={"generated": True, "type": "spec", "sources": []},
+            title="Replacement",
+            body="new",
+        ),
+    )
 
-    assert exc_info.value.code == "manual_page_exists"
-    assert "Keep me" in target.read_text(encoding="utf-8")
+    assert "generated" not in prepared.frontmatter
+    assert "Keep me" not in prepared.text
+    assert "Replacement" in prepared.text
 
 
 def test_prepare_wiki_page_rejects_retired_source_capsule_field(tmp_path: Path):

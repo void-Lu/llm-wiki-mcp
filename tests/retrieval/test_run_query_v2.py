@@ -450,10 +450,10 @@ def test_wiki_query_finds_keyword_matches_and_returns_citations(tmp_path: Path):
     create_wiki_root(root)
     _write(
         root,
-        "wiki/projects/alpha/architecture/suitelet.md",
+        "wiki/projects/alpha/specs/suitelet.md",
         "Suitelet Entry",
         "This Suitelet handles invoice approval and links to [[specs/invoice-approval.md|spec]].",
-        type="architecture",
+        type="spec",
         tags=["suitelet", "invoice"],
         summary="invoice suitelet",
     )
@@ -472,7 +472,7 @@ def test_wiki_query_finds_keyword_matches_and_returns_citations(tmp_path: Path):
 
     assert result["ok"] is True
     paths = [item["path"] for item in result["results"]]
-    assert paths[0] == "wiki/projects/alpha/architecture/suitelet.md"
+    assert paths[0] == "wiki/projects/alpha/specs/suitelet.md"
     assert "wiki/projects/alpha/specs/invoice-approval.md" in paths
     assert result["results"][0]["citation"] == "[1]"
     assert result["results"][0]["content"]
@@ -494,27 +494,27 @@ def test_wiki_query_uses_existing_retrieval_store_without_reading_corpus(tmp_pat
 def test_wiki_query_project_scope_prioritizes_project_pages(tmp_path: Path):
     root = tmp_path / "vault"
     create_wiki_root(root)
-    _write(root, "wiki/projects/alpha/architecture/script.md", "Alpha Script", "shared keyword alpha behavior", type="architecture")
-    _write(root, "wiki/projects/beta/architecture/script.md", "Beta Script", "shared keyword beta behavior", type="architecture")
+    _write(root, "wiki/projects/alpha/specs/script.md", "Alpha Script", "shared keyword alpha behavior", type="spec")
+    _write(root, "wiki/projects/beta/specs/script.md", "Beta Script", "shared keyword beta behavior", type="spec")
     refresh_indexes(root)
 
     result = run_query_v2(root, "shared keyword", project="beta", top_k=2, retrieval_mode="lexical")
 
-    assert result["results"][0]["path"] == "wiki/projects/beta/architecture/script.md"
+    assert result["results"][0]["path"] == "wiki/projects/beta/specs/script.md"
 
 
 def test_wiki_query_project_scope_filters_other_projects(tmp_path: Path):
     root = tmp_path / "vault"
     create_wiki_root(root)
-    _write(root, "wiki/projects/alpha/architecture/script.md", "Alpha Script", "shared keyword alpha behavior extra extra", type="architecture")
-    _write(root, "wiki/projects/beta/architecture/script.md", "Beta Script", "shared keyword beta behavior", type="architecture")
+    _write(root, "wiki/projects/alpha/specs/script.md", "Alpha Script", "shared keyword alpha behavior extra extra", type="spec")
+    _write(root, "wiki/projects/beta/specs/script.md", "Beta Script", "shared keyword beta behavior", type="spec")
     refresh_indexes(root)
 
     result = run_query_v2(root, "shared keyword", project="beta", top_k=5, retrieval_mode="lexical")
 
     paths = [item["path"] for item in result["results"]]
-    assert "wiki/projects/beta/architecture/script.md" in paths
-    assert "wiki/projects/alpha/architecture/script.md" not in paths
+    assert "wiki/projects/beta/specs/script.md" in paths
+    assert "wiki/projects/alpha/specs/script.md" not in paths
 
 
 def test_wiki_query_excludes_archives_by_default(tmp_path: Path):
@@ -877,7 +877,7 @@ def test_wiki_query_uses_v2_fts_ranking_for_rare_terms(tmp_path: Path):
 def test_wiki_query_frontmatter_filter_by_type(tmp_path: Path):
     root = tmp_path / "vault"
     create_wiki_root(root)
-    _write(root, "wiki/projects/alpha/architecture/script.md", "Script", "shared keyword alpha", type="architecture")
+    _write(root, "wiki/projects/alpha/plans/script.md", "Script", "shared keyword alpha", type="plan")
     _write(root, "wiki/projects/alpha/specs/choice.md", "Choice", "shared keyword alpha", type="spec", generated=False)
     refresh_indexes(root)
 
@@ -892,7 +892,7 @@ def test_wiki_query_frontmatter_filter_by_type(tmp_path: Path):
 
     paths = [item["path"] for item in result["results"]]
     assert "wiki/projects/alpha/specs/choice.md" in paths
-    assert "wiki/projects/alpha/architecture/script.md" not in paths
+    assert "wiki/projects/alpha/plans/script.md" not in paths
 
 
 def test_wiki_query_uses_v2_result_schema_without_title_match_or_images(tmp_path: Path):

@@ -1,9 +1,10 @@
 """Own Wiki path policy and the templates used to initialize a vault.
 
 This module centralizes logical path validation, per-surface path-error
-translation, and physical vault-escape checks.  ``DEFAULT_SCHEMA_TEXT``,
-``DEFAULT_FILES``, and ``create_wiki_root`` remain here as the owner of the
-vault initialization template.
+translation, and physical vault-escape checks.  ``DEFAULT_FILES`` and
+``create_wiki_root`` remain here as the owner of the vault initialization
+template.  Frontmatter schema specifications live in the plugin repository
+under ``docs/schemas/`` and are not copied into the vault.
 """
 
 from __future__ import annotations
@@ -55,6 +56,10 @@ VECTOR_INDEX_BY_CORPUS = {
     "active": VECTOR_INDEX,
     "archive": VECTOR_INDEX.with_name("archive-vector-index"),
 }
+SHARED_SPEC_DIR = Path("wiki/entities/shared-specs")
+SHARED_SPEC_SCOPES = frozenset({"general", "netsuite"})
+SHARED_SPEC_TIERS = frozenset({"common", "scenarios"})
+SHARED_SCRIPT_SUFFIXES = frozenset({".py", ".js", ".mjs", ".sh", ".ps1", ".json"})
 ADMIN_PLANS_DIR = Path(".llm-wiki/admin-plans")
 PRIVACY_AUDIT_DIR = Path(".llm-wiki/privacy-audit")
 MIGRATIONS_DIR = Path(".llm-wiki/migrations")
@@ -72,6 +77,7 @@ TOP_LEVEL_DIRS = (
     Path("wiki/projects"),
     Path("wiki/concepts"),
     Path("wiki/entities"),
+    Path("wiki/memories"),
     Path("archives/bundles"),
     Path("archives/.staging"),
     Path("archives/.pending"),
@@ -92,6 +98,7 @@ _WIKI_PAGE_PREFIXES = (
     Path("wiki/projects"),
     Path("wiki/concepts"),
     Path("wiki/entities"),
+    Path("wiki/memories"),
 )
 _WIKI_FORBIDDEN_PARTS = {"objects"}
 _WIKI_FORBIDDEN_PREFIXES = (
@@ -108,8 +115,6 @@ _WIKI_FORBIDDEN_PREFIXES = (
 _WIKI_PROJECT_SUBDIRS = {
     "specs",
     "plans",
-    "architecture",
-    "pipelines",
     "troubleshooting",
     "researches",
 }
@@ -118,157 +123,41 @@ _WIKI_RESERVED_STRUCTURE_PARTS = {
     "projects",
     "concepts",
     "entities",
+    "memories",
     "archives",
     *_WIKI_PROJECT_SUBDIRS,
 }
 
 
-DEFAULT_SCHEMA_TEXT = """# Schema
-
-本文件是 LLM Wiki 的维护规约。Agent 在摄入资料、生成页面、回答问题、受控更新或执行归档维护前，应先遵守这里的目录、frontmatter、来源追踪和安全规则。
-
-## LLM Wiki 维护原则
-
-1. `raw/` 是来源事实层：保存 source snapshot、manifest 和项目原始资料；除 ingest/update 生命周期外，不把它当成普通可编辑笔记。
-2. `wiki/` 是知识编译层：页面可以总结、关联、比较、综合；声明来源时必须通过 `sources` / `source_hashes` 追溯到具体 raw snapshot，不使用来源索引或 capsule。
-3. `purpose.md` 描述当前 vault 的研究范围；`schema.md` 描述维护规则；`wiki/index.md` 是内容目录；`wiki/log.md` 是时间线。
-4. 优先维护可读 Markdown、YAML frontmatter 和 `[[wikilink]]` 图谱；不要把 embedding/vector DB 作为主路径。
-5. 生成内容要小步、可审计：raw snapshot 先落盘并建立 raw 索引；正式 Wiki 页面只通过显式 note/update 或人工 review 工作流产生。
-
-## 页面类型与目录
-
-| frontmatter `type` | 位置 | 说明 | generated |
-| --- | --- | --- | --- |
-| `spec` | `wiki/projects/<project>/specs/` | 规格文档 | `true` 或 `false` |
-| `plan` | `wiki/projects/<project>/plans/` | 实施计划 | `true` 或 `false` |
-| `architecture` | `wiki/projects/<project>/architecture/` | 长期稳定的项目架构说明 | `true` 或 `false` |
-| `troubleshooting` | `wiki/projects/<project>/troubleshooting/` | 人工排障经验 | `false` |
-| `researches` | `wiki/projects/<project>/researches/` | 项目调查结果、代码阅读结论、专题研究沉淀 | `true` 或 `false` |
-| `concept` / `knowledge` | `wiki/concepts/<domain>/` | 领域知识、API 参考、场景实践 | `true` 或 `false` |
-| `entity` | `wiki/entities/<entity>/` | 构建完毕的实体页面 | `true` 或 `false` |
-| `archive` | `archives/bundles/<yyyy>/<mm>/<archive-id>/` | 过时、废弃或超限归档的 wiki 文档；不参与活动索引 | `true` 或 `false` |
-| `index` | `wiki/index.md` | 内容目录，按类别列出页面和摘要 | `true` |
-| `project_index` | `wiki/projects/<project>/index.md` | 项目内目录 | `true` |
-| `overview` | `wiki/overview.md` | 自动统计和最近日志摘要 | `true` |
-
-## Frontmatter 规范
-
-所有 `wiki/**/*.md` 页面（`wiki/log.md` 除外）应包含 YAML frontmatter。推荐字段：
-
-```yaml
+DEFAULT_MEMORY_BRIEF_TEXT = """---
+type: memory
+title: Core / 简报
 ---
-type: concept
-title: 页面标题
-generated: true
-project: project-a        # 项目页必填；通用 concept 可为空
-domain: suitescript       # knowledge/concept 可选
-source_name: docs         # 来源命名空间，可选
-source_hash: sha256...    # source snapshot hash，可选
-sources:
-    - raw/sources/projects/project-a/docs/source.md
-summary: 一句话摘要
-tags:
-    - netsuite
-    - suitescript
----
-```
 
-要求：
+# Core / 简报
 
-- `type`、`title`、`generated` 是核心字段。
-- `generated: true` 页面应尽量包含 `sources`；如果是 `index` / `overview` 这类结构页，可不包含来源。
-- `generated: false` 表示人工页，不允许工具静默覆盖。
-- `sources` 中引用 `raw/...` 时，路径必须真实存在；删除或归档 source 时应通过 `wiki_archive`/CLI admin 生命周期处理。
-- 新页面标题和摘要应能让 `wiki/index.md` 成为有效导航入口。
+本页是跨任务常驻的短记忆，供新会话开场阅读。只写仍然成立、且检索时容易被任务词挤掉的内容。
 
-## 参考来源
+适合写入：
 
-Wiki 页面正文可以在末尾追加固定的 `## 参考来源` 段落，用
-`related_pages=[{"path": "wiki/...md", "title": "..."}]` 记录本次采纳的其他
-Wiki 页面；工具会校验目标存在于 `wiki/` 下并写成去掉 `.md` 扩展名的
-`[[wikilink|标题]]`。raw 文档不写入该段落，而应通过 frontmatter 的
-`sources`（仅允许存在的 `raw/sources/**` 文件）追踪；chat 历史继续使用
-`chat_derived` + `chat_sources`，不混入 Wiki 链接或 raw `sources`。
+- 偏好
+- 硬性约束
+- 当前在用的项目
+- 常踩的坑
 
-## 写入与覆盖规则
-
-1. Wiki 页面只能写入固定结构：`wiki/projects/<project>/{specs,plans,architecture,troubleshooting,researches}/`、`wiki/concepts/<domain>/`、`wiki/entities/<entity>/`。不可变归档内容只能由归档生命周期写入 `archives/bundles/<yyyy>/<mm>/<archive-id>/`。
-2. 工具生成页只能覆盖已有 `generated: true` 页面；遇到 `generated: false` 必须停止并报告。
-3. 受控更新（`wiki_update`）时锁定字段不可改值：`type`、`created`、`concept_id`、`entity_id`、`entity_type`、`source_path`、`source_hash`（改值返回 `locked_field`）。`title`、`aliases` 等其他字段可以通过 `incoming_frontmatter` 修改；改标题只能用 frontmatter `title`，正文开头与标题不同的 `# H1` 会被丢弃并返回 `title_heading_ignored` 警告。`incoming_frontmatter` 中给出的字段整体替换原值（数组不合并，因此可以删除别名），未给出的字段保持不变；`sources` 由服务端校验并重算 `source_hashes`；`generated: true` 页面更新后保留该标记并标为 `maintenance: manual`。
-4. 文件名和路径段必须是 Windows 安全的单段名称：不得包含 `<>:"|?*`、控制字符、ADS 冒号、保留设备名、尾随点或空格。
-5. 写入前必须脱敏手机号、邮箱、API key、token 等敏感信息。
-
-## Ingest 工作流
-
-### 单文件 ingest
-
-```text
-wiki_ingest
-    ├─ UTF-8 Markdown/纯文本 -> raw/sources/<source_type>/<project>/<source_name>/<file>
-    │                         -> RetrievalIndexStore 增量更新
-    │                         -> raw provenance 失效标记与 raw index 更新
-    └─ 其他原文件            -> raw/assets/<project>/<source_name>/<file>
-                              -> 仅保存原文件/hash，不建立语义索引
-```
-
-`wiki_ingest` 只接受一个已存在文件；目录、批量摄入和 reconcile 不再属于 MCP 工具职责。
-非文本文件是 `wiki_ingest` 的 asset 分流场景，不会进入 raw FTS；不额外注册 `wiki_store_asset` MCP 工具。
-
-## Query、更新与归档规则
-
-1. 回答问题时优先使用 `wiki_query` 获取带编号引用的 context pack，再基于 `[1]`、`[2]` 等引用回答。
-2. `wiki_query` 默认搜索 `wiki/**`，必要时可启用 `include_raw_sources` 查看 raw snapshot。
-3. 重要的比较、研究结论或跨页洞察，应显式保存为 concept/entity 或 `wiki/projects/<project>/researches/`。
-4. 本地 Markdown 的宽泛检索可搭配 qmd 等外部工具，但不要把 qmd/embedding 设为本 MCP 的默认运行依赖。
-5. 使用 `wiki_update(preview|apply)` 保持页面编辑可审计；使用 `wiki_archive`/`wiki_restore` 管理生命周期，purge 只在 CLI/admin 边界。
-
-## 维护工作流
-
-定期执行：
-
-1. 用 `wiki_query` 检查知识覆盖和检索质量。
-2. 用 `wiki_update` 修正过期、错误或锁定字段冲突的页面。
-3. 用 `wiki_archive`/`wiki_restore` 管理归档生命周期。
-4. 用 CLI `vector/index status|build|update` 与 `retrieval-eval` 验证索引和检索回归。
-
-语义维护建议：
-
-- 发现新资料与旧结论冲突时，在相关页面显式写出“差异/冲突/取舍”，不要静默覆盖旧结论。
-- 发现高频概念但没有页面时，创建或建议创建 concept 页，并从相关页面补 wikilink。
-- 发现陈旧 claim 时，优先追加来源和更新时间，再考虑合并或替换正文。
-
-## 日志约定
-
-`wiki/log.md` 是 append-only 时间线。每次 ingest、update、note、archive 或 restore 都应追加结构化条目，格式类似：
-
-```text
-## [2026-05-27T00:00:00Z] ingest | Source Title
-- project: project-a
-- status: ok
-- paths:
-    - raw/sources/projects/project-a/docs/source.md
-- sources:
-    - raw/sources/projects/project-a/docs/source.md
-```
-
-## 硬阻断
-
-- 可能覆盖 `generated: false` 人工页。
-- 页面路径逃逸 vault root 或落入未确认目录。
-- 生成页缺少可追溯 raw 来源且不是结构页。
-- 写入内容包含未脱敏敏感信息。
-- 引入 Chroma、sentence-transformers、`.rag-index/`、`.models/` 或 embedding 主路径。
+不要写入：项目规格、会话原文、整库目录或冗长流水账。保持简短。由 AI 按已证实的稳定事实自主维护；不要把未确认的猜测写成既成事实，若新旧偏好或约束存在冲突，先分析差异并交由人裁定。
 """
 
 
 DEFAULT_FILES = {
     Path("purpose.md"): "# Purpose\n\n描述这个知识库的目标、关键问题和研究范围。\n",
-    Path("schema.md"): DEFAULT_SCHEMA_TEXT,
-    Path("wiki/index.md"): "---\ntype: index\ngenerated: true\n---\n\n# Index\n\n",
+    Path("wiki/index.md"): "---\ntype: index\n---\n\n# Index\n\n",
     Path("wiki/log.md"): "# Log\n\n",
-    Path("wiki/overview.md"): "---\ntype: overview\ngenerated: true\n---\n\n# Overview\n\n",
-    Path("wiki/concepts/index.md"): "---\ntype: index\ngenerated: true\n---\n\n# Concepts\n\n",
-    Path("wiki/entities/index.md"): "---\ntype: index\ngenerated: true\n---\n\n# Entities\n\n",
+    Path("wiki/overview.md"): "---\ntype: overview\n---\n\n# Overview\n\n",
+    Path("wiki/concepts/index.md"): "---\ntype: index\n---\n\n# Concepts\n\n",
+    Path("wiki/entities/index.md"): "---\ntype: index\n---\n\n# Entities\n\n",
+    Path("wiki/memories/index.md"): "---\ntype: index\n---\n\n# Memories\n\n",
+    Path("wiki/memories/brief.md"): DEFAULT_MEMORY_BRIEF_TEXT,
     ARCHIVES_LOG_PATH: "# Archives Log\n\n",
 }
 
@@ -344,6 +233,8 @@ def is_navigation_index_path(value: str | Path) -> bool:
         return False
     if path == Path("wiki/index.md"):
         return True
+    if path == Path("wiki/memories/index.md"):
+        return True
     if len(parts) >= 3 and parts[1].casefold() in {"concepts", "entities"}:
         return True
     return len(parts) == 4 and parts[1].casefold() == "projects"
@@ -393,6 +284,71 @@ def validate_wiki_page_path(
         except ValueError as exc:
             raise WikiPathError("invalid_path_component", str(exc)) from exc
     return normalized
+
+
+def _shared_asset_relative(value: str | Path) -> Path:
+    parts = str(value).replace("\\", "/").split("/")
+    if any(part in {"", ".", ".."} for part in parts) or (len(parts[0]) >= 2 and parts[0][1] == ":"):
+        raise WikiPathError("path_escape", "shared asset path must be vault-relative")
+    for part in parts:
+        safe_segment(part)
+    return Path(*parts)
+
+
+def validate_shared_spec_page_path(value: str | Path, *, allow_legacy_flat: bool = False) -> Path:
+    path = validate_wiki_page_path(_shared_asset_relative(value), allow_navigation_index=False)
+    parts = path.parts
+    if _starts_with(path, SHARED_SPEC_DIR) and (
+        (allow_legacy_flat and len(parts) == 4)
+        or (len(parts) == 7 and parts[3] in SHARED_SPEC_SCOPES and parts[4] == "specs" and parts[5] in SHARED_SPEC_TIERS)
+    ):
+        return path
+    raise WikiPathError("shared_spec_path_required", "invalid shared spec path")
+
+
+def is_shared_spec_page_path(value: str | Path, *, allow_legacy_flat: bool = False) -> bool:
+    try:
+        validate_shared_spec_page_path(value, allow_legacy_flat=allow_legacy_flat)
+    except WikiPathError:
+        return False
+    return True
+
+
+def validate_shared_spec_script_path(value: str | Path) -> Path:
+    path = _shared_asset_relative(value)
+    parts = path.parts
+    if (
+        _starts_with(path, SHARED_SPEC_DIR)
+        and len(parts) == 6
+        and parts[3] in SHARED_SPEC_SCOPES
+        and parts[4] == "scripts"
+        and path.suffix.casefold() in SHARED_SCRIPT_SUFFIXES
+    ):
+        safe_segment(path.stem)
+        return path
+    raise WikiPathError("shared_script_path_required", "invalid shared script path")
+
+
+def is_shared_spec_script_path(value: str | Path) -> bool:
+    try:
+        validate_shared_spec_script_path(value)
+    except WikiPathError:
+        return False
+    return True
+
+
+def resolve_shared_asset_path(root: Path, relative: Path) -> Path:
+    candidate = root / relative
+    for path in (candidate, *candidate.parents):
+        if path == root:
+            break
+        is_junction = getattr(path, "is_junction", None)
+        if path.is_symlink() or (is_junction and is_junction()):
+            raise WikiPathError("path_escape", "shared asset path cannot contain a link")
+    target = resolve_within_root(root, relative)
+    if target != candidate:
+        raise WikiPathError("path_escape", "shared asset path cannot contain a link")
+    return target
 
 
 def admin_wiki_page_file(

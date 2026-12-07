@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import argparse
+import ast
 from email.parser import Parser
 import json
 import os
@@ -18,18 +20,20 @@ from typing import Any, Sequence
 
 HOSTS = ("codex", "claude", "copilot", "antigravity", "dsh")
 HOOK_HOSTS = frozenset({"codex", "claude", "copilot", "antigravity"})
-GUIDANCE_FILE_HOSTS = frozenset({"dsh"})
 OPENAI_AGENT_META_HOSTS = frozenset({"codex"})
 SHARED_README_HOSTS = frozenset({"codex", "claude", "copilot", "antigravity"})
 HOST_PLUGIN_ROOT_VARS = {
-    "codex": "${PLUGIN_ROOT}",
     "claude": "${CLAUDE_PLUGIN_ROOT}",
     "copilot": "${PLUGIN_ROOT}",
     "antigravity": "${PLUGIN_ROOT}",
     "dsh": "${PLUGIN_ROOT}",
 }
+# Codex 0.170+ hook loader ignores Agent Plugins root manifests, even when they
+# declare extensions.com.openai.hooks. A root plugin.json can also hide hooks
+# from a .codex-plugin overlay. Keep the Codex bundle on a native
+# .codex-plugin/plugin.json with top-level hooks (and no root plugin.json).
 HOST_MANIFEST_PATHS = {
-    "codex": Path("plugin.json"),
+    "codex": Path(".codex-plugin") / "plugin.json",
     "claude": Path(".claude-plugin") / "plugin.json",
     "copilot": Path("plugin.json"),
     "antigravity": Path("plugin.json"),
@@ -257,17 +261,91 @@ def _export_constraints(root: Path, destination: Path, *, uv_exe: str) -> None:
 
 
 def _bundled_server_invocation(host: str, wheel_name: str) -> tuple[str, list[str]]:
-    root_var = HOST_PLUGIN_ROOT_VARS[host]
+    # Native Codex resolves cwd against the plugin root and passes args verbatim.
+    server_dir = f"{HOST_PLUGIN_ROOT_VARS.get(host, '.')}/{SERVER_DIR_NAME}"
     args = [
         "--python",
         PYTHON_SPEC,
         "--with-requirements",
-        f"{root_var}/{SERVER_DIR_NAME}/{CONSTRAINTS_FILENAME}",
+        f"{server_dir}/{CONSTRAINTS_FILENAME}",
         "--from",
-        f"{root_var}/{SERVER_DIR_NAME}/{wheel_name}",
+        f"{server_dir}/{wheel_name}",
         DEFAULT_SERVER_COMMAND,
     ]
     return UVX_COMMAND, args
+
+
+def _stdio_server_invocation(bundle_root: Path) -> tuple[str, list[str], Path]:
+    host_root = bundle_root / "codex"
+    try:
+        config = json.loads((host_root / "mcp.json").read_text(encoding="utf-8"))
+        server = config["mcpServers"]["llm-wiki"]
+        command, raw_args = server["command"], server["args"]
+        if not isinstance(command, str) or not isinstance(raw_args, list) or not all(
+            isinstance(arg, str) for arg in raw_args
+        ):
+            raise TypeError("expected a string command and string args")
+        if server["cwd"] != ".":
+            raise ValueError("expected the plugin root as cwd")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise BuildError(f"invalid bundled Codex MCP config: {exc}") from exc
+
+    return command, raw_args, host_root
+
+
+def _registered_core_tools(server_path: Path) -> set[str]:
+    tree = ast.parse(server_path.read_text(encoding="utf-8"), filename=str(server_path))
+    tools: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if any("_register" in ast.unparse(decorator) for decorator in node.decorator_list):
+            tools.add(node.name)
+    return tools
+
+
+def _verify_stdio(bundle_root: Path) -> None:
+    """Handshake with the staged bundled server and verify its public tool list."""
+
+    from mcp import ClientSession, StdioServerParameters, stdio_client
+
+    command, args, plugin_cwd = _stdio_server_invocation(bundle_root)
+    expected_tools = _registered_core_tools(
+        Path(__file__).resolve().parents[1] / "src" / "app" / "server.py"
+    )
+
+    async def exercise(cwd: Path) -> None:
+        vault = cwd / "vault"
+        vault.mkdir()
+        env = os.environ | {
+            "LLM_WIKI_CONFIG_DIR": str(cwd / "config"),
+            "LLM_WIKI_USER_DATA_DIR": str(cwd / "data"),
+            "LLM_WIKI_DEFAULT_VAULT_ROOT": str(vault),
+            "LLM_WIKI_VAULT_ROOT": str(vault),
+        }
+        params = StdioServerParameters(command=command, args=args, env=env, cwd=plugin_cwd)
+        async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
+            initialized = await session.initialize()
+            if not initialized.server_info or not initialized.server_info.name:
+                raise BuildError("stdio initialize returned no server_info.name")
+            listed = await session.list_tools()
+            actual_tools = {tool.name for tool in listed.tools}
+            if actual_tools != expected_tools:
+                raise BuildError(
+                    "stdio tools/list mismatch "
+                    f"(missing={sorted(expected_tools - actual_tools)}, "
+                    f"unexpected={sorted(actual_tools - expected_tools)})"
+                )
+
+    try:
+        with tempfile.TemporaryDirectory(
+            prefix="llm-wiki-stdio-verify-", ignore_cleanup_errors=True
+        ) as temp_dir:
+            asyncio.run(asyncio.wait_for(exercise(Path(temp_dir)), timeout=180))
+    except Exception as exc:
+        if isinstance(exc, BuildError):
+            raise
+        raise BuildError(f"stdio verification failed: {exc}") from exc
 
 
 def _replace_declared_server(
@@ -411,6 +489,7 @@ def build_plugins(
     *,
     allow_dirty: bool = False,
     force: bool = False,
+    verify_stdio: bool = False,
 ) -> Path:
     """Build self-contained host plugin bundles into an output directory atomically."""
 
@@ -438,9 +517,10 @@ def build_plugins(
 
     skill_source = root / "skills" / "shared-spec-vault"
     guidance_source = root / "plugins" / "session-guidance.md"
+    digest_source = root / "plugins" / "session-guidance-digest.md"
     hook_source_path = root / "plugins" / "session_hook.py"
     shared_readme_source = root / "plugins" / "README.md"
-    for source in (skill_source, guidance_source, hook_source_path, shared_readme_source):
+    for source in (skill_source, guidance_source, digest_source, hook_source_path, shared_readme_source):
         if not source.exists():
             raise BuildError(f"missing shared package source: {source.relative_to(root)}")
 
@@ -464,8 +544,9 @@ def build_plugins(
     _check_working_tree(root, allow_dirty=allow_dirty)
 
     guidance = guidance_source.read_text(encoding="utf-8")
+    digest = digest_source.read_text(encoding="utf-8")
     hook_source = hook_source_path.read_text(encoding="utf-8")
-    packaged_hook = _embed_guidance(hook_source, guidance)
+    packaged_hook = _embed_guidance(hook_source, digest)
     shared_readme_template = shared_readme_source.read_text(encoding="utf-8")
 
     with tempfile.TemporaryDirectory(prefix="llm-wiki-plugin-build-") as build_tmp:
@@ -499,10 +580,11 @@ def build_plugins(
             if host not in OPENAI_AGENT_META_HOSTS:
                 _prune_non_codex_skill_metadata(skill_dest)
 
-            if host in GUIDANCE_FILE_HOSTS:
-                (host_output / "session-guidance.md").write_text(
-                    guidance, encoding="utf-8"
-                )
+            # Full usage markdown is packaged for @-inclusion. SessionStart hooks
+            # embed only the shorter digest so the injected context stays small.
+            (host_output / "session-guidance.md").write_text(
+                guidance, encoding="utf-8"
+            )
             if host in HOOK_HOSTS:
                 (host_output / "session_hook.py").write_text(
                     packaged_hook, encoding="utf-8"
@@ -542,6 +624,8 @@ def build_plugins(
             _stamp_manifest_version(host_output, host, version)
 
         _write_marketplaces(staged_root, version=version)
+        if verify_stdio:
+            _verify_stdio(staged_root)
         if output.exists():
             backup_root = output.parent / f".{output.name}.old-{uuid.uuid4().hex}"
             output.rename(backup_root)
@@ -581,6 +665,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=False,
         help="atomically replace an existing output directory after staging succeeds",
     )
+    parser.add_argument(
+        "--verify-stdio",
+        action="store_true",
+        default=False,
+        help="handshake with the bundled server and verify its MCP tools before publishing",
+    )
     return parser.parse_args(argv)
 
 
@@ -593,6 +683,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             options.output_dir,
             allow_dirty=options.allow_dirty,
             force=options.force,
+            verify_stdio=options.verify_stdio,
         )
     except (BuildError, OSError) as exc:
         print(f"build failed: {exc}", file=sys.stderr)

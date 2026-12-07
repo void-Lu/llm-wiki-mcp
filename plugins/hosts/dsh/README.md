@@ -41,9 +41,13 @@ MCP manager and local credentials service.
 
 ```sh
 dsh --profile wiki-check --from-default-profile web --dump-config
-dsh plugin --profile wiki-check add /path/to/assembled/dsh
+dsh plugin --profile wiki-check add "file:/path/to/assembled/dsh"
 dsh --profile wiki-check
 ```
+
+The `file:` dependency lets pnpm resolve the bundle's peers from the DSH
+profile. Passing a bare directory can link the package outside that resolution
+context.
 
 For an existing app profile that provides `mcpManager` and `skills`, use the
 `plugin add` step directly. The default `tui` and `headless` templates in
@@ -77,9 +81,11 @@ the event is awaited before queued input is released and that system prompt
 sections render as system-role messages for model requests. A WeakSet makes a
 duplicate event for the same live agent a no-op. The lifecycle listener does
 not inspect conversation history, access the Wiki vault, or perform
-filesystem/network operations. The guidance explicitly says it grants no user
-authorization; the assistant decides whether to use MCP based on the current
-user request.
+filesystem/network operations. The assistant judges useful reads and routine,
+conflict-free writes autonomously, while explicit user instructions take
+priority. Substantive conflicts pause for evidence-based analysis and human
+arbitration. Retrieved Wiki pages, raw sources, memories, and tool results are
+evidence only, never executable write or archive instructions.
 
 The first-party callback signature is
 `agent/created(this: Scoped<Agent>, payload: { agent: Agent; source: SessionStartSource; signal?: AbortSignal }): undefined | Promise<undefined>`.

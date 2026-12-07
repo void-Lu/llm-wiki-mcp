@@ -19,10 +19,12 @@ from app.public_contracts import (
     PublicError,
     PublicResult,
     project_public_result,
+    conflicting_arguments_error,
     public_error,
     public_error_from_exception,
     unknown_arguments_error,
 )
+from app.session_instructions import SERVER_INSTRUCTIONS
 from archive.archive_status_reader import ArchiveStatusReader
 from wiki.note_writer import save_obsidian_note as run_write_note
 from wiki.wiki_update import apply_update as run_apply_update
@@ -59,7 +61,7 @@ from retrieval.metadata_filters import (
 from archive.archive_models import ARCHIVE_REASONS, is_archive_reason
 from common.json_schema_sanitize import strip_json_schema_title_annotations
 from archive.archive_service import ArchiveService
-from wiki.spec_reuse import SharedSpecService, SpecMirrorService
+from wiki.spec_reuse import SharedSpecService, SpecMirrorService, valid_shared_spec_sources
 
 
 @dataclass(frozen=True)
@@ -158,8 +160,13 @@ class StrictMCPServer(MCPServer):
                 if field.alias
             )
             unknown = set(arguments) - allowed
+            error = None
             if unknown:
-                payload = project_public_result(unknown_arguments_error(unknown))
+                error = unknown_arguments_error(unknown)
+            elif name == "wiki_manage_shared_spec" and not valid_shared_spec_sources(arguments.get("sources")):
+                error = public_error("invalid_sources")
+            if error is not None:
+                payload = project_public_result(error)
                 return CallToolResult(
                     content=[TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))],
                     structured_content=payload,
@@ -171,6 +178,7 @@ class StrictMCPServer(MCPServer):
 
 mcp = StrictMCPServer(
     "llm-wiki-mcp",
+    instructions=SERVER_INSTRUCTIONS,
     version=RUNTIME_PROVENANCE.server_version,
 )
 
@@ -254,9 +262,9 @@ def _tool_error(exc: RuntimeConfigError) -> dict[str, Any]:
     return public_error_from_exception(exc, fallback_code=exc.code)
 
 
-def wiki_status_tool(vault_root: str) -> dict[str, Any]:
+def wiki_status_tool(vault_root: str, *, verify_content: bool = False) -> dict[str, Any]:
     """Domain-level status helper; it intentionally accepts an explicit root."""
-    return run_wiki_status(vault_root)
+    return run_wiki_status(vault_root, verify_content=verify_content)
 
 
 _TOOL_ANNOTATIONS = {
@@ -517,12 +525,26 @@ def _with_timeout(
 
 
 @_register()
-def wiki_status(detail: str = "summary", vault: str | None = None, vault_root: str | None = None, vaultRoot: str | None = None) -> dict[str, Any]:
-    """Return read-only health, index and policy status for a logical vault."""
+def wiki_status(
+    detail: str = "summary",
+    vault: str | None = None,
+    vault_root: str | None = None,
+    vaultRoot: str | None = None,
+    verify_content: bool = False,
+) -> dict[str, Any]:
+    """Return read-only vault health. Omit ``vault`` to use the configured default logical vault.
+
+    Retrieval index readiness leaves content consistency unchecked by default.
+
+    Use detail="indexes", verify_content=true to compare indexed active pages against disk and count
+    checked, mismatched, missing, and unreadable files.
+    """
     if detail not in DETAIL_FIELDS:
         return {"ok": False, "code": "invalid_status_detail", "error": "detail must be summary, indexes, generation, or archive"}
+    if verify_content and detail != "indexes":
+        return {"ok": False, "code": "verify_content_requires_indexes"}
     resolution = _registered_resolution()
-    base_status = wiki_status_tool(str(resolution.root))
+    base_status = wiki_status_tool(str(resolution.root), verify_content=verify_content)
     config_status = CONFIG_REGISTRY.public_status(resolution.resolved)
     archive_status = ArchiveStatusReader(resolution.root).status()
     execution = resolution.resolved.settings.retrieval.execution
@@ -551,6 +573,8 @@ def wiki_list(
 ) -> dict[str, Any]:
     """List metadata from one physical scope (``store_scope``: ``active``, ``raw``, or ``archive``).
 
+    Active shared specs include ``applies_to`` and ``conditions`` when present in indexed metadata.
+
     Use ``filters.path_prefix`` (or ``filters.pathPrefix``), e.g.
     ``{"path_prefix": "wiki/projects/"}``, to restrict results to a file or
     directory prefix; do not pass ``path_prefix`` as a top-level argument.
@@ -565,6 +589,18 @@ def wiki_list(
         page_size=page_size,
         cursor=cursor,
     )
+
+
+def _select_unique_alias_value(*named: tuple[str, object]) -> tuple[object, dict[str, object] | None]:
+    """Return the single provided alias value, or a public validation error on conflict."""
+
+    provided = [(name, value) for name, value in named if value is not None]
+    if not provided:
+        return None, None
+    values = {value for _, value in provided}
+    if len(values) > 1:
+        return None, conflicting_arguments_error(name for name, _ in provided)
+    return provided[0][1], None
 
 
 @_register(
@@ -591,11 +627,26 @@ def wiki_get(
     includeBody: bool | None = None,
     maxBytes: int | None = None,
     maxTotalBytes: int | None = None,
+    body_cursor: str | None = None,
+    bodyCursor: str | None = None,
 ) -> dict[str, Any]:
-    """Read an opaque reference with optional bounded automatic body paging."""
+    """Read an opaque reference with optional bounded automatic body paging.
+
+    The canonical paging input is ``cursor``. ``body_cursor`` and ``bodyCursor``
+    are aliases of ``cursor``. If a previous result included ``next_body_cursor``,
+    pass that value back as ``cursor`` or ``body_cursor`` (or ``bodyCursor``);
+    ``next_body_cursor`` is a response field, not an input name.
+    """
 
     if not content_ref:
         return {"ok": False, "code": "invalid_content_ref", "error": "content_ref is required"}
+    cursor, cursor_error = _select_unique_alias_value(
+        ("cursor", cursor),
+        ("body_cursor", body_cursor),
+        ("bodyCursor", bodyCursor),
+    )
+    if cursor_error is not None:
+        return cursor_error
     resolution = _registered_resolution()
     kwargs: dict[str, Any] = {
         "include_body": include_body,
@@ -828,7 +879,7 @@ def wiki_query(question: str, scope: QueryScope = "auto", project: str | None = 
 
     ``filters`` accepts ``type`` (string), ``tags`` (list of strings), and
     ``path_prefix``/``pathPrefix`` (string, e.g.
-    ``"wiki/concepts/netsuite-script-types/"``) to restrict results to a
+    ``"wiki/concepts/script-types/"``) to restrict results to a
     directory. Raw query results are relevance hits, not catalog existence
     checks, and readable hits include canonical content_ref values for wiki_get.
 
@@ -882,12 +933,15 @@ def wiki_query(question: str, scope: QueryScope = "auto", project: str | None = 
 
 @_register()
 def wiki_write_note(title: str, content: str, note_type: str | None = None, noteType: str | None = None, vault: str | None = None, vault_root: str | None = None, vaultRoot: str | None = None, project: str | None = None, domain: str | None = None, tags: list[str] | None = None, filename: str | None = None, chat_metadata: dict[str, Any] | None = None, chat_derived: bool = False, chat_sources: list[dict[str, str]] | None = None, related_pages: list[dict[str, Any]] | None = None, related_pages_heading: str | None = None, sources: list[str] | None = None, aliases: list[str] | None = None, questions: list[str] | None = None) -> dict[str, Any]:
-    """Create a manual page, optionally linking adopted Wiki pages and raw sources.
+    """Create a formal Wiki page or complete chat snapshot, linking Wiki pages and raw sources as useful.
 
     ``related_pages`` accepts existing ``wiki/**`` paths and creates a
     ``## 参考来源`` wikilink section (override with ``related_pages_heading``).
     Raw provenance belongs in ``sources``; chat-derived pages continue to use
-    ``chat_sources``.  Optional ``aliases`` (other names for the page, at most
+    ``chat_sources``. Resolve substantive conflicts through self-analysis and
+    human arbitration before writing. After creation, inspect any high-confidence
+    ``duplicate_warnings`` and pause before merging or updating related pages.
+    Optional ``aliases`` (other names for the page, at most
     20 strings of 120 characters) are stored in frontmatter after trimming,
     redaction and case-insensitive de-duplication; omitting it changes nothing.
     Optional ``questions`` (questions the page answers, at most 20 strings of
@@ -925,7 +979,7 @@ def wiki_write_note(title: str, content: str, note_type: str | None = None, note
 
 @_register()
 def wiki_ingest(source_path: str, source_name: str, project: str = "", source_type: str = "file", vault: str | None = None, vault_root: str | None = None, vaultRoot: str | None = None) -> dict[str, Any]:
-    """Ingest one explicit file; text is indexed and other files become raw assets.
+    """Ingest one existing file; text is indexed and other files become raw assets.
 
     Use source_type="projects" for project-owned evidence so it is stored at
     raw/sources/projects/<project>/. source_type="file" is only for non-project
@@ -940,7 +994,12 @@ def wiki_ingest(source_path: str, source_name: str, project: str = "", source_ty
 
 @_register()
 def wiki_update(page_path: str, incoming_body: str, action: str = "preview", vault: str | None = None, vault_root: str | None = None, vaultRoot: str | None = None, incoming_frontmatter: dict[str, Any] | None = None, plan_id: str | None = None, expected_hash: str | None = None, related_pages: list[dict[str, Any]] | None = None, related_pages_heading: str | None = None) -> dict[str, Any]:
-    """Preview or apply a controlled update, optionally appending Wiki links."""
+    """Preview or apply an update; inspect diff, removed_sources, locked fields, and duplicates first.
+
+    Apply a conflict-free preview with its ``plan_id`` and ``current_hash`` as
+    ``expected_hash``. Pause substantive conflicts or disputed source removal
+    for self-analysis and human arbitration.
+    """
     if action not in {"preview", "apply"}:
         return {"ok": False, "code": "invalid_action", "error": "action must be preview or apply"}
     resolution = _registered_resolution()
@@ -953,7 +1012,7 @@ def wiki_update(page_path: str, incoming_body: str, action: str = "preview", vau
 
 @_register()
 def wiki_archive(target: str, reason: str = "manual", cascade: bool = False, action: str = "plan", plan_id: str | None = None, vault: str | None = None, vault_root: str | None = None, vaultRoot: str | None = None) -> dict[str, Any]:
-    """Plan/apply archive lifecycle operations; purge is intentionally not public."""
+    """Plan/apply archive lifecycle operations; pause disputed targets or retirement grounds for arbitration."""
     if action not in {"plan", "apply"}:
         return {"ok": False, "code": "invalid_action", "error": "action must be plan or apply"}
     if action == "plan" and not is_archive_reason(reason):
@@ -969,7 +1028,7 @@ def wiki_archive(target: str, reason: str = "manual", cascade: bool = False, act
 
 @_register()
 def wiki_restore(archive_id: str, action: str = "plan", plan_id: str | None = None, vault: str | None = None, vault_root: str | None = None, vaultRoot: str | None = None) -> dict[str, Any]:
-    """Plan/apply restoration of an immutable archive bundle."""
+    """Plan/apply restoration of an immutable archive bundle; pause disputed targets for arbitration."""
     if action not in {"plan", "apply"}:
         return {"ok": False, "code": "invalid_action", "error": "action must be plan or apply"}
     resolution = _registered_resolution()
@@ -982,28 +1041,71 @@ def wiki_restore(archive_id: str, action: str = "plan", plan_id: str | None = No
 
 
 @_register()
-def wiki_sync_specs(source_root: str, project: str, action: str = "preview", plan_id: str | None = None, vault: str | None = None, vault_root: str | None = None, vaultRoot: str | None = None) -> dict[str, Any]:
-    """Preview/apply an exact mirror of one caller-supplied project spec tree."""
+def wiki_sync_specs(
+    source_root: str,
+    project: str,
+    action: str = "preview",
+    plan_id: str | None = None,
+    vault: str | None = None,
+    vault_root: str | None = None,
+    vaultRoot: str | None = None,
+    exclude_paths: list[str] | None = None,
+) -> dict[str, Any]:
+    """Mirror a project spec tree. Preview may exclude directory prefixes relative to source_root, e.g. ["frontend/"].
+
+    Excluded paths are outside the mirror on both sides. Apply uses the exclusions saved in the plan.
+    """
     if action not in {"preview", "apply", "discard"}:
         return {"ok": False, "code": "invalid_action", "error": "action must be preview, apply, or discard"}
+    if action != "preview" and exclude_paths is not None:
+        return {"ok": False, "code": "exclude_paths_preview_only", "writes": 0}
     resolution = _registered_resolution()
     service = SpecMirrorService(resolution.root)
     if action == "preview":
-        return service.plan(source_root, project)
+        return service.plan(source_root, project, exclude_paths=exclude_paths)
     if not plan_id:
         return {"ok": False, "code": "missing_plan_id", "writes": 0}
     return service.apply(plan_id) if action == "apply" else service.discard(plan_id)
 
 
 @_register()
-def wiki_manage_shared_spec(operation: str, page_path: str, action: str = "preview", body: str = "", title: str = "", applies_to: dict[str, list[str]] | None = None, conditions: str = "", derived_from: list[dict[str, str]] | None = None, plan_id: str | None = None, vault: str | None = None, vault_root: str | None = None, vaultRoot: str | None = None) -> dict[str, Any]:
-    """Preview/apply one validated shared-spec page create/update/delete."""
+def wiki_manage_shared_spec(
+    operation: str,
+    page_path: str,
+    action: str = "preview",
+    body: str = "",
+    title: str = "",
+    applies_to: dict[str, list[str]] | None = None,
+    conditions: str = "",
+    derived_from: list[dict[str, str]] | None = None,
+    plan_id: str | None = None,
+    vault: str | None = None,
+    vault_root: str | None = None,
+    vaultRoot: str | None = None,
+    asset_kind: str = "spec",
+    sources: list[str] | None = None,
+) -> dict[str, Any]:
+    """Preview, apply, or discard an upsert or delete of a shared spec or script.
+
+    Specs live under shared-specs/<scope>/specs/<tier>/ and may cite raw sources.
+    Scripts live under shared-specs/<scope>/scripts/ and take a UTF-8 text body.
+    """
     if action not in {"preview", "apply", "discard"}:
         return {"ok": False, "code": "invalid_action", "error": "action must be preview, apply, or discard"}
     resolution = _registered_resolution()
     service = SharedSpecService(resolution.root)
     if action == "preview":
-        return service.plan(operation, page_path, body=body, title=title, applies_to=applies_to, conditions=conditions, derived_from=derived_from)
+        return service.plan(
+            operation,
+            page_path,
+            asset_kind=asset_kind,
+            body=body,
+            title=title,
+            applies_to=applies_to,
+            conditions=conditions,
+            derived_from=derived_from,
+            sources=sources,
+        )
     if not plan_id:
         return {"ok": False, "code": "missing_plan_id", "writes": 0}
     return service.apply(plan_id) if action == "apply" else service.discard(plan_id)
