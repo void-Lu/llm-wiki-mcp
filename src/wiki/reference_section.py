@@ -34,8 +34,7 @@ def build_reference_section(
 
     vault_root = Path(root).expanduser().resolve()
     skipped: list[dict[str, str]] = []
-    existing_targets = {_target_key(token.target) for token in iter_wikilinks(body)}
-    seen_targets = set(existing_targets)
+    seen_targets = {_target_key(token.target) for token in iter_wikilinks(body)}
     links: list[str] = []
 
     for item in related_pages:
@@ -45,21 +44,30 @@ def build_reference_section(
         raw_path = item.get("path")
         path_value = raw_path if isinstance(raw_path, str) else str(raw_path or "")
         normalized_path = path_value.replace("\\", "/")
-        normalized, reason = _validated_wiki_page_path(vault_root, path_value)
-        if normalized is None:
-            if normalized_path.startswith("raw/sources/"):
-                reason = "raw_source_use_sources"
-            skipped.append({"path": path_value, "reason": reason or "invalid_path"})
+        if normalized_path.startswith("raw/sources/"):
+            skipped.append({"path": path_value, "reason": "raw_source_use_sources"})
+            continue
+        if not normalized_path.casefold().endswith(".md"):
+            skipped.append({"path": path_value, "reason": "not_markdown"})
+            continue
+        try:
+            relative = validate_wiki_page_path(normalized_path, allow_navigation_index=False)
+            file_path = resolve_within_root(vault_root, relative)
+        except WikiPathError as exc:
+            skipped.append({"path": path_value, "reason": translate_path_error(exc.code, "reference")})
             continue
 
-        target = normalized[:-3]
+        target = relative.as_posix()[:-3]
         target_key = _target_key(target)
         if target_key in seen_targets:
+            continue
+        if not file_path.is_file():
+            skipped.append({"path": path_value, "reason": "not_found"})
             continue
         seen_targets.add(target_key)
 
         title = item.get("title")
-        label = str(title) if title is not None and str(title) else Path(normalized).stem
+        label = str(title) if title is not None and str(title) else relative.stem
         links.append(format_wikilink(target, label))
 
     if not links:
@@ -110,20 +118,6 @@ def skipped_warnings(field: str, skipped: Sequence[Mapping[str, str]]) -> list[s
             safe_path = "[UNSAFE_LOCATOR]"
         values.append(f"{field} skipped: {safe_path} ({item.get('reason', 'invalid_path')})")
     return values
-
-
-def _validated_wiki_page_path(root: Path, value: str) -> tuple[str | None, str | None]:
-    normalized = value.replace("\\", "/")
-    if not normalized.casefold().endswith(".md"):
-        return None, "not_markdown"
-    try:
-        relative = validate_wiki_page_path(normalized, allow_navigation_index=False)
-        target = resolve_within_root(root, relative)
-    except WikiPathError as exc:
-        return None, translate_path_error(exc.code, "reference")
-    if not target.is_file():
-        return None, "not_found"
-    return relative.as_posix(), None
 
 
 def _validated_raw_source_path(root: Path, value: str) -> tuple[str | None, str | None]:

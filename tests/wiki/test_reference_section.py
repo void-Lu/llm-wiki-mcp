@@ -72,6 +72,7 @@ def test_build_reference_section_skips_unsafe_and_raw_paths(tmp_path: Path) -> N
             {"path": "wiki/concepts/valid.txt"},
             {"path": "wiki/../outside.md"},
             {"path": "wiki/concepts/valid.md", "title": "Valid"},
+            {"path": "wiki/concepts/../concepts/VALID.md"},
         ],
     )
 
@@ -80,6 +81,7 @@ def test_build_reference_section_skips_unsafe_and_raw_paths(tmp_path: Path) -> N
         "raw_source_use_sources",
         "not_found",
         "not_markdown",
+        "path_escape",
         "path_escape",
     ]
 
