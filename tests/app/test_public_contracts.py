@@ -2,12 +2,55 @@ from __future__ import annotations
 
 from app.public_contracts import (
     PublicError,
+    _ERROR_MESSAGES,
+    _RETRYABLE_CODES,
     project_public_result,
     public_error,
     public_error_from_exception,
     conflicting_arguments_error,
     unknown_arguments_error,
 )
+
+
+ENGINE_ARCHIVE_CODES = {
+    "ambiguous_content", "archive_already_purged", "archive_ambiguous", "archive_hash_mismatch",
+    "archive_manifest_invalid", "archive_not_found",
+    "archive_not_restorable", "archive_payload_missing", "content_binary_body_unsupported",
+    "content_hash_mismatch",
+    "content_not_found", "duplicate_id", "expected_hash_mismatch", "fact_not_found",
+    "fact_value_conflict", "immutable_bundle", "index_incompatible", "index_missing",
+    "index_stale", "index_unavailable", "invalid_archive_attachment", "invalid_archive_request",
+    "invalid_archive_target", "invalid_bullet", "invalid_commit_manifest", "invalid_embedding",
+    "invalid_entry", "invalid_fact", "invalid_operation", "invalid_operations", "invalid_page_path",
+    "invalid_path", "invalid_raw_path", "invalid_replaces_id", "invalid_request_id", "invalid_scope",
+    "invalid_sources", "invalid_spec_encoding", "invalid_spec_mode", "invalid_spec_request",
+    "locked_field_violation", "model_missing", "path_escape", "plan_base_mismatch",
+    "plan_intent_drift", "plan_unknown_or_expired", "purge_active_reference", "query_cancelled",
+    "query_capacity_exhausted",
+    "query_timeout", "recovery_hash_conflict", "recovery_pending", "request_id_conflict",
+    "restore_target_conflict", "section_not_unique", "source_changed_during_read", "source_not_found",
+    "source_removal", "spec_script_too_large", "spec_source_missing", "staged_hash_conflict",
+    "target_already_exists", "vault_busy",
+    "conflicting_arguments", "invalid_offset", "invalid_operation_fields", "unknown_arguments", "unknown_tool",
+}
+
+
+def test_engine_and_archive_error_codes_have_safe_canonical_contracts() -> None:
+    assert ENGINE_ARCHIVE_CODES <= _ERROR_MESSAGES.keys()
+    for code in ENGINE_ARCHIVE_CODES:
+        payload = public_error(code, message="C:/private/vault/secret.md", correlation="corr-fixed")
+        assert payload["code"] == code
+        assert payload["message"] == _ERROR_MESSAGES[code]
+        assert payload["error"] == _ERROR_MESSAGES[code]
+        assert payload["retryable"] is (code in _RETRYABLE_CODES)
+        assert payload["correlation_id"] == "corr-fixed"
+        assert "private" not in str(payload)
+
+
+def test_engine_error_retry_policy_marks_transient_state_and_hash_conflicts_retryable() -> None:
+    assert public_error("vault_busy")["retryable"] is True
+    assert public_error("index_stale")["retryable"] is True
+    assert public_error("expected_hash_mismatch")["retryable"] is True
 
 
 def test_unknown_exception_maps_to_stable_safe_error() -> None:
@@ -18,6 +61,17 @@ def test_unknown_exception_maps_to_stable_safe_error() -> None:
     assert result["message"] == "the operation could not be completed"
     assert result["error"] == result["message"]
     assert "alice" not in str(result)
+    assert isinstance(result["correlation_id"], str)
+
+
+def test_unrecognized_error_code_uses_safe_fallback_message() -> None:
+    result = public_error("future_domain_error", message="C:/private/vault/secret.md")
+
+    assert result["code"] == "future_domain_error"
+    assert result["message"] == "the operation could not be completed"
+    assert result["error"] == result["message"]
+    assert result["retryable"] is False
+    assert "private" not in str(result)
     assert isinstance(result["correlation_id"], str)
 
 

@@ -15,6 +15,13 @@ EXPECTED_CORE_TOOLS = _MODULE.EXPECTED_CORE_TOOLS
 lint_specs = _MODULE.lint_specs
 
 
+def _server_source() -> str:
+    names = ", ".join(sorted(EXPECTED_CORE_TOOLS))
+    return "\n".join(f"def {name}(): pass" for name in EXPECTED_CORE_TOOLS) + (
+        f"\n_handlers.update((tool.__name__, tool) for tool in ({names}))\n"
+    )
+
+
 def test_current_specs_have_live_anchors_and_exact_core_registry() -> None:
     result = lint_specs(Path.cwd())
 
@@ -38,7 +45,7 @@ def test_spec_lint_rejects_missing_anchor(tmp_path: Path) -> None:
         target.write_text("current\n", encoding="utf-8")
     server = tmp_path / "src/app/server.py"
     server.parent.mkdir(parents=True)
-    server.write_text("def wiki_status(): pass\n", encoding="utf-8")
+    server.write_text(_server_source(), encoding="utf-8")
 
     result = lint_specs(tmp_path)
 
@@ -52,7 +59,7 @@ def test_spec_lint_discovers_new_backend_spec(tmp_path: Path) -> None:
     (backend / "new.md").write_text("<!-- TODO -->\n", encoding="utf-8")
     server = tmp_path / "src/app/server.py"
     server.parent.mkdir(parents=True)
-    server.write_text("", encoding="utf-8")
+    server.write_text(_server_source(), encoding="utf-8")
 
     result = lint_specs(tmp_path)
 
@@ -77,7 +84,7 @@ def test_delivery_checks_tracked_files_and_preserves_local_review(tmp_path: Path
     write(".gitignore", f"/{local}\n/tests/local.py\n")
     write(workflow)
     write(".trellis/scripts/spec_lint.py")
-    write("src/app/server.py", "\n".join(f"@_register\ndef {name}(): pass" for name in EXPECTED_CORE_TOOLS))
+    write("src/app/server.py", _server_source())
     write(index, "[Guide](./guide.md#details)\n[Normalized](../backend/guide.md)\n")
     write(f"{backend}/guide.md")
     git("add", ".")

@@ -1,0 +1,412 @@
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from time import sleep
+
+import anyio
+import pytest
+from mcp.types import CallToolResult
+
+from app.instructions import SERVER_INSTRUCTIONS
+from app import server as app_server
+from engine.files import digest
+from engine.index import IndexStore
+from engine.store import Store
+from eval.bench import _tree, stdio_session
+from runtime.config import EngineConfig
+from runtime.runtime_config import write_global_config
+
+PAGE = "wiki/projects/plant/reference/receiving.md"
+RAW = "raw/sources/reference.md"
+BODY = "## Checklist\n" + "Inspect receiving manifests and dispatch receipts. 中文配送\n" * 30
+
+
+def _cli(config: Path, *args: str) -> dict[str, Any]:
+    result = subprocess.run(
+        [sys.executable, "-m", "app.cli", *args],
+        env={**os.environ, "LLM_WIKI_CONFIG_DIR": str(config), "PYTHONPATH": str(Path("src").resolve())},
+        encoding="utf-8", capture_output=True, check=False, timeout=30,
+    )
+    assert result.stdout, result.stderr
+    payload = json.loads(result.stdout)
+    assert result.returncode == (0 if payload["ok"] else 2)
+    return payload
+
+
+def _seed(root: Path, relative: str, body: str | bytes) -> None:
+    page = root / relative
+    page.parent.mkdir(parents=True, exist_ok=True)
+    page.write_bytes(body.encode() if isinstance(body, str) else body)
+
+
+def test_server_configuration_is_an_immutable_process_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config_dir = tmp_path / "config"
+    first, second = tmp_path / "first", tmp_path / "second"
+    write_global_config(config_dir / "config.yaml", vault_name="fixture", vault_root=first)
+    monkeypatch.setenv("LLM_WIKI_CONFIG_DIR", str(config_dir))
+    monkeypatch.setattr(app_server, "_config_snapshot", None)
+    snapshot = app_server._initialize_config()
+
+    write_global_config(config_dir / "config.yaml", vault_name="fixture", vault_root=second)
+
+    assert app_server._initialize_config() is snapshot
+    assert app_server._engine_config(None).vault.root == first.resolve()
+    assert app_server._engine_config("fixture").vault.root == first.resolve()
+
+
+def test_call_tool_uses_selected_engine_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config_path = tmp_path / "config.yaml"
+    write_global_config(config_path, vault_name="fixture", vault_root=tmp_path / "vault")
+    config = EngineConfig.load("fixture", config_path, timeout_seconds=0.01)
+    monkeypatch.setattr(app_server, "_engine_config", lambda _vault: config)
+    monkeypatch.setitem(app_server._handlers, "wiki_recall", lambda **_kwargs: sleep(0.05))
+
+    async def call() -> dict[str, Any]:
+        response = await app_server.mcp.call_tool("wiki_recall", {"query": "delayed"})
+        assert isinstance(response.structured_content, dict)
+        return response.structured_content
+
+    payload = anyio.run(call)
+    assert payload["code"] == "query_timeout"
+
+
+def test_cli_init_rebuild_and_status_preserve_legacy_vault(tmp_path: Path) -> None:
+    root = tmp_path / "vault"
+    cfg = tmp_path / "config"
+    options = ("--root", str(root))
+    assert _cli(cfg, "init", *options, "--no-set-env")["ok"]
+    assert (root / "wiki/memories/brief.md").is_file()
+    before = _tree(tmp_path)
+    assert not any(path.endswith(("/index.md", "/_index.md", "/overview.md", "/log.md")) for path in before)
+    assert _cli(cfg, "init", *options, "--no-set-env")["ok"]
+    assert _tree(tmp_path) == before
+    assert _cli(cfg, "status", *options)["scopes"]["active"]["code"] == "index_missing"
+    assert _tree(tmp_path) == before
+    for path in (PAGE, "wiki/log.md", "wiki/index.md", "wiki/global/_index.md", "wiki/overview.md"):
+        _seed(root, path, "# Historical bytes\r\n\r\nPreserve manual content.\r\n")
+    facts = _tree(root / "wiki")
+    assert _cli(cfg, "init", *options, "--no-set-env")["ok"]
+    assert _cli(cfg, "index", "build", *options)["ok"]
+    assert _tree(root / "wiki") == facts
+    before = _tree(root)
+    assert _cli(cfg, "status", *options)["ok"]
+    assert _cli(cfg, "index", "status", *options)["ok"]
+    assert _cli(cfg, "index", "update", *options)["ok"]
+    assert _tree(root) == before
+
+
+def test_stdio_five_tools_conflicts_readback_and_strict_validation(tmp_path: Path) -> None:
+    root = tmp_path / "vault"
+    specs = tmp_path / "local-specs"
+    _seed(root, PAGE, f"---\nid: P-011\ntitle: Receiving\nproject: plant\ntags: [dock]\n"
+                      f"locked_fields: [title]\nsources: [{RAW}]\n---\n{BODY}")
+    _seed(root, RAW, "# Raw receiving reference")
+    _seed(root, "raw/sources/binary.png", b"\x89PNG\x00")
+    _seed(specs, "document.md", "# Mirrored")
+    _seed(specs, "specs/standard.md", "---\napplies_to: {area: plant}\nconditions: dry\n---\n# Standard")
+    _seed(specs, "scripts/normalize.py", b"print(1)\r\n")
+    IndexStore(root).rebuild()
+
+    async def exercise() -> None:
+        async with stdio_session(root) as (session, details):
+            names = ["wiki_recall", "wiki_get", "wiki_upsert", "wiki_list", "wiki_spec"]
+            tools = (await session.list_tools()).tools
+            assert [tool.name for tool in tools] == names
+            assert details["tool_count"] == 5
+            assert (await session.initialize()).instructions == SERVER_INSTRUCTIONS
+            assert [tool.name for tool in tools if tool.annotations and tool.annotations.read_only_hint] == [
+                "wiki_recall", "wiki_get", "wiki_list",
+            ]
+            assert all(not tool.input_schema["additionalProperties"] for tool in tools)
+
+            async def call(name: str, **kwargs: Any) -> CallToolResult:
+                result = await session.call_tool("wiki_" + name, kwargs)
+                assert isinstance(result, CallToolResult)
+                return result
+
+            async def payload(name: str, **kwargs: Any) -> dict[str, Any]:
+                result = await call(name, **kwargs)
+                assert isinstance(result.structured_content, dict), result
+                return result.structured_content
+
+            before = _tree(root)
+            for name, args in (
+                ("recall", {"query": "Receiving", "limit": True}),
+                ("recall", {"query": "Receiving", "raw_fallback": "false"}),
+                ("get", {"target": "P-011", "offset": 1}),
+                ("get", {"target": "../escape"}),
+                ("list", {"scope": "all"}),
+                ("list", {"page_size": 201}),
+                ("list", {"unknown": 1}),
+                ("upsert", {"ops": []}),
+                ("upsert", {"ops": [{"op": "ingest_raw", "path": RAW, "content": "x"}] * 21}),
+                ("upsert", {"ops": [{"op": "ingest_raw", "path": RAW, "content": "x" * 2_000_001}]}),
+                ("upsert", {"ops": [{"op": "append_bullet", "path": PAGE, "section": "Checklist",
+                                     "content": "Extra", "entity": "foreign"}]}),
+                ("upsert", {"ops": [{"op": "unknown"}]}),
+                ("spec", {"mode": "shared", "action": "preview", "source_root": str(specs), "project": None}),
+                ("spec", {"mode": "sync", "action": "apply", "confirm_plan_id": "0" * 32, "exclude_paths": []}),
+            ):
+                result = await call(name, **args)
+                assert result.is_error, (name, result)
+                assert str(root) not in str(result)
+            catalog = await payload("list", project="PLANT", tags=["dock"], path_prefix="wiki/projects/plant/",
+                                    include_status=True, page_size=1)
+            assert [item["path"] for item in catalog["items"]] == [PAGE]
+            assert catalog["status"]["page_count"] == 1
+            archive = await payload("list", scope="archive", include_status=True)
+            assert archive["status"]["page_count"] == archive["status"]["bundle_count"] == 0
+            recall = await call("recall", query="Receiving", budget=512, tags=["dock"])
+            assert len(recall.model_dump_json(by_alias=True, exclude_none=True).encode()) <= 512
+            hits = recall.structured_content["hits"]
+            assert hits
+            for hit in hits:
+                exact = await payload("get", target=hit["path"], scope=hit["scope"],
+                                      content_hash=hit["content_hash"])
+                assert exact["content_hash"] == digest((root / hit["path"]).read_bytes())
+            assert (await payload("recall", query="unanswerable quasar fern"))["outcome"] == "NO_MEMORY_FOUND"
+            assert (await payload("get", target="raw/sources/binary.png"))["code"] == "content_binary_body_unsupported"
+            assert (await payload("get", target="P-011", content_hash="0" * 64))["code"] == "content_hash_mismatch"
+            text = ""
+            args = {"target": "P-011", "budget": 512}
+            while True:
+                page = await call("get", **args)
+                assert isinstance(page.structured_content, dict)
+                assert len(page.model_dump_json(by_alias=True, exclude_none=True).encode()) <= 512
+                text += page.content[0].text
+                cursor = page.structured_content
+                if "next_offset" not in cursor:
+                    break
+                args.update(offset=cursor["next_offset"], content_hash=cursor["content_hash"])
+            assert text.strip() == BODY.strip()
+            mid_char = text.encode().index("中".encode()) + 1
+            assert (await payload("get", target="P-011", offset=mid_char,
+                                  content_hash=cursor["content_hash"]))["code"] == "invalid_offset"
+            assert _tree(root) == before
+
+            locked = {"op": "upsert_page", "page_id": "P-011", "content": BODY,
+                      "frontmatter_patch": {"title": "Warehouse Receiving"}}
+            preview = await payload("upsert", ops=[locked])
+            assert preview["status"] == "needs_confirmation"
+            assert preview["conflicts"] == ["locked_field_violation"]
+            assert _tree(root) == before
+            removal = {**locked, "frontmatter_patch": {"sources": []}}
+            assert (await payload("upsert", ops=[removal]))["code"] == "source_removal"
+            shrink = await payload("upsert", ops=[{"op": "replace_section", "path": PAGE, "section": "Checklist",
+                                                   "content": "Short"}])
+            assert shrink["conflicts"] == ["destructive_or_duplicate"]
+            assert _tree(root) == before
+
+            commit = await payload("upsert", confirm_plan_id=preview["plan_id"], request_id="confirm")
+            assert commit["status"] == "committed"
+            assert await payload("upsert", confirm_plan_id=preview["plan_id"], request_id="confirm") == commit
+            assert (await payload("upsert", confirm_plan_id=preview["plan_id"]))["code"] == "plan_unknown_or_expired"
+            append = {"op": "append_bullet", "path": PAGE, "section": "Checklist", "content": "Check manifest"}
+            receipt = await payload("upsert", ops=[append], request_id="append")
+            assert await payload("upsert", ops=[append], request_id="append") == receipt
+            assert (root / PAGE).read_bytes().count(b"- Check manifest") == 1
+
+            new_page = {"op": "upsert_page", "slug": "dock-status", "project": "plant",
+                        "title": "Receiving dock status",
+                        "content": "# Dock status\n\n## Summary\n\nCheck manifests and dispatch receipts."}
+            assert (await payload("upsert", ops=[new_page]))["link_suggestions"] == [PAGE]
+            flat = root / "wiki/projects/plant/dock-status.md"
+            assert flat.is_file() and (root / PAGE).is_file()
+            fact = {"op": "upsert_fact", "path": flat.relative_to(root).as_posix(), "entity": "dock",
+                    "fact_key": "capacity", "value": "10 pallets"}
+            assert (await payload("upsert", ops=[fact]))["ok"]
+            initial_fact = await payload("get", target="M-001")
+            before_conflict = _tree(root)
+            changed = await payload("upsert", ops=[{"op": "supersede_fact", "short_id": "M-001", "value": "20 pallets"}])
+            assert changed["conflicts"] == ["fact_value_conflict"]
+            assert _tree(root) == before_conflict
+            assert (await payload("upsert", confirm_plan_id=changed["plan_id"]))["ok"]
+            assert (await payload("get", target="M-001"))["code"] == "content_not_found"
+            assert initial_fact["path"] == (await payload("get", target="M-002"))["path"]
+            assert (await payload("upsert", ops=[{"op": "deprecate_fact", "short_id": "M-002"}]))["ok"]
+            assert (await payload("upsert", ops=[{"op": "ingest_raw", "path": "raw/sources/new.txt",
+                                                 "content": "Additional raw source"}]))["ok"]
+
+            before_archive = _tree(root)
+            plan = await payload("upsert", ops=[{"op": "archive", "paths": [flat.relative_to(root).as_posix()]}])
+            assert plan["conflicts"] == ["lifecycle_confirmation_required"]
+            assert _tree(root) == before_archive
+            outcomes = []
+
+            async def confirm_archive() -> None:
+                outcomes.append(await payload("upsert", confirm_plan_id=plan["plan_id"]))
+
+            async with anyio.create_task_group() as group:
+                group.start_soon(confirm_archive)
+                group.start_soon(confirm_archive)
+            assert sum(outcome["ok"] for outcome in outcomes) == 1
+            assert any(outcome.get("code") == "plan_unknown_or_expired" for outcome in outcomes)
+            archived = await payload("list", scope="archive", include_status=True)
+            bundle = archived["items"][0]["archive_id"]
+            assert archived["status"]["page_count"] == archived["status"]["bundle_count"] == 1
+            restore = await payload("upsert", ops=[{"op": "restore", "archive_id": bundle}])
+            assert (await payload("upsert", confirm_plan_id=restore["plan_id"]))["ok"]
+            assert flat.is_file()
+
+            before_spec = _tree(root)
+            mirror = await payload("spec", mode="sync", action="preview", source_root=str(specs),
+                                   project="plant", exclude_paths=["specs"])
+            assert _tree(root) == before_spec
+            assert (await payload("spec", mode="shared", action="apply",
+                                  confirm_plan_id=mirror["plan_id"]))["code"] == "plan_unknown_or_expired"
+            assert (await payload("spec", mode="sync", action="apply", confirm_plan_id=mirror["plan_id"]))["ok"]
+            assert (root / "wiki/projects/plant/specs/document.md").is_file()
+            shared = await payload("spec", mode="shared", action="preview", source_root=str(specs))
+            assert (await payload("spec", mode="shared", action="discard", confirm_plan_id=shared["plan_id"]))["ok"]
+            assert (await payload("spec", mode="shared", action="apply",
+                                  confirm_plan_id=shared["plan_id"]))["code"] == "plan_unknown_or_expired"
+            shared = await payload("spec", mode="shared", action="preview", source_root=str(specs))
+            assert (await payload("spec", mode="shared", action="apply", confirm_plan_id=shared["plan_id"]))["ok"]
+            listing = await payload("list", path_prefix="wiki/entities/shared-specs")
+            assert listing["items"][0]["asset_kind"] == "script"
+            assert listing["items"][1]["applies_to"] == {"area": "plant"}
+            assert listing["items"][1]["conditions"] == "dry"
+            assert (root / "wiki/entities/shared-specs/scripts/normalize.py").read_bytes() == b"print(1)\n"
+
+    anyio.run(exercise)
+
+
+def test_project_spec_mirror_deletes_only_in_scope_pages(tmp_path: Path) -> None:
+    root = tmp_path / "vault"
+    source = tmp_path / "project-specs"
+    _seed(root, "wiki/projects/plant/specs/a.md", "remove this mirrored page")
+    _seed(root, "wiki/projects/plant/a.md", "keep project root page")
+    _seed(root, "wiki/projects/plant/specs-old/a.md", "keep old sibling")
+    _seed(root, "wiki/projects/other/specs/a.md", "keep other project")
+    _seed(root, "wiki/projects/plant/specs/frontend/template.md", "keep excluded page")
+    _seed(root, "wiki/entities/shared-specs/general/specs/common/a.md", "keep shared spec")
+    _seed(source, "b.md", "# New mirrored page")
+    _seed(source, "frontend/template.md", "# Source template")
+
+    async def exercise() -> None:
+        async with stdio_session(root) as (session, _details):
+            async def payload(action: str, **kwargs: Any) -> dict[str, Any]:
+                result = await session.call_tool("wiki_spec", {"mode": "sync", "action": action, **kwargs})
+                assert isinstance(result.structured_content, dict), result
+                return result.structured_content
+
+            plan = await payload("preview", source_root=str(source), project="plant",
+                                 exclude_paths=["frontend/"])
+            assert "changes" in plan, plan
+            actions = [change["action"] for change in plan["changes"]]
+            assert actions.count("delete") == 1
+            assert actions.count("create") == 1
+            assert not (root / "wiki/projects/plant/specs/b.md").exists()
+            applied = await payload("apply", confirm_plan_id=plan["plan_id"])
+            assert applied["ok"] is True
+
+    anyio.run(exercise)
+    assert not (root / "wiki/projects/plant/specs/a.md").exists()
+    assert (root / "wiki/projects/plant/specs/b.md").read_text(encoding="utf-8") == "# New mirrored page"
+    for path in (
+        "wiki/projects/plant/a.md",
+        "wiki/projects/plant/specs-old/a.md",
+        "wiki/projects/other/specs/a.md",
+        "wiki/projects/plant/specs/frontend/template.md",
+        "wiki/entities/shared-specs/general/specs/common/a.md",
+    ):
+        assert (root / path).is_file(), path
+
+
+def test_shared_spec_scope_mirror_preview_apply_and_readback(tmp_path: Path) -> None:
+    root = tmp_path / "vault"
+    source = tmp_path / "shared-source"
+    shared = "wiki/entities/shared-specs"
+    _seed(root, f"{shared}/general/specs/common/stale.md", "# Old general spec")
+    _seed(root, f"{shared}/netsuite/specs/common/keep.md", "# Keep absent scope")
+    _seed(root, f"{shared}/legacy-flat.md", "# Legacy flat page")
+    _seed(source, "general/specs/common/receiving.md", "# Receiving\n\nInspect the inbound manifest.")
+    _seed(source, "general/scripts/normalize.py", b'print("nested-script-sentinel")\r\n')
+
+    async def exercise() -> None:
+        async with stdio_session(root) as (session, _details):
+            async def payload(name: str, **kwargs: Any) -> dict[str, Any]:
+                result = await session.call_tool("wiki_" + name, kwargs)
+                assert isinstance(result.structured_content, dict), result
+                return result.structured_content
+
+            before = _tree(root / shared)
+            plan = await payload("spec", mode="shared", action="preview", source_root=str(source))
+            changes = {change["path"]: change["action"] for change in plan["changes"]}
+            assert changes == {
+                f"{shared}/general/specs/common/receiving.md": "create",
+                f"{shared}/general/specs/common/stale.md": "delete",
+                f"{shared}/general/scripts/normalize.py": "create",
+                f"{shared}/legacy-flat.md": "delete",
+            }
+            assert _tree(root / shared) == before
+
+            applied = await payload("spec", mode="shared", action="apply", confirm_plan_id=plan["plan_id"])
+            assert applied["ok"] is True
+            listing = await payload("list", path_prefix=f"{shared}/general/")
+            assert {item["path"]: item["asset_kind"] for item in listing["items"]} == {
+                f"{shared}/general/scripts/normalize.py": "script",
+                f"{shared}/general/specs/common/receiving.md": "doc",
+            }
+            doc = await session.call_tool("wiki_get", {"target": f"{shared}/general/specs/common/receiving.md"})
+            script = await session.call_tool("wiki_get", {"target": f"{shared}/general/scripts/normalize.py"})
+            assert doc.content and "Inspect the inbound manifest." in doc.content[0].text
+            assert script.content and script.content[0].text == 'print("nested-script-sentinel")\n'
+            assert (await payload("recall", query="nested-script-sentinel"))["hits"] == []
+
+            _seed(source, "general/scripts/oversize.py", "x" * 200_001)
+            too_large = await payload("spec", mode="shared", action="preview", source_root=str(source))
+            assert too_large["code"] == "spec_script_too_large"
+
+    anyio.run(exercise)
+    assert not (root / f"{shared}/general/specs/common/stale.md").exists()
+    assert not (root / f"{shared}/legacy-flat.md").exists()
+    assert (root / f"{shared}/general/scripts/normalize.py").read_bytes() == b'print("nested-script-sentinel")\n'
+    assert (root / f"{shared}/netsuite/specs/common/keep.md").is_file()
+
+
+def test_plan_and_request_expiry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = SimpleNamespace(now=10.0)
+    monkeypatch.setattr("engine.store.time", SimpleNamespace(monotonic=lambda: clock.now, time=lambda: clock.now))
+    _seed(tmp_path, PAGE, BODY)
+    initial = (tmp_path / PAGE).read_bytes()
+    store = Store(tmp_path)
+    archive = [{"op": "archive", "paths": [PAGE]}]
+    pending = store.execute(archive)
+    clock.now += 900
+    assert store.execute(confirm_plan_id=pending["plan_id"])["code"] == "plan_unknown_or_expired"
+    assert (tmp_path / PAGE).read_bytes() == initial
+    append = [{"op": "append_bullet", "path": PAGE, "section": "Checklist", "content": "Verify seal"}]
+    receipt = store.execute(append, request_id="row")
+    clock.now += 86_399
+    assert Store(tmp_path).execute(append, request_id="row") == receipt
+    clock.now += 1
+    new = Store(tmp_path).execute(append, request_id="row")
+    assert new["operation_id"] != receipt["operation_id"]
+    assert (tmp_path / PAGE).read_bytes().count(b"- Verify seal") == 2
+
+
+def test_cli_archive_verify_and_purge_preserve_id_high_water(tmp_path: Path) -> None:
+    root = tmp_path / "vault"
+    cfg = tmp_path / "config"
+    _seed(root, PAGE, f"---\nid: P-099\n---\n{BODY}")
+    store = Store(root)
+    plan = store.execute([{"op": "archive", "paths": [PAGE]}])
+    assert store.execute(confirm_plan_id=plan["plan_id"])["projection_state"] == "fresh"
+    before = _tree(root)
+    archive = _cli(cfg, "archive", "verify", "--root", str(root))
+    assert archive["bundle_count"] == 1
+    assert _tree(root) == before
+    args = ("archive", "purge", "--root", str(root), "--archive-id", archive["archive_ids"][0])
+    assert _cli(cfg, *args)["code"] == "purge_not_authorized"
+    assert _tree(root) == before
+    assert _cli(cfg, *args, "--authorize")["projection_state"] == "fresh"
+    assert _cli(cfg, "archive", "verify", "--root", str(root))["bundle_count"] == 0
+    assert store.execute([{"op": "upsert_page", "title": "New record", "content": "# Different content"}])["ok"]
+    assert b"P-100" in (root / "wiki/global/new-record.md").read_bytes()

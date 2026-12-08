@@ -227,12 +227,12 @@ def extract_qualified_identifiers(text: str) -> list[QualifiedIdentifier]:
     stripped = text.strip()
     if not re.search(r"[A-Za-z0-9]/[A-Za-z0-9]|[A-Za-z0-9][-_][A-Za-z0-9]", text) and _COMPACT_QUALIFIED_IDENTIFIER.fullmatch(stripped):
         try:
-            identifier = parse_qualified_identifier(stripped)
+            compact_identifier = parse_qualified_identifier(stripped)
         except ValueError:
-            identifier = None
-        if identifier is not None and identifier.canonical_id not in seen:
-            seen.add(identifier.canonical_id)
-            values.append(identifier)
+            compact_identifier = None
+        if compact_identifier is not None and compact_identifier.canonical_id not in seen:
+            seen.add(compact_identifier.canonical_id)
+            values.append(compact_identifier)
     return values
 
 

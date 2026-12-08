@@ -63,13 +63,13 @@ uvx --python ">=3.11" --with-requirements $req --from $wheel llm-wiki-mcp config
 
 ## 验证一次实际会话
 
-`uv run pytest -q tests/test_wiki_plugins.py -k installed_codex_plugin` 使用独立 Codex 配置安装构建产物，通过 app-server 发现并调用 `wiki_status`，需要本机安装 Codex CLI。`--verify-stdio` 单独验证内置服务握手和工具列表。
+`uv run pytest -q tests/test_wiki_plugins.py -k installed_codex_plugin` 使用独立 Codex 配置安装构建产物，通过 app-server 核对插件注册的五个工具，需要本机安装 Codex CLI。`--verify-stdio` 验证内置服务握手及精确的五工具清单。
 
 1. 构建并按对应宿主入口更新插件。记录分发包和宿主实际加载的 `server/*.whl` 的 SHA-256，确认两者一致。若宿主直接从构建目录加载，记录实际加载路径与哈希。
-2. 在各入口开新会话。从 MCP 工具列表确认 `wiki_status` 描述说明了默认 vault 行为，再以 `{}` 调用，核对 `ok: true` 和返回的 `vault` 是否为预期逻辑名。用一个已知知识库能回答的问题确认会话实际调用 `wiki_query`。
+2. 在各入口开新会话，确认 MCP 工具列表恰有 `wiki_recall`、`wiki_get`、`wiki_upsert`、`wiki_list`、`wiki_spec`。用 `wiki_list(include_status=true)` 核对状态，用已知问题通过 `wiki_recall(query=...)` 验证检索。
 3. 显式调用 `shared-spec-vault`，确认加载该 skill 和参考资料；公共规范准入、降级、范围扩大和同步仍遵循该 skill 的显式规则。
 4. 用临时 vault 验证自主维护：完成一个能产出稳定、可复用结论的示例任务，核对对应页面、引用和回复末尾的变更路径。更新既有页先检查 preview，再应用无冲突修改；存在实质冲突时核对双方证据和推荐判断，并等待用户裁定。归档用有明确替代依据的页面验证 plan/apply 及恢复。
-5. 仅在完整、角色标记的可见会话有长期追溯价值或用户要求时保存 chat snapshot；选段不是完整会话。普通原始文件可按需用 `wiki_ingest` 单文件摄入。会话结束不自动写入 `raw/`。
+5. 仅在完整、角色标记的可见会话有长期追溯价值或用户要求时，通过 `wiki_upsert` 保存完整会话；选段不是完整会话。普通原始文件可按需用 `wiki_upsert` 的 `ingest_raw` 操作摄入单个文件。会话结束不自动写入 `raw/`。
 
 ## 分级子代理委派
 

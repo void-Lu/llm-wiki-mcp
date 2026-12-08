@@ -24,17 +24,11 @@ DELIVERY_REQUIRED = (
 _INDEX_LINK = re.compile(r"\]\(((?!/)[^\s():#]+\.md)(?:#[^\s)]*)?\)")
 EXPECTED_CORE_TOOLS = frozenset(
     {
-        "wiki_status",
-        "wiki_ingest",
-        "wiki_write_note",
-        "wiki_update",
-        "wiki_query",
-        "wiki_list",
+        "wiki_recall",
         "wiki_get",
-        "wiki_archive",
-        "wiki_restore",
-        "wiki_sync_specs",
-        "wiki_manage_shared_spec",
+        "wiki_upsert",
+        "wiki_list",
+        "wiki_spec",
     }
 )
 _ANCHOR = re.compile(r"(?<![\w.-])((?:src|tests)/[A-Za-z0-9_./-]+\.py)(?::([A-Za-z_][A-Za-z0-9_.]*))?")
@@ -156,13 +150,13 @@ def _registered_core_tools(path: Path) -> set[str]:
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     names: set[str] = set()
     for node in ast.walk(tree):
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
             continue
-        for decorator in node.decorator_list:
-            rendered = ast.unparse(decorator)
-            if "_register" in rendered:
-                names.add(node.name)
-                break
+        if (isinstance(node.func.value, ast.Name) and node.func.value.id == "_handlers"
+                and node.func.attr == "update" and node.args):
+            generator = node.args[0]
+            if isinstance(generator, ast.GeneratorExp) and isinstance(generator.generators[0].iter, ast.Tuple):
+                names.update(item.id for item in generator.generators[0].iter.elts if isinstance(item, ast.Name))
     return names
 
 

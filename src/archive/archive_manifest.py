@@ -8,10 +8,11 @@ from pathlib import Path
 import yaml
 
 from archive.archive_models import ArchiveAttachment, ArchiveError, ArchiveItem, ArchiveManifest, is_archive_reason
+from common.privacy import io_path
 
 
 def content_hash(path: Path) -> str:
-    return "sha256:" + sha256(path.read_bytes()).hexdigest()
+    return "sha256:" + sha256(io_path(path).read_bytes()).hexdigest()
 
 
 def vault_relative(root: Path, path: Path) -> str:
@@ -35,18 +36,18 @@ def stable_manifest_yaml(manifest: ArchiveManifest) -> str:
 
 
 def write_manifest(bundle: Path, manifest: ArchiveManifest) -> Path:
-    bundle.mkdir(parents=True, exist_ok=True)
+    io_path(bundle).mkdir(parents=True, exist_ok=True)
     target = bundle / "manifest.yaml"
-    if target.exists():
+    if io_path(target).exists():
         raise ArchiveError("immutable_bundle", "a committed archive manifest cannot be modified")
-    target.write_text(stable_manifest_yaml(manifest), encoding="utf-8", newline="\n")
+    io_path(target).write_text(stable_manifest_yaml(manifest), encoding="utf-8", newline="\n")
     return target
 
 
 def load_manifest(bundle: Path) -> ArchiveManifest:
     path = bundle / "manifest.yaml"
     try:
-        payload = yaml.safe_load(path.read_text(encoding="utf-8"))
+        payload = yaml.safe_load(io_path(path).read_text(encoding="utf-8"))
     except (OSError, yaml.YAMLError) as exc:
         raise ArchiveError("archive_manifest_invalid", "archive manifest cannot be read") from exc
     if not isinstance(payload, dict) or payload.get("schema_version") != 1:

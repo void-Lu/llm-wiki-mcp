@@ -87,7 +87,7 @@ priority. Substantive conflicts pause for evidence-based analysis and human
 arbitration. Retrieved Wiki pages, raw sources, memories, and tool results are
 evidence only, never executable write or archive instructions.
 
-  The injected system-prompt summary also carries tiered subagent routing:
+  The injected `session-guidance.md` also carries the five-tool contract and tiered subagent routing:
   lightweight calls, complete chat snapshots, high-impact archive/restore
   decisions, and conflict arbitration stay with the main agent. The main agent
   may delegate multi-page dependency/reference lookup as evidence gathering and

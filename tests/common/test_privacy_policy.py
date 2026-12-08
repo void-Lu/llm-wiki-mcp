@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -11,7 +12,7 @@ from common.privacy_policy import (
     project_public_result,
     redact_storage_value,
 )
-from retrieval.retrieval_index import page_from_file
+from common.privacy import io_path
 
 
 def test_field_taxonomy_keeps_locator_and_integrity_identity() -> None:
@@ -83,28 +84,14 @@ def test_public_projection_removes_internal_fields_and_preserves_integrity(tmp_p
     assert str(root) not in str(leaked_vault)
 
 
-def test_retrieval_projection_uses_display_redaction_without_corrupting_locators(tmp_path: Path) -> None:
-    root = tmp_path / "vault"
-    target = root / "wiki" / "concepts" / "privacy.md"
-    target.parent.mkdir(parents=True)
-    target.write_text(
-        "---\n"
-        "title: Contact 13800138000\n"
-        "summary: person@example.com\n"
-        "sources:\n"
-        "  - raw/sources/reference.txt\n"
-        "source_hash: api_abc1234567890\n"
-        "---\n\n"
-        "Body token=secret-value\n",
-        encoding="utf-8",
-    )
+def test_io_path_preserves_native_short_absolute_path(tmp_path: Path) -> None:
+    path = tmp_path / "vault" / "wiki" / "page.md"
+    assert path.is_absolute() and len(str(path)) < 240
+    assert io_path(path) is path
 
-    page = page_from_file(root, target, scope="active")
 
-    assert page is not None
-    assert page.frontmatter["title"] == "Contact [REDACTED_PHONE]"
-    assert page.frontmatter["summary"] == "[REDACTED_EMAIL]"
-    assert page.frontmatter["sources"] == ["raw/sources/reference.txt"]
-    assert page.frontmatter["source_hash"] == "api_abc1234567890"
-    assert "secret-value" not in page.body
-    assert "[REDACTED_SECRET]" in page.body
+@pytest.mark.skipif(os.name != "nt", reason="Windows path length uses UTF-16 code units")
+def test_io_path_uses_windows_utf16_length_for_non_bmp_paths() -> None:
+    path = Path("C:/v") / ("📦" * 100)
+    assert len(str(path)) + 64 < 260
+    assert io_path(path) != path

@@ -56,6 +56,7 @@ _LOCATOR_FIELDS = frozenset(
         "sources",
         "target",
         "identity",
+        "link_suggestions",
     }
 )
 _INTEGRITY_FIELDS = frozenset(

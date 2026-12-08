@@ -2,21 +2,20 @@ import json
 from pathlib import Path
 
 
-def test_readme_documents_llm_wiki_workflow():
+def test_readme_documents_v2_tools_migration_and_rollback():
     text = Path("README.md").read_text(encoding="utf-8")
 
-    assert "LLM Wiki MCP" in text
-    assert "wiki_ingest" in text
-    assert "wiki_query" in text
-    assert "wiki_update" in text
-    assert "wiki_archive" in text
-    assert "raw/" in text
-    assert "sources/" in text
-    assert "wiki/projects/" in text
-    assert "wiki/concepts/" in text
-    assert "不引入 Chroma、sentence-transformers 或 embedding 模型" in text
-    assert "不创建" in text
-    assert "LLM_WIKI_VAULT_ROOT" in text
+    for tool in ("wiki_recall", "wiki_get", "wiki_upsert", "wiki_list", "wiki_spec"):
+        assert tool in text
+    for old, new in (("wiki_status", "wiki_list(include_status=true)"),
+                     ("wiki_query", "wiki_recall"), ("wiki_ingest", "wiki_upsert"),
+                     ("wiki_archive", "wiki_upsert")):
+        assert old in text and new in text
+    assert "raw-replace" in text and "不再整树覆盖" in text
+    assert "wiki/global/" in text and "wiki/projects/<project>/" in text
+    assert "active.sqlite3" in text and "raw.sqlite3" in text and "archive.sqlite3" in text
+    assert "先停止 v2 写者" in text and "逐笔对账" in text
+    assert "unproven" in text
 
 
 def test_repository_mcp_config_has_no_absolute_paths():
@@ -75,11 +74,6 @@ def test_installation_docs_prefer_uv_commands():
 
     assert "uv sync --extra dev" in readme
     assert "uv run pytest" in readme
-    assert '"command": "uv"' in readme
-    assert '"command": "llm-wiki-mcp-server"' not in readme
-    assert '"llm-wiki-mcp-server"' in readme
-    assert "netsuite-llm-wiki-mcp-server" in readme
-    assert "NETSUITE_LLM_WIKI_*" in readme
     assert "LLM_WIKI_VAULT_ROOT" in readme
 
     assert "uv sync --extra dev" in claude
@@ -87,13 +81,10 @@ def test_installation_docs_prefer_uv_commands():
     assert "python -m pip install -e" not in combined
 
 
-def test_readme_cc_switch_config_uses_cross_client_powershell_without_cmd_quoting():
+def test_readme_documents_supported_v2_cli_and_retires_old_bench():
     readme = Path("README.md").read_text(encoding="utf-8")
 
-    assert '"command": "powershell.exe"' in readme
-    assert "GetEnvironmentVariable($k,'User')" in readme
-    assert "GetEnvironmentVariable($k,'Machine')" in readme
-    assert "SetEnvironmentVariable($k,$v)" in readme
-    assert "cmd /c" not in readme
-    assert '"command": "cmd"' not in readme
-    assert "%LLM_WIKI_MCP_DIR%" not in readme
+    assert "llm-wiki-mcp eval" in readme
+    assert "llm-wiki-mcp index build" in readme
+    assert "bench" in readme and "不是 CLI 别名" in readme
+    assert "raw-replace" in readme

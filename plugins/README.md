@@ -61,9 +61,10 @@ Do **not** add a duplicate `llm-wiki` entry in `cc-switch`'s MCP panel.
 ## Verify
 
 1. Open a new session in your host after installing or upgrading this plugin.
-2. Call `wiki_status` and confirm the expected logical vault is reported.
-3. Ask a question covered by your wiki to confirm `wiki_query` runs, or invoke
-   `shared-spec-vault` explicitly when maintaining shared specs.
+2. Confirm the MCP tools are exactly `wiki_recall`, `wiki_get`, `wiki_upsert`,
+   `wiki_list`, and `wiki_spec`; call `wiki_list(include_status=true)` for status.
+3. Ask a question covered by your wiki to confirm `wiki_recall(query=...)` runs,
+   or invoke `shared-spec-vault` explicitly when maintaining shared specs.
 
 ## Upgrade & uninstall
 

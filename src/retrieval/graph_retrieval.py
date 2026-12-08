@@ -81,14 +81,15 @@ class Graph:
     types: dict[str, str]
     # Symmetric typed frontmatter relations: page -> related page -> kinds.
     typed: dict[str, dict[str, set[str]]] = field(default_factory=dict)
+    source_pages: dict[str, set[str]] = field(default_factory=dict)
 
     def adjacent(self, rel: str) -> set[str]:
         """Pages one hop away through a wikilink or a typed relation."""
 
-        related = self.typed.get(rel)
-        if not related:
-            return self.neighbors.get(rel, set())
-        return self.neighbors.get(rel, set()) | set(related)
+        adjacent = self.neighbors.get(rel, set()) | self.typed.get(rel, {}).keys()
+        for source in self.sources.get(rel, ()):
+            adjacent.update(self.source_pages.get(source, ()))
+        return adjacent
 
 
 def build_graph(
@@ -96,6 +97,7 @@ def build_graph(
     candidates: list[QueryCandidate] | None = None,
     *,
     edges: Mapping[str, Sequence[PageLink]] | None = None,
+    connect_sources: bool = False,
 ) -> Graph:
     """Build graph relationships over the caller's candidate boundary.
 
@@ -114,7 +116,7 @@ def build_graph(
     for rel, candidate in by_rel.items():
         by_stem.setdefault(candidate.path.stem.casefold(), []).append(rel)
 
-    neighbors = {rel: set() for rel in by_rel}
+    neighbors: dict[str, set[str]] = {rel: set() for rel in by_rel}
     typed: dict[str, dict[str, set[str]]] = {}
     sources: dict[str, set[str]] = {}
     types: dict[str, str] = {}
@@ -136,7 +138,12 @@ def build_graph(
                 if target and target != rel:
                     typed.setdefault(rel, {}).setdefault(target, set()).add(link.kind)
                     typed.setdefault(target, {}).setdefault(rel, set()).add(link.kind)
-    return Graph(neighbors=neighbors, sources=sources, types=types, typed=typed)
+    source_pages: dict[str, set[str]] = {}
+    if connect_sources:
+        for rel, references in sources.items():
+            for source in references:
+                source_pages.setdefault(source, set()).add(rel)
+    return Graph(neighbors=neighbors, sources=sources, types=types, typed=typed, source_pages=source_pages)
 
 
 def apply_graph_expansion(

@@ -16,7 +16,7 @@ import os
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, Sequence
+from typing import TYPE_CHECKING, Any, Mapping, Protocol, Sequence
 
 if TYPE_CHECKING:
     from retrieval.query_cancellation import QueryCancellationContext
@@ -203,7 +203,7 @@ class LocalBgeM3Provider:
         os.environ.setdefault("HF_HUB_OFFLINE", "1")
         os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
         try:
-            from sentence_transformers import SentenceTransformer
+            SentenceTransformer = importlib.import_module("sentence_transformers").SentenceTransformer
 
             model = SentenceTransformer(
                 str(self.model_path),
@@ -276,7 +276,7 @@ def _call_encoder(encoder: Any, values: Any, *, context: "QueryCancellationConte
 
     if context is not None:
         try:
-            parameters = inspect.signature(encoder).parameters
+            parameters: Mapping[str, inspect.Parameter] = inspect.signature(encoder).parameters
         except (TypeError, ValueError):
             parameters = {}
         if "timeout" in parameters:

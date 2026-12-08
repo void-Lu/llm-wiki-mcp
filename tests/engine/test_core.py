@@ -1,0 +1,680 @@
+from __future__ import annotations
+
+import errno
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from archive.archive_manifest import content_hash, write_manifest
+from archive.archive_models import ArchiveAttachment, ArchiveItem, ArchiveManifest
+from common.privacy import Privacy, io_path
+from engine.archive import bundles
+from engine.files import EngineError, read, replace, scan, stage
+from engine.index import SCOPES, IndexStore, tree_fingerprint
+from engine.markdown import parse, render
+from engine.search import SearchEngine
+from engine.store import Store
+from retrieval.vector_provider import DeterministicFakeProvider
+from runtime.config import EngineConfig
+from runtime.runtime_config import EmbeddingSettings
+
+PAGE = {"op": "upsert_page", "title": "Receiving Procedure",
+        "content": "# Receiving Procedure\n\n## Checklist\n\nCheck the dispatch evidence."}
+FACT = {"op": "upsert_fact", "title": "Receiving Procedure", "entity": "receiving",
+        "fact_key": "approval", "value": "quicksilver threshold", "evidence": "manual"}
+PAGE_PATH = "wiki/global/receiving-procedure.md"
+
+
+def test_fact_rebuild_and_expired_visibility(tmp_path):
+    store = Store(tmp_path)
+    result = store.execute([PAGE, FACT], request_id="fact-write")
+    assert result["status"] == "committed", result
+    assert store.execute([PAGE, FACT], request_id="fact-write") == result
+    search = SearchEngine(tmp_path)
+    first = search.get("M-001")
+    assert first["page_id"] == "P-001"
+    assert search.recall("receiving approval")["hits"][0]["short_id"] == "M-001"
+    store.index.path("active").unlink()
+    store.index.rebuild()
+    assert search.get("M-001") == first
+    recent = {**FACT, "value": "new evidence", "replaces_id": "M-001", "valid_until": "2000-01-01"}
+    plan = store.execute([recent])
+    assert plan["conflicts"] == ["fact_value_conflict"]
+    assert store.execute(confirm_plan_id=plan["plan_id"])["projection_state"] == "fresh"
+    assert store.execute(confirm_plan_id=plan["plan_id"])["code"] == "plan_unknown_or_expired"
+    for query in ("quicksilver threshold", "new evidence", "receiving approval"):
+        assert search.recall(query)["hits"] == []
+    with pytest.raises(EngineError, match="content_not_found"):
+        search.get("M-001")
+
+
+def test_archive_attachment_restore_and_history(tmp_path):
+    store = Store(tmp_path)
+    second = {**PAGE, "title": "Cargo Checklist"}
+    assert store.execute([PAGE, second])["projection_state"] == "fresh"
+    original = (tmp_path / PAGE_PATH).read_bytes()
+    archive = {"op": "archive", "paths": [PAGE_PATH, "wiki/global/cargo-checklist.md"],
+               "attachments": {"attachments/receipt.txt": "independent evidence"}, "reason": "retired"}
+    plan = store.execute([archive])
+    assert plan["status"] == "confirmation_required"
+    assert store.execute(confirm_plan_id=plan["plan_id"])["projection_state"] == "fresh"
+    manifest_path, bundle = next(bundles(tmp_path))
+    assert bundle.manifest.schema_version == 1
+    assert bundle.reason == "deprecated"
+    assert len(bundle.members) == 2
+    archive_id = bundle.manifest.archive_id
+    search = SearchEngine(tmp_path)
+    assert search.get(PAGE_PATH, scope="archive", archive_id=archive_id)["page_id"] == "P-001"
+    assert search.recall("dispatch evidence", scope="archive")["hits"]
+    restore = {"op": "restore", "archive_id": archive_id}
+    plan = store.execute([restore])
+    before = (tmp_path / manifest_path).read_bytes()
+    assert store.execute(confirm_plan_id=plan["plan_id"])["projection_state"] == "fresh"
+    assert (tmp_path / PAGE_PATH).read_bytes() == original
+    assert (tmp_path / manifest_path).read_bytes() == before
+    plan = store.execute([archive])
+    assert store.execute(confirm_plan_id=plan["plan_id"])["projection_state"] == "fresh"
+    with store.index.snapshot("archive") as conn:
+        assert conn.execute("SELECT COUNT(*) FROM pages").fetchone()[0] == 4
+        assert conn.execute("SELECT COUNT(*) FROM archive_bundles").fetchone()[0] == 2
+    new = {**PAGE, "title": "New Guide"}
+    assert store.execute([new])["projection_state"] == "fresh"
+    assert search.get("P-003")["path"] == "wiki/global/new-guide.md"
+
+
+def test_existing_v1_archive_compatibility_and_corrupt_attachment(tmp_path):
+    physical = tmp_path / "archives/bundles/2025/01/legacy-id"
+    page_paths = ("wiki/concepts/legacy.md", "wiki/concepts/legacy-related.md")
+    items = []
+    for relative in page_paths:
+        file = physical / relative
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_bytes(b"# Existing legacy evidence\n")
+        items.append(ArchiveItem(relative, relative, content_hash(file), "knowledge"))
+    attachment = physical / "attachments/legacy.txt"
+    attachment.parent.mkdir()
+    attachment.write_bytes(b"legacy check")
+    manifest = ArchiveManifest(
+        "legacy-id", "legacy-operation", "manual", "2025-01-01T00:00:00+00:00", tuple(items),
+        attachments=(ArchiveAttachment("attachments/legacy.txt", content_hash(attachment)),),
+    )
+    manifest_file = write_manifest(physical, manifest)
+    raw = manifest_file.read_bytes().replace(b"reason: manual", b"reason: historical_cleanup")
+    manifest_file.write_bytes(raw)
+    store = Store(tmp_path)
+    store.index.rebuild()
+    assert store.index.status("archive")["bundle_count"] == 1
+    assert store.index.status("archive")["page_count"] == 2
+    with store.index.snapshot("archive") as conn:
+        assert conn.execute("SELECT reason FROM archive_bundles").fetchone()[0] == "historical_cleanup"
+    assert SearchEngine(tmp_path).get(page_paths[0], scope="archive")["page_id"] is None
+    plan = store.execute([{"op": "restore", "archive_id": "legacy-id"}])
+    assert store.execute(confirm_plan_id=plan["plan_id"])["projection_state"] == "fresh"
+    assert all((tmp_path / path).read_bytes() == b"# Existing legacy evidence\n" for path in page_paths)
+    assert manifest_file.read_bytes() == raw
+    attachment.write_bytes(b"changed attachment")
+    with pytest.raises(EngineError, match="archive_hash_mismatch"):
+        store.index.rebuild("archive")
+
+
+def snapshot(root: Path) -> dict[str, bytes]:
+    return {path.relative_to(root).as_posix(): path.read_bytes()
+            for path in root.rglob("*") if path.is_file()}
+
+
+def projection(index: IndexStore) -> dict:
+    output = {}
+    for scope in SCOPES:
+        with index.snapshot(scope) as conn:
+            output[scope] = {
+                table: sorted([tuple(row) for row in conn.execute(f"SELECT * FROM {table}")], key=repr)
+                for table in ("pages", "facts", "passages", "passages_fts", "facts_fts",
+                              "archive_bundles", "graph_edges", "entity_aliases", "vectors")
+            }
+    return output
+
+
+def test_fixture_copy_incremental_rebuild_and_read_only(tmp_path):
+    fixture = Path(__file__).parents[1] / "fixtures/retrieval/graph_v1/vault"
+    original = snapshot(fixture)
+    root = tmp_path / "copy"
+    shutil.copytree(fixture, root)
+    search = SearchEngine(root)
+    assert search.recall("invoice")["code"] == "index_missing"
+    assert snapshot(root) == original
+    store = Store(root)
+    store.index.rebuild()
+    outcome = store.execute([PAGE, FACT])
+    assert outcome["projection_state"] == "fresh", outcome
+    incremental = projection(store.index)
+    before_read = snapshot(root)
+    assert search.get("M-001")["page_id"] == "P-001"
+    assert search.recall("receiving approval")["hits"]
+    assert snapshot(root) == before_read
+    store.index.rebuild()
+    assert projection(store.index) == incremental
+    for path, data in original.items():
+        assert (root / path).read_bytes() == data
+    assert snapshot(fixture) == original
+
+
+def test_markdown_and_privacy(tmp_path):
+    text = """# Heading
+~~~
+## Facts
+<!-- fact:M-001 {"entity":"a","fact_key":"k","value":"not evidence"} -->
+~~~
+## Facts
+<!-- fact:M-002 {"entity":"a",
+"fact_key":"k","value":"escaped \\" quote"} -->
+## Facts
+<!-- fact:M-003 invalid -->
+"""
+    page = parse(text)
+    assert [fact.short_id for fact in page.facts] == ["M-002"]
+    assert page.facts[0].data["value"] == 'escaped " quote'
+    assert "not evidence" not in page.visible_body()
+    assert Privacy.project_public_result({"absolute_path": str(tmp_path), "path": "../escape",
+                                         "content_hash": "abc", "text": "api_key=secret12345678"}) == {
+        "content_hash": "abc", "text": Privacy.redact_for_index("api_key=secret12345678").text,
+    }
+
+
+def test_render_uses_one_canonical_title_h1():
+    rendered = render({"title": "Canonical"}, "# Supplied\n\n## Details\nText\n\n# Later").decode()
+    page = parse(rendered)
+    assert page.body.startswith("# Canonical\n")
+    assert [section.title for section in page.sections if section.level == 1] == ["Canonical", "Later"]
+
+
+@pytest.mark.parametrize("metadata", [{"type": "knowledge"}, {"project": ""}, {}])
+def test_duplicate_candidates_normalize_legacy_scope_defaults(tmp_path, metadata):
+    existing = tmp_path / "wiki/global/legacy.md"
+    existing.parent.mkdir(parents=True)
+    existing.write_text("---\ntitle: Receiving Checklist\n" + "".join(f"{key}: '{value}'\n" for key, value in metadata.items())
+                       + "id: P-001\n---\n# Receiving Checklist\nLegacy content.\n")
+    result = Store(tmp_path).execute([{
+        "op": "upsert_page", "title": "Receiving Checklist", "slug": "receiving-checklist",
+        "content": "# Receiving Checklist\nNew content.",
+    }])
+    assert result["status"] == "confirmation_required"
+    assert result["conflict_details"] == [{"kind": "duplicate", "candidate_path": "wiki/global/legacy.md", "jaccard": 1.0}]
+
+
+def test_destructive_receipt_reports_final_batch_lengths_without_content(tmp_path):
+    initial = {"op": "upsert_page", "title": "Length Check", "content": "# Length Check\n\n" + "x" * 100}
+    store = Store(tmp_path)
+    assert store.execute([initial])["status"] == "committed"
+    first = {**initial, "content": "# Length Check\n\n" + "x" * 85}
+    final = {**initial, "content": "# Length Check\n\n" + "x" * 65}
+    plan = store.execute([first, final])
+    detail = plan["conflict_details"][0]
+    assert detail["kind"] == "shrink"
+    assert detail["old_length"] == 115
+    assert detail["new_length"] == 80
+    assert "x" * 65 not in json.dumps(plan)
+    receipt = store.execute(confirm_plan_id=plan["plan_id"], request_id="confirmed-shrink")
+    assert receipt["conflict_details"] == plan["conflict_details"]
+    replay = Store(tmp_path).execute(confirm_plan_id=plan["plan_id"], request_id="confirmed-shrink")
+    assert replay == receipt
+
+
+def test_zero_length_baseline_is_not_a_shrink(tmp_path):
+    path = tmp_path / "wiki/global/empty.md"
+    path.parent.mkdir(parents=True)
+    path.write_text("---\n{}\n---\n")
+    store = Store(tmp_path)
+    result = store.execute([{"op": "upsert_page", "path": "wiki/global/empty.md", "content": "new material"}])
+    assert result["status"] == "committed"
+
+
+def test_tree_fingerprint_detects_content_change_with_same_metadata(tmp_path):
+    source = tmp_path / "raw/sources/sample.md"
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"abc")
+    before = tree_fingerprint(tmp_path, "raw")
+    stat = source.stat()
+    source.write_bytes(b"xyz")
+    os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    assert source.stat().st_size == stat.st_size
+    assert source.stat().st_mtime_ns == stat.st_mtime_ns
+    assert tree_fingerprint(tmp_path, "raw") != before
+
+
+def test_tree_fingerprint_handles_short_root_and_long_file_paths(tmp_path):
+    root = tmp_path
+    assert len(str(root)) < 196
+
+    deep_relative = "wiki/projects/" + "/".join(["a" * 60] * 3) + "/deep-page.md"
+    deep_page = root / deep_relative
+    assert len(str(deep_page.parent)) >= 210
+    io_path(deep_page).parent.mkdir(parents=True, exist_ok=True)
+    io_path(deep_page).write_text("# Deep Path Marker\n\nQuasar sentinel content.", encoding="utf-8")
+
+    shallow_name = "s" * 240 + ".md"
+    shallow_relative = f"wiki/{shallow_name}"
+    shallow_page = root / shallow_relative
+    assert len(str(shallow_page.parent)) < 196
+    assert len(str(shallow_page)) >= 260
+    io_path(shallow_page).parent.mkdir(parents=True, exist_ok=True)
+    io_path(shallow_page).write_text("# Shallow Path Marker\n\nZephyr sentinel content.", encoding="utf-8")
+
+    IndexStore(root).rebuild("active")
+    search = SearchEngine(root)
+    deep_hits = search.recall("quasar sentinel").get("hits", [])
+    shallow_hits = search.recall("zephyr sentinel").get("hits", [])
+    assert any(hit["path"] == deep_relative for hit in deep_hits), deep_hits
+    assert any(hit["path"] == shallow_relative for hit in shallow_hits), shallow_hits
+
+
+def test_long_vault_path_file_primitives_and_archive_round_trip(tmp_path):
+    root = tmp_path / ("vault-" + "a" * max(30, 145 - len(str(tmp_path)))) / ("nested-" + "b" * 10)
+    root.mkdir(parents=True)
+    assert len(str(root)) >= 140
+    relative = "wiki/global/" + "c" * 86 + ".md"
+    target = root / relative
+    staged = stage(target, b"# Long Path\n", "a" * 32)
+    replace(staged, target)
+    assert read(target) == b"# Long Path\n"
+    assert next(scan(root, "wiki", "*.md")).relative_to(root).as_posix() == relative
+
+    op = {"op": "upsert_page", "path": relative, "title": "Long Path", "slug": "unused",
+          "content": "# Long Path\nBody."}
+    store = Store(root)
+    assert store.execute([op])["status"] == "committed"
+    plan = store.execute([{"op": "archive", "paths": [relative], "reason": "manual"}])
+    assert plan["status"] == "confirmation_required"
+    assert store.execute(confirm_plan_id=plan["plan_id"])["status"] == "committed"
+    manifest_path, bundle = next(bundles(root))
+    assert relative in bundle.members
+    assert read(root / manifest_path) is not None
+    restore = store.execute([{"op": "restore", "archive_id": bundle.manifest.archive_id}])
+    assert store.execute(confirm_plan_id=restore["plan_id"])["status"] == "committed"
+    assert read(target) is not None
+
+
+def test_preflight_cas_and_drift(tmp_path):
+    store = Store(tmp_path)
+    failed = store.execute([PAGE, {**PAGE, "expected_absent": True}])
+    assert failed["code"] == "target_already_exists"
+    assert not (tmp_path / PAGE_PATH).exists()
+    assert not (tmp_path / ".llm-wiki/ops.jsonl").exists()
+    assert store.execute([PAGE])["status"] == "committed"
+    preview = store.execute([{**PAGE, "content": "# Short"}])
+    assert preview["conflicts"] == ["destructive_or_duplicate"]
+    (tmp_path / PAGE_PATH).write_bytes(b"# Independent external edit")
+    assert store.execute(confirm_plan_id=preview["plan_id"])["code"] == "plan_base_mismatch"
+    assert store.execute([PAGE], request_id="r", preview=True)["status"] == "confirmation_required"
+
+
+def test_conflicts_preserve_system_fields_sources_and_batch_end(tmp_path):
+    path = tmp_path / PAGE_PATH
+    path.parent.mkdir(parents=True)
+    path.write_text("""---
+id: P-010
+title: Receiving Procedure
+locked_fields: [title]
+sources: [raw/sources/file/reference.md]
+---
+# Receiving Procedure
+
+## Checklist
+
+Check all dispatch receipts on the receiving dock.
+
+## References
+
+- [[raw/sources/file/reference]]
+""", encoding="utf-8")
+    source = tmp_path / "raw/sources/file/reference.md"
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"# Raw source")
+    store = Store(tmp_path)
+    base = path.read_bytes()
+    patch = {"op": "frontmatter_patch", "path": PAGE_PATH}
+    unlock = {**patch, "frontmatter_patch": {"locked_fields": []}}
+    retitle = {**patch, "frontmatter_patch": {"title": "Different"}}
+    assert store.execute([unlock, retitle])["code"] == "locked_field_violation"
+    assert store.execute([retitle])["conflicts"] == ["destructive_or_duplicate", "locked_field_violation"]
+    assert store.execute([{**patch, "frontmatter_patch": {"sources": []}}])["code"] == "source_removal"
+    assert path.read_bytes() == base
+    assert not store.index.path("active").exists()
+    replace = {"op": "replace_section", "path": PAGE_PATH, "section": "Checklist"}
+    result = store.execute([{**replace, "content": "Check all dispatch receipts on dock."},
+                            {**replace, "content": "Check all dispatch receipts."}])
+    assert result["conflicts"] == ["destructive_or_duplicate"]
+    assert path.read_bytes() == base
+
+
+CHILD = """
+import json, os, sys
+from engine.store import Store
+root, failure, occurrence, ops = sys.argv[1:]
+targets = 0
+def fault(stage):
+    global targets
+    if stage == failure:
+        targets += 1
+        if targets == int(occurrence):
+            os._exit(57)
+Store(root, fault=fault).execute(json.loads(ops), request_id='lost-response')
+"""
+
+
+def child(root, failure, occurrence, ops):
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).parents[2] / "src")}
+    return subprocess.run(
+        [sys.executable, "-c", CHILD, str(root), failure, str(occurrence), json.dumps(ops)],
+        env=env, capture_output=True, check=False, timeout=20,
+    )
+
+
+@pytest.mark.parametrize(("phase", "occurrence"), [
+    ("before_manifest", 1), ("after_replace", 1), ("after_replace", 2),
+    ("before_commit:active", 1), ("before_commit:raw", 1),
+    ("after_audit", 1), ("before_return", 1),
+])
+def test_crash_recovery_twice(tmp_path, phase, occurrence):
+    ops = [PAGE, {"op": "ingest_raw", "path": "raw/sources/file/source.md", "content": "# Original"}]
+    killed = child(tmp_path, phase, occurrence, ops)
+    assert killed.returncode == 57, killed.stderr.decode()
+    first = Store(tmp_path).recover()
+    assert Store(tmp_path).recover()["status"] == "noop"
+    if phase == "before_manifest":
+        assert first["status"] == "noop"
+        assert not (tmp_path / PAGE_PATH).exists()
+        assert not list(tmp_path.rglob("*.tmp"))
+        return
+    assert first["status"] in {"committed", "noop"}, first
+    receipt = Store(tmp_path).execute(ops, request_id="lost-response")
+    assert receipt["status"] == "committed"
+    assert (tmp_path / PAGE_PATH).exists()
+    audit = (tmp_path / ".llm-wiki/ops.jsonl").read_text().splitlines()
+    assert len(audit) == 1
+
+
+def test_third_hash_protects_external_edit(tmp_path):
+    ops = [PAGE, {**PAGE, "title": "Second"}]
+    assert child(tmp_path, "after_replace", 1, ops).returncode == 57
+    outside = tmp_path / PAGE_PATH
+    outside.write_bytes(b"external edit")
+    assert Store(tmp_path).recover()["code"] == "recovery_hash_conflict"
+    assert Store(tmp_path).recover()["code"] == "recovery_hash_conflict"
+    assert outside.read_bytes() == b"external edit"
+    assert not (tmp_path / "wiki/global/second.md").exists()
+
+
+def test_spec_sync_scope_and_source_drift(tmp_path):
+    vault = tmp_path / "vault"
+    source = tmp_path / "inputs"
+    source.mkdir()
+    (source / "new.md").write_text("# New spec", encoding="utf-8")
+    for relative in ("specs/old.md", "specs/excluded.md", "specs-old/keep.md", "keep.md"):
+        path = vault / "wiki/projects/sample" / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("# Old", encoding="utf-8")
+    op = {"op": "spec", "mode": "sync", "project": "sample", "source_root": str(source),
+          "exclude_paths": ["excluded.md"]}
+    store = Store(vault)
+    plan = store.execute([op], entry="wiki_spec", preview=True)
+    assert plan["status"] == "confirmation_required", plan
+    (source / "new.md").write_text("# Changed", encoding="utf-8")
+    assert store.execute(entry="wiki_spec", confirm_plan_id=plan["plan_id"])["code"] == "plan_base_mismatch"
+    plan = store.execute([op], entry="wiki_spec", preview=True)
+    result = store.execute(entry="wiki_spec", confirm_plan_id=plan["plan_id"])
+    assert result["projection_state"] == "fresh", result
+    parent = vault / "wiki/projects/sample"
+    assert (parent / "specs/new.md").read_text() == "# Changed"
+    assert not (parent / "specs/old.md").exists()
+    for path in ("specs/excluded.md", "specs-old/keep.md", "keep.md"):
+        assert (parent / path).exists()
+
+
+def test_shared_specs_cleanup_and_scripts_excluded_from_search(tmp_path):
+    vault = tmp_path / "vault"
+    shared = vault / "wiki/entities/shared-specs"
+    shared.mkdir(parents=True)
+    (shared / "legacy-flat.md").write_bytes(b"# Legacy")
+    source = tmp_path / "source"
+    (source / "scripts").mkdir(parents=True)
+    script = source / "scripts/dispatch.md"
+    script.write_bytes(b"# Script only\r\n\r\nhidden sentinel\r\n")
+    (source / "specs/ref").mkdir(parents=True)
+    (source / "specs/ref/guide.md").write_bytes(b"# Dispatch guide\n\nPublic checklist.")
+    op = {"op": "spec", "mode": "shared", "source_root": str(source)}
+    store = Store(vault)
+    plan = store.execute([op], entry="wiki_spec")
+    assert store.execute(entry="wiki_spec", confirm_plan_id=plan["plan_id"])["projection_state"] == "fresh"
+    assert not (shared / "legacy-flat.md").exists()
+    assert (shared / "scripts/dispatch.md").read_bytes() == b"# Script only\n\nhidden sentinel\n"
+    assert SearchEngine(vault).recall("hidden sentinel")["hits"] == []
+    assert SearchEngine(vault).recall("public checklist")["hits"]
+
+
+def test_wal_read_keeps_handles_closed(tmp_path):
+    store = Store(tmp_path)
+    store.execute([PAGE])
+    db = store.index.path("active")
+    with sqlite3.connect(db) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        assert SearchEngine(tmp_path).recall("dispatch")["hits"]
+    writer.close()
+    store.index.rebuild()
+    db.unlink()
+
+
+def test_manifest_and_projection_failure_receipts(tmp_path):
+    ops = [PAGE, FACT]
+
+    def disk_full(stage):
+        if stage == "before_manifest":
+            raise OSError(errno.ENOSPC, "disk full")
+
+    assert Store(tmp_path, fault=disk_full).execute(ops)["status"] == "failed"
+    assert not (tmp_path / PAGE_PATH).exists()
+    assert not list(tmp_path.rglob("*.tmp"))
+
+    def projection_failed(stage):
+        if stage == "before_commit:active":
+            raise sqlite3.OperationalError("disk full")
+
+    result = Store(tmp_path, fault=projection_failed).execute(ops, request_id="pending")
+    assert result["status"] == "committed"
+    assert result["projection_state"] == "pending"
+    assert Store(tmp_path).execute(ops, request_id="pending") == result
+    assert SearchEngine(tmp_path).recall("receiving")["code"] == "recovery_pending"
+    assert Store(tmp_path).recover()["projection_state"] == "fresh"
+    assert Store(tmp_path).recover()["status"] == "noop"
+
+
+def test_windows_held_reader_handle(tmp_path):
+    if os.name != "nt":
+        pytest.skip("Windows sharing mode")
+    store = Store(tmp_path)
+    assert store.execute([PAGE])["status"] == "committed"
+    path = tmp_path / PAGE_PATH
+    with path.open("rb") as held:
+        old = held.read()
+        op = {**PAGE, "content": PAGE["content"] + "\nMore evidence"}
+        assert store.execute([op])["status"] == "recovery_pending"
+        assert path.read_bytes() == old
+    assert store.recover()["projection_state"] == "fresh"
+    assert b"More evidence" in path.read_bytes()
+
+
+def test_two_process_writers_and_rebuild_compete_for_same_lock(tmp_path):
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).parents[2] / "src")}
+    script = """
+import sys, time
+from pathlib import Path
+from engine.files import vault_lock
+with vault_lock(Path(sys.argv[1]), 1):
+    print('locked', flush=True)
+    while not (Path(sys.argv[1]) / 'release').exists():
+        time.sleep(0.03)
+"""
+    process = subprocess.Popen(
+        [sys.executable, "-c", script, str(tmp_path)], env=env, stdout=subprocess.PIPE, text=True,
+    )
+    try:
+        assert process.stdout.readline().strip() == "locked"
+        assert Store(tmp_path, lock_timeout=0.05).execute([PAGE])["code"] == "vault_busy"
+        with pytest.raises(EngineError, match="vault_busy"):
+            IndexStore(tmp_path, lock_timeout=0.05).rebuild()
+        (tmp_path / "release").touch()
+        assert process.wait(timeout=10) == 0
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=10)
+        process.stdout.close()
+    assert Store(tmp_path).execute([PAGE])["projection_state"] == "fresh"
+
+
+@pytest.mark.parametrize(("phase", "occurrence"), [
+    ("after_replace", 1), ("after_replace", 2), ("after_replace", 3), ("after_replace", 4),
+    ("before_commit:archive", 1),
+])
+def test_archive_crash_recovery(tmp_path, phase, occurrence):
+    store = Store(tmp_path)
+    store.execute([PAGE])
+    script = """
+import os, sys
+from engine.store import Store
+seen = 0
+def fault(stage):
+    global seen
+    if stage == sys.argv[3]:
+        seen += 1
+        if seen == int(sys.argv[4]):
+            os._exit(57)
+store = Store(sys.argv[1], fault=fault)
+plan = store.execute([{'op': 'archive', 'paths': [sys.argv[2]], 'attachments': {'receipt': 'evidence'}}])
+store.execute(confirm_plan_id=plan['plan_id'])
+"""
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).parents[2] / "src")}
+    result = subprocess.run([sys.executable, "-c", script, str(tmp_path), PAGE_PATH, phase, str(occurrence)],
+                            env=env, check=False, capture_output=True, timeout=20)
+    assert result.returncode == 57, result.stderr.decode()
+    assert store.recover()["projection_state"] == "fresh"
+    assert store.recover()["status"] == "noop"
+    assert SearchEngine(tmp_path).get(PAGE_PATH, scope="archive")["page_id"] == "P-001"
+
+
+def test_search_raw_fallback_stale_deadline_and_vector(tmp_path):
+    store = Store(tmp_path)
+    store.execute([PAGE, {"op": "ingest_raw", "path": "raw/sources/file/receipt.txt",
+                          "content": "citron specimen"}])
+    search = SearchEngine(tmp_path)
+    raw = search.recall("citron specimen", raw_fallback=True)
+    assert raw["scope"] == "raw" and raw["hits"][0]["scope"] == "raw"
+    assert search.recall("citron specimen", raw_fallback=True, deadline=time.monotonic())["code"] == "query_timeout"
+    assert search.recall("citron specimen", raw_fallback=True, cancel=lambda: True)["code"] == "query_cancelled"
+    path = tmp_path / PAGE_PATH
+    before = path.stat()
+    initial = path.read_bytes()
+    path.write_bytes(initial.replace(b"dispatch", b"shipment"))
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert search.recall("citron specimen", raw_fallback=True)["code"] == "index_stale"
+    provider = DeterministicFakeProvider(dimensions=2, semantic_vectors={
+        "receiving procedure": [1.0, 0.0], "entry protocol": [1.0, 0.0],
+    })
+    settings = EmbeddingSettings(enabled=True)
+    IndexStore(tmp_path, embedding=settings, provider=provider).rebuild("active")
+    hybrid = SearchEngine(tmp_path, embedding=settings, provider=provider)
+    assert hybrid.recall("entry protocol")["hits"][0]["level"] == 2
+    assert search.recall("entry protocol")["hits"] == []
+
+
+def test_relation_recall_expands_indexed_inbound_and_shared_source(tmp_path):
+    source = "raw/sources/dock.md"
+    fixture = {
+        "catalog": f"project: dock\nsources: [{source}]\n---\n# Dispatch Catalog\nRegistry for outgoing pickups.",
+        "team": "project: dock\nrelated_objects: [catalog]\n---\n# Dock Team\nMaintains the manifest.",
+        "incident": f"project: dock\nsources: [{source}]\n---\n# Handoff Incident\nKeep the receipt.",
+        "outside": "project: other\nrelated_objects: [catalog]\n---\n# Other Location\nSeparate owner.",
+    }
+    for name, content in fixture.items():
+        path = tmp_path / "wiki" / "global" / f"{name}.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"---\n{content}\n", encoding="utf-8")
+    search = SearchEngine(tmp_path)
+    search.index.rebuild()
+    before = snapshot(tmp_path)
+    query = "who owns outgoing pickups during the second shift"
+    assert SearchEngine(tmp_path, graph=False).recall(query)["code"] == "low_confidence"
+    result = search.recall(query, project="dock")
+    assert result["hits"][0]["path"] == "wiki/global/catalog.md"
+    assert {hit["path"] for hit in result["hits"]} == {
+        "wiki/global/catalog.md", "wiki/global/team.md", "wiki/global/incident.md",
+    }
+    for hit in result["hits"]:
+        assert search.get(hit["path"])["content_hash"] == hit["content_hash"]
+    assert not search.recall("unrelated seasonal budgets for shipments")["hits"]
+    assert snapshot(tmp_path) == before
+
+
+def test_runtime_config_isolated(tmp_path, monkeypatch):
+    config = tmp_path / "config.yaml"
+    monkeypatch.setenv("LLM_WIKI_DEFAULT_VAULT_ROOT", str(tmp_path / "default"))
+    monkeypatch.delenv("LLM_WIKI_VAULT_ROOT", raising=False)
+    monkeypatch.delenv("OBSIDIAN_VAULT_ROOT", raising=False)
+    assert EngineConfig.load(config_path=config).vault.root == tmp_path / "default"
+    assert not (tmp_path / "default").exists()
+    import yaml
+    config.write_text(yaml.safe_dump({
+        "schema_version": 1, "default_vault": "fixture",
+        "vaults": {"fixture": {"root": str(tmp_path / "fixture"), "retrieval": {
+            "execution": {"max_concurrency": 2}, "ranking": {"rrf_weights": {"vector": 0.25}},
+        }}},
+    }), encoding="utf-8")
+    monkeypatch.setenv("LLM_WIKI_RRF_WEIGHTS", "fts=1.8")
+    selected = EngineConfig.load("fixture", config, timeout_seconds=3.0)
+    assert selected.vault.root == tmp_path / "fixture"
+    assert selected.max_concurrency == 2 and selected.timeout_seconds == 3.0
+    assert selected.rrf_weights.vector == 0.25 and selected.rrf_weights.fts == 1.8
+    assert not (tmp_path / "fixture").exists()
+
+
+def test_relation_question_ranks_titled_neighbor_first(tmp_path: Path) -> None:
+    pages = {
+        "rate-engine": """---
+project: dock
+---
+# Rate Engine
+
+The tariff calculator depends on the external file.
+
+[[fuel-index-feed]]
+""",
+        "fuel-index-feed": """---
+project: dock
+---
+# Fuel Index Feed
+
+External price file.
+""",
+        "parcel-router": """---
+project: dock
+---
+# Parcel Router
+
+Routes parcels.
+""",
+    }
+    for name, content in pages.items():
+        target = tmp_path / "wiki" / "entities" / f"{name}.md"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+    search = SearchEngine(tmp_path)
+    search.index.rebuild()
+    result = search.recall("what external feed does the tariff calculator depend on", limit=5, budget=26000)
+    assert result["hits"][0]["path"] == "wiki/entities/fuel-index-feed.md"
+    assert search.recall("quarterly marketing budget approval")["hits"] == []

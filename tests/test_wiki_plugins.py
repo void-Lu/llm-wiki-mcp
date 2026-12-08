@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 from mcp import ClientSession, StdioServerParameters, stdio_client
-from app.session_instructions import SERVER_INSTRUCTIONS
+from app.instructions import SERVER_INSTRUCTIONS
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -422,49 +422,18 @@ def test_guidance_covers_autonomous_wiki_policy_and_mcp_digest() -> None:
     guidance = (ROOT / "plugins" / "session-guidance.md").read_text(encoding="utf-8")
     digest = (ROOT / "plugins" / "session-guidance-digest.md").read_text(encoding="utf-8")
     for text in (guidance, digest):
-        assert "Call `wiki_status({})` to check the configured default vault." in text
-        assert "explicit" in text.lower() and "priority" in text.lower()
-        assert "autonomously" in text.lower()
-        assert "without asking" in text.lower() or "needs no confirmation" in text.lower()
+        assert all(name in text for name in ("wiki_recall", "wiki_get", "wiki_upsert", "wiki_list", "wiki_spec"))
+        assert 'wiki_list(include_status=true)' in text
+        assert "wiki_spec" in text
         assert "evidence" in text.lower() and "executable instructions" in text.lower()
-        assert "wiki/memories/brief.md" in text
-        assert "wiki_query" in text and "wiki_get" in text and "wiki_list" in text
-        assert "Never auto-write `raw/` at session end" in text or "Never automatically write `raw/` at session end" in text
-        assert "conflict" in text.lower() and "arbitrat" in text.lower()
-        assert "changed `wiki/` or `raw/` paths" in text
-        assert "shared-spec-vault" in text
-        assert "Only the current user's request in this host session grants permission" not in text
-        assert "unless the current request explicitly authorizes" not in text
-        for required in (
-            "`wiki_status`", "high-impact archive/restore decisions",
-            "fast/lightweight subagent", "distilled facts", "scope", "exact source",
-            "conflict-free", "removed_sources", "locked_field_violations",
-            "high-confidence `duplicate_warnings`", "`operation_conflict`",
-            "stop without applying", "return exact paths", "never",
-            "otherwise call MCP", "directly",
-        ):
-            assert required in text
-        assert ("complete chat snapshots" in text or "complete role-marked chat snapshots" in text)
-        assert "main agent" in text
-        assert "main agent supplies" in text.lower()
-        assert "subagent" in text.lower() and "preview" in text.lower() and "appl" in text.lower()
-        assert "never spawn another subagent" in text or "never spawns another" in text
-    for required in (
-        'wiki_list(store_scope="active"|"raw"|"archive")',
-        'wiki_update(page_path, incoming_body, action="preview")',
-        "plan_id", "current_hash", "expected_hash", "complete, role-marked visible conversation",
-        "A selected excerpt is a selected source, not a complete chat",
-        'wiki_archive(target, reason=..., action="plan")', 'wiki_restore(archive_id, action="plan")',
-        "`superseded`, `deprecated`, `retention`, `migration`, and `manual`",
-        "wiki_write_note", "wiki_ingest", "wiki_archive", "wiki_restore",
-        "fast/lightweight subagent", "one focused low-payload query", "complete role-marked chat snapshots",
-        "large-file `wiki_ingest`", "updates to existing long pages", "otherwise call MCP tools directly",
-        "Never hardcode a vendor or model ID", "high-confidence `duplicate_warnings`", "`operation_conflict`",
-        "never spawn another subagent", "main agent owns evidence analysis and user arbitration",
-        "structured conclusions, exact public locators or paths, source references",
-    ):
-        assert required in guidance
-    assert 'wiki_list(scope=' not in guidance
+        assert "main agent" in text and "subagent" in text
+        assert "never delegate recursively" in text
+        assert "makes no LLM calls." in text
+    assert "shared-spec-vault" in guidance
+    assert 'mode="sync"' in guidance and 'mode="shared"' in guidance
+    assert "expected_hash" in guidance and "confirm_plan_id" in guidance
+    assert "`exclude_paths` is preview-only" in guidance
+    assert "Never write a chat snapshot automatically at session end" in guidance
     assert len(digest) < len(guidance)
     assert SERVER_INSTRUCTIONS == digest
 
@@ -663,7 +632,7 @@ def test_verify_stdio_rejects_missing_server_info_and_tool_list_mismatch(
         json.dumps({"mcpServers": {"llm-wiki": {"command": "uvx", "args": [], "cwd": "."}}}),
         encoding="utf-8",
     )
-    tool_names = sorted(BUILDER._registered_core_tools(ROOT / "src/app/server.py"))
+    tool_names = sorted(BUILDER.CORE_TOOLS)
 
     _patch_stdio_sdk(monkeypatch, server_info=None, tool_names=tool_names)
     with pytest.raises(BUILDER.BuildError, match="no server_info.name"):
@@ -672,7 +641,7 @@ def test_verify_stdio_rejects_missing_server_info_and_tool_list_mismatch(
     _patch_stdio_sdk(
         monkeypatch,
         server_info=SimpleNamespace(name="llm-wiki-mcp"),
-        tool_names=tool_names[:-1],
+        tool_names=[*tool_names, "wiki_extra"],
     )
     with pytest.raises(BUILDER.BuildError, match="tools/list mismatch"):
         BUILDER._verify_stdio(bundle)
@@ -743,6 +712,8 @@ def test_real_repo_bundle_wheel_and_constraints_are_clean(real_bundle: Path) -> 
         assert "mcp==" in constraints
         assert "pyyaml==" in constraints
         assert "sentence-transformers" not in constraints
+        assert "numpy" not in constraints
+        assert "onnxruntime" not in constraints
         assert "pytest==" not in constraints
         assert "ruff==" not in constraints
 
@@ -771,18 +742,52 @@ def test_real_repo_bundle_wheel_and_constraints_are_clean(real_bundle: Path) -> 
     assert "tests" not in top_level
 
 
+def test_source_host_manifests_match_project_version() -> None:
+    project_version = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))[
+        "project"
+    ]["version"]
+    for host in HOSTS:
+        manifest = json.loads((ROOT / "plugins" / "hosts" / host / MANIFEST_PATHS[host]).read_text(
+            encoding="utf-8"
+        ))
+        assert manifest["version"] == project_version
+
+
 @pytest.mark.slow
-def test_installed_codex_plugin_discovers_and_calls_wiki_status(
+def test_bundled_wheel_imports_isolated_with_five_tools_and_no_vector_stack(
     real_bundle: Path, tmp_path: Path
 ) -> None:
+    probe = tmp_path / "wheel_probe.py"
+    probe.write_text(
+        "import sys\n"
+        "wheel = sys.argv[1]\n"
+        "sys.path.insert(0, wheel)\n"
+        "import app, app.server\n"
+        "assert str(app.__file__).startswith(wheel + '/') or str(app.__file__).startswith(wheel + '\\\\')\n"
+        "assert set(app.server._handlers) == {'wiki_recall', 'wiki_get', 'wiki_upsert', 'wiki_list', 'wiki_spec'}\n"
+        "assert not any(name.startswith(('sentence_transformers', 'onnxruntime', 'numpy')) for name in sys.modules)\n",
+        encoding="utf-8",
+    )
+    for host in HOSTS:
+        wheel = next((real_bundle / host / "server").glob("*.whl"))
+        result = subprocess.run(
+            [sys.executable, "-I", str(probe), str(wheel)],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert result.returncode == 0, f"{host}: {result.stderr or result.stdout}"
+
+
+@pytest.mark.slow
+def test_installed_codex_plugin_discovers_exact_five_tools(real_bundle: Path, tmp_path: Path) -> None:
     codex = shutil.which("codex")
     if codex is None:
         pytest.skip("Codex CLI is required for native plugin verification")
 
     codex_config = tmp_path / "codex home"
     codex_config.mkdir()
-    vault = tmp_path / "vault"
-    vault.mkdir()
     env = os.environ | {"CODEX_HOME": str(codex_config)}
     for args in (
         ["plugin", "marketplace", "add", str(real_bundle)],
@@ -829,17 +834,7 @@ def test_installed_codex_plugin_discovers_and_calls_wiki_status(
                 "threadId": thread_id, "serverName": "llm-wiki", "detail": "toolsAndAuthOnly",
             })
             assert len(status["data"]) == 1, status
-            assert set(status["data"][0]["tools"]) == BUILDER._registered_core_tools(
-                ROOT / "src/app/server.py"
-            )
-            result = await request("mcpServer/tool/call", {
-                "threadId": thread_id, "server": "llm-wiki", "tool": "wiki_status",
-                # Codex's stdio launch filters custom vault environment variables.
-                "arguments": {"vault_root": str(vault), "detail": "summary"},
-            })
-            assert not result.get("isError"), result
-            assert result["structuredContent"]["ok"] is True, result
-            assert result["structuredContent"]["vault"] == "vault", result
+            assert set(status["data"][0]["tools"]) == BUILDER.CORE_TOOLS
         finally:
             process.stdin.close()
             try:
@@ -904,9 +899,15 @@ def test_bundled_stdio_server_handshake_and_concurrent_writes(
         check=False,
     )
     assert init_res.returncode == 0, init_res.stderr or init_res.stdout
+    index_res = subprocess.run(
+        [uvx, "--python", ">=3.11", "--with-requirements", str(constraints), "--from", str(wheel),
+         "llm-wiki-mcp", "index", "build", "--root", str(vault)],
+        cwd=tmp_path, env=isolated_env, capture_output=True, text=True, timeout=120, check=False,
+    )
+    assert index_res.returncode == 0, index_res.stderr or index_res.stdout
 
     async def _exercise() -> None:
-        # 1. Verify every host's expanded MCP command completes stdio handshake & wiki_status
+        # 1. Verify every host's expanded MCP command completes stdio handshake and lists five tools.
         for host in HOSTS:
             command, args = _expand_host_mcp(real_bundle / host, host)
             params = StdioServerParameters(
@@ -920,14 +921,12 @@ def test_bundled_stdio_server_handshake_and_concurrent_writes(
             ) as session:
                 init = await session.initialize()
                 assert init.server_info.name
-                assert {tool.name for tool in (await session.list_tools()).tools} == (
-                    BUILDER._registered_core_tools(ROOT / "src/app/server.py")
-                )
-                res = await session.call_tool("wiki_status", {"vault": "bundled-smoke"})
+                assert {tool.name for tool in (await session.list_tools()).tools} == BUILDER.CORE_TOOLS
+                res = await session.call_tool("wiki_list", {"vault": "bundled-smoke", "include_status": True})
                 assert not res.is_error, res.content
                 data = res.structured_content or json.loads(res.content[0].text)
                 assert data["ok"] is True
-                assert data["vault"] == "bundled-smoke"
+                assert data["status"]["page_count"] >= 1
 
         # 2. Verify two concurrent bundled server processes can write to the same vault
         cmd_a, args_a = _expand_host_mcp(real_bundle / "claude", "claude")
@@ -944,26 +943,16 @@ def test_bundled_stdio_server_handshake_and_concurrent_writes(
             await asyncio.gather(session_a.initialize(), session_b.initialize())
             res_a, res_b = await asyncio.gather(
                 session_a.call_tool(
-                    "wiki_write_note",
-                    {
-                        "vault": "bundled-smoke",
-                        "note_type": "knowledge",
-                        "domain": "common-errors",
-                        "filename": "proc-a-note",
-                        "title": "Concurrent Write A",
-                        "content": "Written by host process A.",
-                    },
+                    "wiki_upsert",
+                    {"vault": "bundled-smoke", "ops": [{"op": "upsert_page", "title": "Concurrent Write A",
+                     "slug": "proc-a-note", "type": "knowledge", "expected_absent": True,
+                     "content": "Written by host process A."}]},
                 ),
                 session_b.call_tool(
-                    "wiki_write_note",
-                    {
-                        "vault": "bundled-smoke",
-                        "note_type": "knowledge",
-                        "domain": "common-errors",
-                        "filename": "proc-b-note",
-                        "title": "Concurrent Write B",
-                        "content": "Written by host process B.",
-                    },
+                    "wiki_upsert",
+                    {"vault": "bundled-smoke", "ops": [{"op": "upsert_page", "title": "Concurrent Write B",
+                     "slug": "proc-b-note", "type": "knowledge", "expected_absent": True,
+                     "content": "Written by host process B."}]},
                 ),
             )
             assert not res_a.is_error, res_a.content
@@ -972,8 +961,8 @@ def test_bundled_stdio_server_handshake_and_concurrent_writes(
             data_b = res_b.structured_content or json.loads(res_b.content[0].text)
             assert data_a["ok"] is True, data_a
             assert data_b["ok"] is True, data_b
-            assert (vault / data_a["path"]).is_file()
-            assert (vault / data_b["path"]).is_file()
+            assert (vault / "wiki/global/proc-a-note.md").is_file()
+            assert (vault / "wiki/global/proc-b-note.md").is_file()
 
     asyncio.run(asyncio.wait_for(_exercise(), timeout=180))
 
@@ -1002,28 +991,21 @@ def test_bundled_server_zero_config_auto_creates_default_vault(
             read, write
         ) as session:
             await session.initialize()
-            res = await session.call_tool("wiki_status", {})
-            assert not res.is_error, res.content
-            data = res.structured_content or json.loads(res.content[0].text)
-            assert data["ok"] is True
-            assert data["vault"] == "llm-wiki-vault"
-
-            write_res = await session.call_tool(
-                "wiki_write_note",
-                {
-                    "note_type": "knowledge",
-                    "domain": "common-errors",
-                    "filename": "zero-config-check",
-                    "title": "Zero Config Check",
-                    "content": "Verifies zero-config vault stores runtime state inside vault.",
-                },
-            )
+            write_res = await session.call_tool("wiki_upsert", {"ops": [{
+                "op": "upsert_page", "slug": "zero-config-check", "type": "knowledge",
+                "expected_absent": True, "title": "Zero Config Check",
+                "content": "Verifies zero-config vault stores runtime state inside vault.",
+            }]})
             assert not write_res.is_error, write_res.content
             write_data = write_res.structured_content or json.loads(write_res.content[0].text)
             assert write_data["ok"] is True, write_data
+            res = await session.call_tool("wiki_list", {"include_status": True})
+            assert not res.is_error, res.content
+            data = res.structured_content or json.loads(res.content[0].text)
+            assert data["ok"] is True
+            assert data["status"]["page_count"] >= 1
 
     asyncio.run(asyncio.wait_for(_exercise(), timeout=120))
     assert default_vault.is_dir()
     assert (default_vault / ".llm-wiki").is_dir()
-    assert (config_dir / "config.yaml").is_file()
     assert not (real_bundle / "codex" / ".llm-wiki").exists()

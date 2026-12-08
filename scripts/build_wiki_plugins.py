@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import asyncio
 import argparse
-import ast
 from email.parser import Parser
 import json
 import os
@@ -40,6 +39,7 @@ HOST_MANIFEST_PATHS = {
     "dsh": Path("package.json"),
 }
 DEFAULT_SERVER_COMMAND = "llm-wiki-mcp-server"
+CORE_TOOLS = frozenset({"wiki_recall", "wiki_get", "wiki_upsert", "wiki_list", "wiki_spec"})
 DIST_NAME = "llm_wiki_mcp"
 MCP_CONFIG_NAMES = {".mcp.json", "mcp.json", "mcp_config.json"}
 HOOK_GUIDANCE_MARKER = "SESSION_GUIDANCE: str | None = None  # build-time embed"
@@ -293,26 +293,13 @@ def _stdio_server_invocation(bundle_root: Path) -> tuple[str, list[str], Path]:
     return command, raw_args, host_root
 
 
-def _registered_core_tools(server_path: Path) -> set[str]:
-    tree = ast.parse(server_path.read_text(encoding="utf-8"), filename=str(server_path))
-    tools: set[str] = set()
-    for node in ast.walk(tree):
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        if any("_register" in ast.unparse(decorator) for decorator in node.decorator_list):
-            tools.add(node.name)
-    return tools
-
-
 def _verify_stdio(bundle_root: Path) -> None:
     """Handshake with the staged bundled server and verify its public tool list."""
 
     from mcp import ClientSession, StdioServerParameters, stdio_client
 
     command, args, plugin_cwd = _stdio_server_invocation(bundle_root)
-    expected_tools = _registered_core_tools(
-        Path(__file__).resolve().parents[1] / "src" / "app" / "server.py"
-    )
+    expected_tools = CORE_TOOLS
 
     async def exercise(cwd: Path) -> None:
         vault = cwd / "vault"

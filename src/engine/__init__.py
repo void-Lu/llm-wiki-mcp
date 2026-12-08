@@ -1,0 +1,1 @@
+"""Markdown-backed core engine."""

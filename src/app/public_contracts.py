@@ -17,7 +17,10 @@ _SAFE_CODE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _SAFE_ARGUMENT_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 _MAX_PUBLIC_UNKNOWN_ARGUMENTS = 10
 _ERROR_MESSAGES: dict[str, str] = {
+    "ambiguous_content": "multiple content records match the request",
     "ambiguous_vault_selector": "vault selectors are ambiguous",
+    "archive_ambiguous": "the archive identifier matches multiple bundles",
+    "archive_not_found": "the requested archive bundle was not found",
     "archive_state_incompatible": "archive state is incompatible",
     "archive_state_unavailable": "archive state is unavailable",
     "invalid_config": "runtime configuration is invalid",
@@ -115,6 +118,7 @@ _ERROR_MESSAGES: dict[str, str] = {
     "page_state_busy": "the page state store is busy",
     "page_state_incompatible": "the page state store is incompatible",
     "index_missing": "the requested catalog index is missing",
+    "index_unavailable": "the requested catalog index is unavailable",
     "index_incompatible": "the requested catalog index is incompatible",
     "index_corrupt": "the requested catalog index cannot be read",
     "catalog_page_size_invalid": "the catalog page size is invalid",
@@ -139,8 +143,57 @@ _ERROR_MESSAGES: dict[str, str] = {
     "privacy_locator_rename_collision": "the privacy rename target already exists",
     "privacy_audit_rolled_back": "the privacy audit was rolled back",
     "privacy_audit_rollback_failed": "the privacy audit needs manual recovery",
+    "archive_already_purged": "the archive bundle was already purged",
+    "archive_not_restorable": "the archive bundle cannot be restored",
+    "duplicate_id": "the request contains a duplicate identifier",
+    "fact_not_found": "the requested fact was not found",
+    "fact_value_conflict": "the fact conflicts with existing evidence",
+    "immutable_bundle": "the archive bundle is immutable",
+    "index_stale": "the catalog index is stale and must be rebuilt",
+    "invalid_archive_attachment": "the archive attachment is invalid",
+    "invalid_archive_request": "the archive request is invalid",
+    "invalid_archive_target": "the archive target is invalid",
+    "invalid_bullet": "the bullet content is invalid",
+    "invalid_commit_manifest": "the pending commit record is invalid",
+    "invalid_embedding": "the vector embedding is invalid",
+    "invalid_entry": "the operation entry is invalid",
+    "invalid_fact": "the fact fields are invalid",
+    "invalid_operations": "the operation list is invalid",
+    "invalid_page_path": "the page path is invalid",
+    "invalid_path": "the path is invalid",
+    "invalid_raw_path": "the raw path is invalid",
+    "invalid_replaces_id": "the replacement identifier is invalid",
+    "invalid_request_id": "the request identifier is invalid",
+    "invalid_spec_encoding": "the project spec encoding is invalid",
+    "invalid_spec_mode": "the spec mode is invalid",
+    "invalid_spec_request": "the spec request is invalid",
+    "locked_field_violation": "a locked page field cannot be changed",
+    "model_missing": "the configured vector model is unavailable",
+    "plan_unknown_or_expired": "the plan is unknown, expired, or already used",
+    "purge_active_reference": "the archive bundle is still referenced",
+    "recovery_hash_conflict": "a file changed during commit recovery",
+    "recovery_pending": "commit recovery must finish before this operation",
+    "request_id_conflict": "the request identifier was used for a different operation",
+    "restore_target_conflict": "a restore target conflicts with existing content",
+    "section_not_unique": "the requested section is not unique",
+    "source_removal": "an existing fact or source cannot be removed by this operation",
+    "spec_script_too_large": "the shared spec script exceeds the size limit",
+    "spec_source_missing": "the project spec source was not found",
+    "staged_hash_conflict": "a staged commit file does not match the pending commit",
+    "target_already_exists": "the target already exists",
+    "vault_busy": "the vault is busy; retry the operation",
+    "conflicting_arguments": "the request contains conflicting arguments",
+    "invalid_offset": "the result offset is invalid",
+    "invalid_operation_fields": "the operation fields are invalid",
+    "unknown_arguments": "the request contains unknown arguments",
+    "unknown_tool": "the requested tool is not available",
 }
-_RETRYABLE_CODES = frozenset({"archive_state_unavailable", "index_unavailable", "query_timeout", "query_cancelled", "query_capacity_exhausted", "write_failed", "page_state_busy", "projection_repair_required", "plan_consume_pending", "catalog_cursor_stale", "content_hash_mismatch", "plan_discard_failed"})
+_RETRYABLE_CODES = frozenset({
+    "archive_state_unavailable", "index_unavailable", "query_timeout", "query_cancelled",
+    "query_capacity_exhausted", "write_failed", "page_state_busy", "projection_repair_required",
+    "plan_consume_pending", "catalog_cursor_stale", "content_hash_mismatch", "plan_discard_failed",
+    "vault_busy", "index_stale", "expected_hash_mismatch",
+})
 
 
 def new_correlation_id() -> str:
@@ -154,7 +207,7 @@ def _safe_code(value: object, fallback: str = "internal_error") -> str:
     return text if _SAFE_CODE.fullmatch(text) else fallback
 
 
-def _message_for(code: str, supplied: object | None = None) -> str:
+def _message_for(code: str) -> str:
     if code in _ERROR_MESSAGES:
         return _ERROR_MESSAGES[code]
     return _ERROR_MESSAGES["internal_error"]
@@ -198,7 +251,7 @@ class PublicError:
         code = _safe_code(payload.get("code"), fallback_code)
         correlation = payload.get("correlation_id")
         correlation_value = str(correlation) if isinstance(correlation, str) and correlation else new_correlation_id()
-        return cls(code, _message_for(code, payload.get("message", payload.get("error"))), bool(payload.get("retryable", code in _RETRYABLE_CODES)), correlation_value)
+        return cls(code, _message_for(code), code in _RETRYABLE_CODES, correlation_value)
 
 
 @dataclass(frozen=True)
@@ -230,20 +283,29 @@ class PublicResult:
         return dict(self.payload)
 
 
+def _safe_unknown_argument_message(message: str | None) -> bool:
+    if not message or not message.startswith("unknown arguments: ") or any(char in message for char in "\\/\r\n"):
+        return False
+    names = message.removeprefix("unknown arguments: ").split(", ")
+    return bool(names) and all(
+        name == "..." or _SAFE_ARGUMENT_NAME.fullmatch(name) and redact_sensitive_text(name) == name
+        for name in names
+    )
+
+
 def public_error(
     code: str,
     *,
     message: str | None = None,
-    retryable: bool | None = None,
     correlation: str | None = None,
 ) -> dict[str, object]:
     normalized = _safe_code(code)
     error = PublicError(
         normalized,
-        message
-        if message is not None and "\\" not in message and "\n" not in message and "\r" not in message
+        message if normalized == "validation_error" and message is not None
+        and _safe_unknown_argument_message(message)
         else _message_for(normalized),
-        _RETRYABLE_CODES.__contains__(normalized) if retryable is None else retryable,
+        normalized in _RETRYABLE_CODES,
         correlation or new_correlation_id(),
     )
     return error.to_payload()
