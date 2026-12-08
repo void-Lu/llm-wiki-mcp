@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+import ast
+from pathlib import Path
+
+import pytest
+
 from app.public_contracts import (
     PublicError,
     _ERROR_MESSAGES,
@@ -12,32 +17,82 @@ from app.public_contracts import (
 )
 
 
-ENGINE_ARCHIVE_CODES = {
-    "ambiguous_content", "archive_already_purged", "archive_ambiguous", "archive_hash_mismatch",
-    "archive_manifest_invalid", "archive_not_found",
-    "archive_not_restorable", "archive_payload_missing", "content_binary_body_unsupported",
-    "content_hash_mismatch",
-    "content_not_found", "duplicate_id", "expected_hash_mismatch", "fact_not_found",
-    "fact_value_conflict", "immutable_bundle", "index_incompatible", "index_missing",
-    "index_stale", "index_unavailable", "invalid_archive_attachment", "invalid_archive_request",
-    "invalid_archive_target", "invalid_bullet", "invalid_commit_manifest", "invalid_embedding",
-    "invalid_entry", "invalid_fact", "invalid_operation", "invalid_operations", "invalid_page_path",
-    "invalid_path", "invalid_raw_path", "invalid_replaces_id", "invalid_request_id", "invalid_scope",
-    "invalid_sources", "invalid_spec_encoding", "invalid_spec_mode", "invalid_spec_request",
-    "locked_field_violation", "model_missing", "path_escape", "plan_base_mismatch",
-    "plan_intent_drift", "plan_unknown_or_expired", "purge_active_reference", "query_cancelled",
-    "query_capacity_exhausted",
-    "query_timeout", "recovery_hash_conflict", "recovery_pending", "request_id_conflict",
-    "restore_target_conflict", "section_not_unique", "source_changed_during_read", "source_not_found",
-    "source_removal", "spec_script_too_large", "spec_source_missing", "staged_hash_conflict",
-    "target_already_exists", "vault_busy",
-    "conflicting_arguments", "invalid_offset", "invalid_operation_fields", "unknown_arguments", "unknown_tool",
-}
+_PUBLIC_ERRORS = {"EngineError", "ArchiveError", "LocatorError", "RuntimeConfigError", "VectorProviderError"}
 
 
-def test_engine_and_archive_error_codes_have_safe_canonical_contracts() -> None:
-    assert ENGINE_ARCHIVE_CODES <= _ERROR_MESSAGES.keys()
-    for code in ENGINE_ARCHIVE_CODES:
+def _known_engine_error_passthrough(node: ast.IfExp) -> bool:
+    test = node.test
+    return (
+        isinstance(test, ast.Call)
+        and isinstance(test.func, ast.Name) and test.func.id == "isinstance"
+        and len(test.args) == 2
+        and isinstance(test.args[0], ast.Name) and test.args[0].id == "cause"
+        and isinstance(test.args[1], ast.Name) and test.args[1].id == "EngineError"
+        and isinstance(node.body, ast.Attribute) and node.body.attr == "code"
+        and isinstance(node.body.value, ast.Name) and node.body.value.id == "cause"
+        and isinstance(node.orelse, ast.Constant) and isinstance(node.orelse.value, str)
+    )
+
+
+def _literal_codes(node: ast.expr) -> set[str]:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return {node.value}
+    if isinstance(node, ast.IfExp):
+        if _known_engine_error_passthrough(node):
+            return _literal_codes(node.orelse)
+        return _literal_codes(node.body) | _literal_codes(node.orelse)
+    raise AssertionError(f"unsupported non-literal error code: {ast.dump(node)}")
+
+
+def _runtime_config_default_code(src_root: Path) -> str:
+    source = src_root / "runtime" / "runtime_config.py"
+    tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
+    config_error = next(
+        node for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "RuntimeConfigError"
+    )
+    constructor = next(node for node in config_error.body if isinstance(node, ast.FunctionDef) and node.name == "__init__")
+    code_index = next(i for i, arg in enumerate(constructor.args.kwonlyargs) if arg.arg == "code")
+    default = constructor.args.kw_defaults[code_index]
+    assert isinstance(default, ast.Constant) and isinstance(default.value, str)
+    return default.value
+
+
+def _public_exception_codes() -> set[str]:
+    codes = set()
+    src_root = Path(__file__).parents[2] / "src"
+    runtime_default = _runtime_config_default_code(src_root)
+    codes.add(runtime_default)
+    for source in src_root.rglob("*.py"):
+        tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+                continue
+            if node.func.id == "public_error" and node.args:
+                code = node.args[0]
+                if isinstance(code, ast.Constant) and isinstance(code.value, str):
+                    codes.add(code.value)
+                elif (isinstance(code, ast.Call) and isinstance(code.func, ast.Name)
+                      and code.func.id == "getattr" and len(code.args) >= 3):
+                    codes.update(_literal_codes(code.args[2]))
+                continue
+            if node.func.id not in _PUBLIC_ERRORS:
+                continue
+            code_keyword = next((kw.value for kw in node.keywords if kw.arg == "code"), None)
+            if code_keyword is not None:
+                codes.update(_literal_codes(code_keyword))
+            elif node.func.id == "RuntimeConfigError":
+                codes.add(runtime_default)
+            else:
+                assert node.args, f"missing error code at {source}:{node.lineno}"
+                codes.update(_literal_codes(node.args[0]))
+    return codes
+
+
+def test_public_exception_codes_have_safe_canonical_contracts() -> None:
+    codes = _public_exception_codes()
+    assert codes <= _ERROR_MESSAGES.keys(), codes - _ERROR_MESSAGES.keys()
+    for code in codes:
         payload = public_error(code, message="C:/private/vault/secret.md", correlation="corr-fixed")
         assert payload["code"] == code
         assert payload["message"] == _ERROR_MESSAGES[code]
@@ -45,6 +100,13 @@ def test_engine_and_archive_error_codes_have_safe_canonical_contracts() -> None:
         assert payload["retryable"] is (code in _RETRYABLE_CODES)
         assert payload["correlation_id"] == "corr-fixed"
         assert "private" not in str(payload)
+
+
+def test_error_code_scan_rejects_dynamic_conditional_branch() -> None:
+    expression = ast.parse('"known" if enabled else dynamic_code', mode="eval").body
+
+    with pytest.raises(AssertionError, match="unsupported non-literal error code"):
+        _literal_codes(expression)
 
 
 def test_engine_error_retry_policy_marks_transient_state_and_hash_conflicts_retryable() -> None:

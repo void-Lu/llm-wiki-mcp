@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import quote
 
 from common.privacy import Privacy, io_path
 from common.privacy_policy import LocatorError, normalize_vault_relative, redact_storage_value
@@ -276,7 +277,8 @@ class IndexStore:
         if io_path(wal).exists() and not io_path(shm).exists():
             raise EngineError("index_unavailable")
         query = "?mode=ro" if io_path(wal).exists() else "?mode=ro&immutable=1"
-        conn = sqlite3.connect(path.as_uri() + query, uri=True, timeout=0)
+        uri_path = quote(os.fspath(io_path(path)), safe="")
+        conn = sqlite3.connect(f"file:{uri_path}{query}", uri=True, timeout=0)
         conn.row_factory = sqlite3.Row
         try:
             conn.execute("BEGIN")
@@ -384,7 +386,7 @@ class IndexStore:
             docs, bundles_rows = self._inputs(scope)
             path = self.path(scope)
             io_path(path.parent).mkdir(parents=True, exist_ok=True)
-            conn = sqlite3.connect(path, timeout=self.lock_timeout)
+            conn = sqlite3.connect(io_path(path), timeout=self.lock_timeout)
             try:
                 conn.execute("PRAGMA journal_mode=WAL")
                 conn.execute("PRAGMA foreign_keys=ON")

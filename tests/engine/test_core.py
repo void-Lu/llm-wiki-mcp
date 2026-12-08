@@ -386,9 +386,13 @@ def test_tree_fingerprint_handles_short_root_and_long_file_paths(tmp_path):
 
 
 def test_long_vault_path_file_primitives_and_archive_round_trip(tmp_path):
-    root = tmp_path / ("vault-" + "a" * max(30, 145 - len(str(tmp_path)))) / ("nested-" + "b" * 10)
-    root.mkdir(parents=True)
-    assert len(str(root)) >= 140
+    root_length = max(275, len(str(tmp_path)) + 60)
+    vault_length = max(30, root_length - len(str(tmp_path)) - 19 - len("vault-"))
+    root = tmp_path / ("vault-" + "a" * vault_length) / ("nested-" + "b" * 10)
+    io_path(root).mkdir(parents=True)
+    database = root / ".llm-wiki" / "active.sqlite3"
+    assert len(str(database)) >= 275
+    assert len(str(database.parent)) >= 260
     relative = "wiki/global/" + "c" * 86 + ".md"
     target = root / relative
     staged = stage(target, b"# Long Path\n", "a" * 32)
@@ -399,7 +403,10 @@ def test_long_vault_path_file_primitives_and_archive_round_trip(tmp_path):
     op = {"op": "upsert_page", "path": relative, "title": "Long Path", "slug": "unused",
           "content": "# Long Path\nBody."}
     store = Store(root)
-    assert store.execute([op])["status"] == "committed"
+    committed = store.execute([op])
+    assert committed["status"] == "committed"
+    assert committed["projection_state"] == "fresh"
+    assert store.index.status("active")["page_count"] == 1
     plan = store.execute([{"op": "archive", "paths": [relative], "reason": "manual"}])
     assert plan["status"] == "confirmation_required"
     assert store.execute(confirm_plan_id=plan["plan_id"])["status"] == "committed"
@@ -409,6 +416,7 @@ def test_long_vault_path_file_primitives_and_archive_round_trip(tmp_path):
     restore = store.execute([{"op": "restore", "archive_id": bundle.manifest.archive_id}])
     assert store.execute(confirm_plan_id=restore["plan_id"])["status"] == "committed"
     assert read(target) is not None
+    assert any(hit["path"] == relative for hit in SearchEngine(root).recall("long path")["hits"])
 
 
 def test_preflight_cas_and_drift(tmp_path):

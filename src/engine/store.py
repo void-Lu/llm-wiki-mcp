@@ -481,7 +481,7 @@ class Store:
         if record.get("conflict_details"):
             safe["conflict_details"] = record["conflict_details"]
         path = Privacy.path(self.root, f"{STATE}/ops.jsonl")
-        path.touch(exist_ok=True)
+        io_path(path).touch(exist_ok=True)
         with io_path(path).open("r+b") as handle:
             data = handle.read()
             if data and not data.endswith(b"\n"):
