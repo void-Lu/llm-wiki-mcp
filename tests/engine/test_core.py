@@ -15,6 +15,7 @@ import pytest
 from archive.archive_manifest import content_hash, write_manifest
 from archive.archive_models import ArchiveAttachment, ArchiveItem, ArchiveManifest
 from common.privacy import Privacy, io_path
+from common.privacy_policy import LocatorError
 from engine.archive import bundles
 from engine.files import EngineError, read, replace, scan, stage
 from engine.index import SCOPES, IndexStore, tree_fingerprint
@@ -91,12 +92,15 @@ def test_archive_attachment_restore_and_history(tmp_path):
 
 def test_existing_v1_archive_compatibility_and_corrupt_attachment(tmp_path):
     physical = tmp_path / "archives/bundles/2025/01/legacy-id"
-    page_paths = ("wiki/concepts/legacy.md", "wiki/concepts/legacy-related.md")
+    page_paths = (
+        "wiki/concepts/secret-key-samples/index.md",
+        "wiki/concepts/api-introduction/index.md",
+    )
     items = []
-    for relative in page_paths:
+    for relative, body in zip(page_paths, ("secret-key-samples", "api-introduction")):
         file = physical / relative
         file.parent.mkdir(parents=True, exist_ok=True)
-        file.write_bytes(b"# Existing legacy evidence\n")
+        file.write_bytes(f"# {body}\n\nPublic legacy evidence.\n".encode())
         items.append(ArchiveItem(relative, relative, content_hash(file), "knowledge"))
     attachment = physical / "attachments/legacy.txt"
     attachment.parent.mkdir()
@@ -109,19 +113,126 @@ def test_existing_v1_archive_compatibility_and_corrupt_attachment(tmp_path):
     raw = manifest_file.read_bytes().replace(b"reason: manual", b"reason: historical_cleanup")
     manifest_file.write_bytes(raw)
     store = Store(tmp_path)
-    store.index.rebuild()
+    store.index.rebuild("archive")
     assert store.index.status("archive")["bundle_count"] == 1
     assert store.index.status("archive")["page_count"] == 2
     with store.index.snapshot("archive") as conn:
         assert conn.execute("SELECT reason FROM archive_bundles").fetchone()[0] == "historical_cleanup"
-    assert SearchEngine(tmp_path).get(page_paths[0], scope="archive")["page_id"] is None
+    search = SearchEngine(tmp_path)
+    assert search.get(page_paths[0], scope="archive")["page_id"] is None
+    assert search.get(page_paths[1], scope="archive")["page_id"] is None
+    assert {hit["path"] for hit in search.recall("public legacy evidence", scope="archive")["hits"]} == set(page_paths)
+    assert {item["path"] for item in store.index.list_pages("archive")["items"]} == set(page_paths)
+    archive_bytes = {path.relative_to(physical).as_posix(): path.read_bytes() for path in physical.rglob("*") if path.is_file()}
     plan = store.execute([{"op": "restore", "archive_id": "legacy-id"}])
     assert store.execute(confirm_plan_id=plan["plan_id"])["projection_state"] == "fresh"
-    assert all((tmp_path / path).read_bytes() == b"# Existing legacy evidence\n" for path in page_paths)
+    assert (tmp_path / page_paths[0]).read_bytes().startswith(b"# secret-key-samples\n")
+    assert (tmp_path / page_paths[1]).read_bytes().startswith(b"# api-introduction\n")
+    assert {path.relative_to(physical).as_posix(): path.read_bytes() for path in physical.rglob("*") if path.is_file()} == archive_bytes
     assert manifest_file.read_bytes() == raw
     attachment.write_bytes(b"changed attachment")
     with pytest.raises(EngineError, match="archive_hash_mismatch"):
         store.index.rebuild("archive")
+
+
+def test_archive_rebuild_still_rejects_credential_locator(tmp_path):
+    physical = tmp_path / "archives/bundles/2025/01/secret-id"
+    relative = "wiki/concepts/secret-a1b2c3d4e5f6.md"
+    payload = physical / relative
+    payload.parent.mkdir(parents=True, exist_ok=True)
+    payload.write_bytes(b"# Historical page\n")
+    manifest = ArchiveManifest(
+        "secret-id", "secret-operation", "manual", "2025-01-01T00:00:00+00:00",
+        (ArchiveItem(relative, relative, content_hash(payload), "knowledge"),),
+    )
+    write_manifest(physical, manifest)
+
+    with pytest.raises(LocatorError) as sensitive:
+        Store(tmp_path).index.rebuild("archive")
+    assert sensitive.value.code == "sensitive_locator"
+
+
+def test_raw_index_ignores_external_source_url_and_preserves_file(tmp_path):
+    source = tmp_path / "raw" / "source.md"
+    source.parent.mkdir(parents=True)
+    source_url = "https://example.invalid/docs?token=sk-abcdefghijklmno"
+    token = "sk-abcdefghijklmno"
+    source.write_text(
+        f"---\ntitle: Raw Source\nsource: {source_url}\n---\n"
+        "# Raw Source\n\nQuasar sentinel content.\n",
+        encoding="utf-8",
+    )
+    original = source.read_bytes()
+
+    index = IndexStore(tmp_path)
+    index.rebuild("raw")
+
+    assert index.status("raw")["page_count"] == 1
+    assert source.read_bytes() == original
+    with index.snapshot("raw") as conn:
+        tables = [row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+        )]
+        indexed_text = "\n".join(
+            str(value) for table in tables for row in conn.execute(f'SELECT * FROM "{table}"') for value in row
+        )
+    assert source_url not in indexed_text
+    assert token not in indexed_text
+
+    search = SearchEngine(tmp_path)
+    get_result = search.get("raw/source.md", scope="raw")
+    recall_result = search.recall("quasar sentinel", scope="raw")
+    assert "Quasar sentinel" in get_result["text"]
+    assert recall_result["hits"]
+    assert source_url not in repr((get_result, recall_result))
+    assert token not in repr((get_result, recall_result))
+
+
+def test_archiving_raw_external_source_rebuilds_archive_without_changing_bundle(tmp_path):
+    source = tmp_path / "raw" / "source.md"
+    source.parent.mkdir(parents=True)
+    source.write_text(
+        "---\ntitle: Raw Source\nSource: https://example.invalid/docs\n---\n"
+        "# Raw Source\n\nArchivable body.\n",
+        encoding="utf-8",
+    )
+    store = Store(tmp_path)
+    plan = store.execute([{"op": "archive", "paths": ["raw/source.md"], "reason": "deprecated"}])
+    assert plan["status"] == "confirmation_required"
+
+    outcome = store.execute(confirm_plan_id=plan["plan_id"])
+    assert outcome["projection_state"] == "fresh"
+    assert store.recover()["status"] == "noop"
+    manifest_path, _ = next(bundles(tmp_path))
+    bundle_root = (tmp_path / manifest_path).parent
+    bundle_bytes = snapshot(bundle_root)
+
+    store.index.rebuild("archive")
+
+    assert store.index.status("archive")["bundle_count"] == 1
+    assert snapshot(bundle_root) == bundle_bytes
+
+
+@pytest.mark.parametrize(
+    ("scope", "directory", "source_value", "expected_code"),
+    [
+        ("raw", "raw", "C:/private/source.md", "absolute_path_forbidden"),
+        ("raw", "raw", "wiki/concepts/secret-a1b2c3d4e5f6.md", "sensitive_locator"),
+        ("active", "wiki", "https://example.invalid/docs", "path_escape"),
+    ],
+)
+def test_source_locator_validation_remains_strict_outside_raw_urls(tmp_path, scope, directory, source_value, expected_code):
+    page = tmp_path / directory / "source.md"
+    page.parent.mkdir(parents=True)
+    page.write_text(
+        f"---\ntitle: Source page\nsource: '{source_value}'\n---\n# Source page\nBody.\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(LocatorError) as error:
+        IndexStore(tmp_path).rebuild(scope)
+
+    assert error.value.code == expected_code
 
 
 def snapshot(root: Path) -> dict[str, bytes]:

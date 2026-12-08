@@ -470,7 +470,16 @@ def _insert(conn: sqlite3.Connection, scope: Scope, doc: Document, root: Path) -
     from engine.markdown import timestamp
 
     page = doc.page()
-    metadata = redact_storage_value(page.metadata)
+    metadata_values = page.metadata
+    is_raw_page = scope == "raw" or (scope == "archive" and doc.path.startswith("raw/"))
+    if is_raw_page:
+        # Raw citations are external URLs and the v2 index stores only Vault-relative locators.
+        metadata_values = {
+            key: value for key, value in metadata_values.items()
+            if not (str(key).casefold() == "source" and isinstance(value, str)
+                    and value.casefold().startswith(("http://", "https://")))
+        }
+    metadata = redact_storage_value(metadata_values)
     assert isinstance(metadata, dict)
     title = str(metadata.get("title") or next((s.title for s in page.sections if s.level == 1), Path(doc.path).stem))
     title = Privacy.redact_for_index(title).text

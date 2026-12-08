@@ -10,7 +10,13 @@ REDACTION_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"^(\s*Authorization\s*:\s*)[^\r\n]+", re.IGNORECASE | re.MULTILINE), r"\1[REDACTED_SECRET]"),
     (re.compile(r"^(\s*(?:Set-Cookie|Cookie)\s*:\s*).+$", re.IGNORECASE | re.MULTILINE), r"\1[REDACTED_SECRET]"),
     (re.compile(r"\b(session_?id)\s*=\s*[^\s,;]+", re.IGNORECASE), r"\1=[REDACTED_SECRET]"),
-    (re.compile(r"\b(?:sk|pk|api|token|secret)[-_][A-Za-z0-9_-]{10,}\b", re.IGNORECASE), "[REDACTED_SECRET]"),
+    (
+        re.compile(
+            r"\b(?i:api|token|secret)-(?=[A-Za-z0-9_-]*(?:[0-9_]|[a-z][A-Z]|[A-Z]{2,}[a-z]))[A-Za-z0-9_-]{10,}\b"
+        ),
+        "[REDACTED_SECRET]",
+    ),
+    (re.compile(r"\b(?:(?:sk|pk)[-_]|(?:api|token|secret)_)[A-Za-z0-9_-]{10,}\b", re.IGNORECASE), "[REDACTED_SECRET]"),
     (re.compile(r"(?i)(password|passwd|secret|token|api_key|apikey)\s*[:=]\s*[^\s,;]+"), r"\1=[REDACTED_SECRET]"),
 ]
 

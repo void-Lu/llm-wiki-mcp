@@ -45,6 +45,36 @@ def test_sensitive_or_absolute_locators_are_rejected_not_rewritten() -> None:
     assert absolute.value.code == "absolute_path_forbidden"
 
 
+def test_english_slug_locators_are_preserved_and_credentials_are_rejected() -> None:
+    slugs = (
+        "wiki/sources/secret-key-samples/index.md",
+        "wiki/sources/Secret-Key-Samples/index.md",
+        "wiki/sources/api-introduction/index.md",
+        "wiki/sources/api-records-catalog/index.md",
+        "wiki/sources/token-based-authentication-connect/index.md",
+        "wiki/sources/token-based-authentication-updates-developer-tools/index.md",
+        "wiki/sources/api-documentation/index.md",
+        "wiki/sources/secret-management-guide/index.md",
+    )
+    for path in slugs:
+        assert normalize_vault_relative(path) == path
+        assert project_public_result({"path": path})["path"] == path
+
+    credentials = (
+        "raw/sources/token-api_abc1234567890.md",
+        "wiki/global/sk-abcdefghijklmno.md",
+        "wiki/global/secret_abcdefghijk.md",
+        "wiki/global/secret-a1b2c3d4e5f6.md",
+        "wiki/global/token-AbCdEfGhIjKl.md",
+        "wiki/global/my-sk-abcdefghijklmno.md",
+        "wiki/global/prod-secret_abcdefghijk.md",
+    )
+    for path in credentials:
+        with pytest.raises(LocatorError) as sensitive:
+            normalize_vault_relative(path)
+        assert sensitive.value.code == "sensitive_locator"
+
+
 def test_vault_relative_rejects_colon_segments_even_without_sensitive_checks() -> None:
     with pytest.raises(LocatorError) as escaped:
         normalize_vault_relative("wiki/page:stream.md", check_sensitive=False)
