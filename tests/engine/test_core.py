@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+import app.server as server_module
 from archive.archive_manifest import content_hash, write_manifest
 from archive.archive_models import ArchiveAttachment, ArchiveItem, ArchiveManifest
 from common.privacy import Privacy, io_path
@@ -21,10 +22,10 @@ from engine.files import EngineError, read, replace, scan, stage
 from engine.index import SCOPES, IndexStore, tree_fingerprint
 from engine.markdown import parse, render
 from engine.search import SearchEngine
+import engine.search as search_module
 from engine.store import Store
-from retrieval.vector_provider import DeterministicFakeProvider
 from runtime.config import EngineConfig
-from runtime.runtime_config import EmbeddingSettings
+from app.server import _validate_ops
 
 PAGE = {"op": "upsert_page", "title": "Receiving Procedure",
         "content": "# Receiving Procedure\n\n## Checklist\n\nCheck the dispatch evidence."}
@@ -73,7 +74,8 @@ def test_archive_attachment_restore_and_history(tmp_path):
     archive_id = bundle.manifest.archive_id
     search = SearchEngine(tmp_path)
     assert search.get(PAGE_PATH, scope="archive", archive_id=archive_id)["page_id"] == "P-001"
-    assert search.recall("dispatch evidence", scope="archive")["hits"]
+    recalled = search.recall("dispatch evidence", scope="archive")
+    assert recalled.get("hits"), recalled
     restore = {"op": "restore", "archive_id": archive_id}
     plan = store.execute([restore])
     before = (tmp_path / manifest_path).read_bytes()
@@ -121,7 +123,8 @@ def test_existing_v1_archive_compatibility_and_corrupt_attachment(tmp_path):
     search = SearchEngine(tmp_path)
     assert search.get(page_paths[0], scope="archive")["page_id"] is None
     assert search.get(page_paths[1], scope="archive")["page_id"] is None
-    assert {hit["path"] for hit in search.recall("public legacy evidence", scope="archive")["hits"]} == set(page_paths)
+    recalled = search.recall("public legacy evidence", scope="archive")
+    assert {hit["path"] for hit in recalled.get("hits", [])} == set(page_paths), recalled
     assert {item["path"] for item in store.index.list_pages("archive")["items"]} == set(page_paths)
     archive_bytes = {path.relative_to(physical).as_posix(): path.read_bytes() for path in physical.rglob("*") if path.is_file()}
     plan = store.execute([{"op": "restore", "archive_id": "legacy-id"}])
@@ -183,7 +186,7 @@ def test_raw_index_ignores_external_source_url_and_preserves_file(tmp_path):
     get_result = search.get("raw/source.md", scope="raw")
     recall_result = search.recall("quasar sentinel", scope="raw")
     assert "Quasar sentinel" in get_result["text"]
-    assert recall_result["hits"]
+    assert recall_result.get("hits"), recall_result
     assert source_url not in repr((get_result, recall_result))
     assert token not in repr((get_result, recall_result))
 
@@ -247,7 +250,7 @@ def projection(index: IndexStore) -> dict:
             output[scope] = {
                 table: sorted([tuple(row) for row in conn.execute(f"SELECT * FROM {table}")], key=repr)
                 for table in ("pages", "facts", "passages", "passages_fts", "facts_fts",
-                              "archive_bundles", "graph_edges", "entity_aliases", "vectors")
+                              "archive_bundles", "graph_edges", "entity_aliases")
             }
     return output
 
@@ -573,7 +576,7 @@ def test_shared_specs_cleanup_and_scripts_excluded_from_search(tmp_path):
     assert store.execute(entry="wiki_spec", confirm_plan_id=plan["plan_id"])["projection_state"] == "fresh"
     assert not (shared / "legacy-flat.md").exists()
     assert (shared / "scripts/dispatch.md").read_bytes() == b"# Script only\n\nhidden sentinel\n"
-    assert SearchEngine(vault).recall("hidden sentinel")["hits"] == []
+    assert SearchEngine(vault).recall("hidden sentinel", raw_fallback=False)["hits"] == []
     assert SearchEngine(vault).recall("public checklist")["hits"]
 
 
@@ -687,13 +690,14 @@ store.execute(confirm_plan_id=plan['plan_id'])
     assert SearchEngine(tmp_path).get(PAGE_PATH, scope="archive")["page_id"] == "P-001"
 
 
-def test_search_raw_fallback_stale_deadline_and_vector(tmp_path):
+def test_search_raw_fallback_stale_deadline_and_zero_vector_multi_query(tmp_path):
     store = Store(tmp_path)
     store.execute([PAGE, {"op": "ingest_raw", "path": "raw/sources/file/receipt.txt",
                           "content": "citron specimen"}])
     search = SearchEngine(tmp_path)
     raw = search.recall("citron specimen", raw_fallback=True)
     assert raw["scope"] == "raw" and raw["hits"][0]["scope"] == "raw"
+    assert search.recall(["unrelated phrase", "receiving dispatch evidence"])["hits"][0]["path"] == PAGE_PATH
     assert search.recall("citron specimen", raw_fallback=True, deadline=time.monotonic())["code"] == "query_timeout"
     assert search.recall("citron specimen", raw_fallback=True, cancel=lambda: True)["code"] == "query_cancelled"
     path = tmp_path / PAGE_PATH
@@ -702,14 +706,252 @@ def test_search_raw_fallback_stale_deadline_and_vector(tmp_path):
     path.write_bytes(initial.replace(b"dispatch", b"shipment"))
     os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
     assert search.recall("citron specimen", raw_fallback=True)["code"] == "index_stale"
-    provider = DeterministicFakeProvider(dimensions=2, semantic_vectors={
-        "receiving procedure": [1.0, 0.0], "entry protocol": [1.0, 0.0],
-    })
-    settings = EmbeddingSettings(enabled=True)
-    IndexStore(tmp_path, embedding=settings, provider=provider).rebuild("active")
-    hybrid = SearchEngine(tmp_path, embedding=settings, provider=provider)
-    assert hybrid.recall("entry protocol")["hits"][0]["level"] == 2
-    assert search.recall("entry protocol")["hits"] == []
+
+
+@pytest.mark.parametrize("symbol", ["camelCaseMethod", "snake_case_method", "kebab-case-method", "N/search"])
+def test_exact_code_symbol_recall_early_returns_for_standalone_symbol(tmp_path, monkeypatch, symbol):
+    store = Store(tmp_path)
+    content = f"# Symbol Reference\n\nExample symbol: {symbol}."
+    store.execute([{"op": "upsert_page", "title": "Symbol Reference", "content": content}])
+    monkeypatch.setattr(search_module, "fts_query", lambda query: pytest.fail("L1 precise FTS must not run"))
+    monkeypatch.setattr(search_module, "relaxed_fts_query", lambda query: pytest.fail("L1 relaxed FTS must not run"))
+
+    result = SearchEngine(tmp_path, graph=False).recall(symbol)
+
+    assert result["hits"]
+    assert symbol in result["hits"][0]["text"]
+
+
+def test_cjk_mixed_code_fragment_uses_ordinary_recall(tmp_path):
+    store = Store(tmp_path)
+    store.execute([{
+        "op": "upsert_page", "title": "Symbol Reference",
+        "content": "# Symbol Reference\n\n调用 camelCaseMethod 更新记录。",
+    }])
+
+    result = SearchEngine(tmp_path, graph=False).recall("调用 camelCaseMethod")
+
+    assert result["hits"]
+    assert "调用 camelCaseMethod" in result["hits"][0]["text"]
+
+
+def test_hyphenated_prose_negative_returns_no_memory_found(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    store.execute([{
+        "op": "upsert_page", "title": "Read-only Mode",
+        "content": "# Read-only Mode\n\nThe client supports read-only mode.",
+    }])
+    search = SearchEngine(tmp_path, graph=False)
+    monkeypatch.setattr(server_module, "_engines", lambda vault: (search, store))
+
+    result = server_module.wiki_recall(query="read-only lint contradictions", raw_fallback=False)
+
+    assert result.structured_content["outcome"] == "NO_MEMORY_FOUND"
+
+
+def test_empty_exact_code_expression_skips_l0_fts(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    store.execute([{
+        "op": "upsert_page", "title": "Camel Case Reference",
+        "content": "# Camel Case Reference\n\nCall camelCase to update the record.",
+    }])
+    monkeypatch.setattr(search_module, "_exact_code_expression", lambda symbol: "")
+
+    result = SearchEngine(tmp_path, graph=False).recall("camelCase")
+
+    assert result["hits"]
+    assert result["hits"][0]["path"] == "wiki/global/camel-case-reference.md"
+
+
+def test_exact_fact_snake_case_and_exact_page_recall_keep_passage_text(tmp_path):
+    store = Store(tmp_path)
+    fact = {**FACT, "fact_key": "snake_case_status"}
+    store.execute([PAGE, fact])
+    search = SearchEngine(tmp_path)
+
+    exact_fact = search.recall("snake_case_status")
+    exact_page = search.recall("P-001")
+
+    assert exact_fact["hits"][0]["short_id"] == "M-001"
+    assert exact_page["hits"][0]["text"] == "# Receiving Procedure"
+
+
+def test_aliases_are_persisted_and_exactly_recalled(tmp_path):
+    store = Store(tmp_path)
+    store.execute([{**PAGE, "aliases": ["Receiving Dock"]}, {**FACT, "aliases": ["Dock Intake"]}])
+    search = SearchEngine(tmp_path)
+    assert search.recall("dock intake")["hits"][0]["path"] == PAGE_PATH
+    assert search.recall("receiving dock")["hits"][0]["path"] == PAGE_PATH
+    with search.index.snapshot("active") as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert conn.execute("SELECT alias_norm FROM entity_aliases WHERE alias_norm='dock intake'").fetchone()
+        assert [row[1] for row in conn.execute("PRAGMA table_info(passages_fts)")] == [
+            "archive_id", "page_path", "ordinal", "entity_aliases", "title_desc_key", "code_tokens", "cjk_tokens",
+        ]
+        assert "vectors" not in {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+
+
+@pytest.mark.parametrize("version", [0, 1, 2, 4, 5])
+def test_schema_non_v3_versions_rebuild_into_v3_without_legacy_vector_table(tmp_path, version):
+    store = Store(tmp_path)
+    store.execute([PAGE])
+    with sqlite3.connect(store.index.path("active")) as conn:
+        conn.execute(f"PRAGMA user_version={version}")
+        conn.execute("CREATE TABLE vectors(legacy TEXT)")
+    with pytest.raises(EngineError, match="index_incompatible"):
+        store.index.status("active")
+    store.index.rebuild("active", force=False)
+    with store.index.snapshot("active") as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name='vectors'").fetchone()
+    assert SearchEngine(tmp_path).recall("receiving dispatch evidence")["hits"]
+
+
+def test_schema_v3_rejects_missing_required_columns_and_rebuilds(tmp_path):
+    store = Store(tmp_path)
+    store.execute([PAGE])
+    with sqlite3.connect(store.index.path("active")) as conn:
+        conn.execute("ALTER TABLE pages DROP COLUMN distilled")
+        conn.execute("PRAGMA user_version=3")
+    with pytest.raises(EngineError, match="index_incompatible"):
+        store.index.status("active")
+    store.index.rebuild("active", force=False)
+    with store.index.snapshot("active") as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert "distilled" in {row[1] for row in conn.execute("PRAGMA table_info(pages)")}
+
+
+def test_incomplete_schema_v3_adds_epistemic_projection_columns_and_reprojects(tmp_path):
+    store = Store(tmp_path)
+    store.execute([PAGE])
+    with sqlite3.connect(store.index.path("active")) as conn:
+        conn.execute("ALTER TABLE pages DROP COLUMN description")
+        conn.execute("ALTER TABLE pages DROP COLUMN tier")
+        conn.execute("ALTER TABLE graph_edges DROP COLUMN rel_type")
+        conn.execute("PRAGMA user_version=3")
+    with pytest.raises(EngineError, match="index_incompatible"):
+        store.index.status("active")
+    store.index.rebuild("active", force=False)
+    with store.index.snapshot("active") as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert {row[1] for row in conn.execute("PRAGMA table_info(pages)")} >= {"description", "tier"}
+        assert "rel_type" in {row[1] for row in conn.execute("PRAGMA table_info(graph_edges)")}
+
+
+def test_frontmatter_write_refreshes_updated_and_list_projects_metadata(tmp_path):
+    store = Store(tmp_path)
+    content = "---\ndescription: Short summary\ntier: model\nstatus: active\n---\n# Phase Two\n\nOriginal material."
+    op = {"op": "upsert_page", "path": "wiki/global/phase-two.md", "title": "Phase Two", "content": content}
+    assert store.execute([op])["status"] == "committed"
+    path = tmp_path / "wiki/global/phase-two.md"
+    first = parse(path.read_text(encoding="utf-8")).metadata["updated"]
+    assert store.execute([op])["status"] == "noop"
+    assert parse(path.read_text(encoding="utf-8")).metadata["updated"] == first
+    changed = {**op, "content": content.replace("Original", "Updated")}
+    assert store.execute([changed])["status"] == "committed"
+    metadata = parse(path.read_text(encoding="utf-8")).metadata
+    assert metadata["updated"] != first
+    item = store.index.list_pages("active")["items"][0]
+    assert (item["description"], item["tier"], item["updated"], item["status"]) == (
+        "Short summary", "model", str(metadata["updated"]), "active",
+    )
+    assert SearchEngine(tmp_path).recall("Short summary")["hits"]
+    assert store.execute([{"op": "upsert_fact", "path": "wiki/global/phase-two.md", "entity": "phase",
+                          "fact_key": "release", "value": "phase two"}])["status"] == "committed"
+    assert parse(path.read_text(encoding="utf-8")).metadata["updated"] != metadata["updated"]
+    assert not (tmp_path / "wiki/_index.md").exists()
+    with pytest.raises(EngineError):
+        _validate_ops([{**op, "tier": "unknown"}])
+    with pytest.raises(EngineError):
+        _validate_ops([{**op, "content": "---\nstatus: accepted\n---\n# Legacy status"}])
+    with pytest.raises(EngineError):
+        _validate_ops([{**op, "frontmatter_patch": {"extends": "phase-two"}}])
+    with pytest.raises(EngineError):
+        _validate_ops([{**op, "frontmatter_patch": {"updated": "not-a-date"}}])
+
+
+def _write_phase2_page(root: Path, name: str, metadata: str, body: str) -> None:
+    path = root / "wiki/global" / f"{name}.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"---\n{metadata}\n---\n# {name.title()}\n\n{body}\n", encoding="utf-8")
+
+
+def test_active_recall_preserves_legacy_status_and_hides_retired_pages(tmp_path):
+    pages = {
+        "accepted": ("accepted", "Walnut calibration procedure."),
+        "resolved": ("resolved", "Cedar dispatch instructions."),
+        "superseded": ("superseded", "Quartz invoice workflow."),
+        "deprecated": ("deprecated", "Maple archival policy."),
+    }
+    for name, (status, body) in pages.items():
+        _write_phase2_page(tmp_path, name, f"status: {status}", body)
+    search = SearchEngine(tmp_path)
+    search.index.rebuild()
+    for name, (_, body) in list(pages.items())[:2]:
+        query = " ".join(body.rstrip(".").split())
+        result = search.recall(query, scope="active", raw_fallback=False)
+        assert any(hit["path"] == f"wiki/global/{name}.md" for hit in result["hits"])
+    for name, (_, body) in list(pages.items())[2:]:
+        query = " ".join(body.rstrip(".").split())
+        result = search.recall(query, scope="active", raw_fallback=False)
+        assert all(hit["path"] != f"wiki/global/{name}.md" for hit in result["hits"])
+
+
+def test_supersedes_suppresses_old_page_and_contradicts_returns_both_sides(tmp_path):
+    _write_phase2_page(tmp_path, "old", "id: P-101", "Obsolete quasar flux reading.")
+    _write_phase2_page(tmp_path, "replacement", "id: P-102\nsupersedes: ['wiki/global/old.md']", "Replacement record.")
+    _write_phase2_page(tmp_path, "claim-a", 'id: P-103\ncontradicts: ["[[claim-b]]"]', "Orchid turbine operates clockwise.")
+    _write_phase2_page(tmp_path, "claim-b", "id: P-104", "The counterclaim records a different direction.")
+    search = SearchEngine(tmp_path)
+    search.index.rebuild()
+    with search.index.snapshot("active") as conn:
+        assert conn.execute("SELECT rel_type FROM graph_edges WHERE kind='contradicts'").fetchone()[0] == "contradicts"
+    assert all(hit["path"] != "wiki/global/old.md" for hit in search.recall("obsolete quasar flux reading")["hits"])
+    hits = search.recall("orchid turbine operates clockwise", limit=5)["hits"]
+    by_path = {hit["path"]: hit for hit in hits}
+    assert set(by_path) == {"wiki/global/claim-a.md", "wiki/global/claim-b.md"}
+    assert by_path["wiki/global/claim-a.md"]["conflicts_with"] == ["P-104"]
+    assert by_path["wiki/global/claim-b.md"]["conflicts_with"] == ["P-103"]
+    assert all("[CONFLICT with" in hit["text"] for hit in hits)
+
+
+@pytest.mark.parametrize(("status", "suppresses"), [
+    ("accepted", True), ("resolved", True), ("superseded", False), ("deprecated", False),
+])
+def test_supersedes_source_honors_legacy_status_compatibility(tmp_path, status, suppresses):
+    _write_phase2_page(tmp_path, "old", "id: P-301", "Obsolete cobalt valve reading.")
+    _write_phase2_page(tmp_path, "source", f"id: P-302\nstatus: {status}\nsupersedes: [P-301]", "Current reference.")
+    search = SearchEngine(tmp_path)
+    search.index.rebuild()
+    hits = search.recall("obsolete cobalt valve reading", raw_fallback=False)["hits"]
+    old_page_returned = any(hit["path"] == "wiki/global/old.md" for hit in hits)
+    assert old_page_returned is (not suppresses)
+
+
+def test_extends_outweighs_plain_wikilink_and_tiers_pack_by_priority(tmp_path):
+    _write_phase2_page(tmp_path, "seed", "id: P-201\nextends: [P-202]", "Nebula calibration record is authoritative.\n\n[[ordinary]]")
+    _write_phase2_page(tmp_path, "extended", "id: P-202", "A continuation of the calibration record.")
+    _write_phase2_page(tmp_path, "ordinary", "id: P-203", "A related calibration record.")
+    for tier in ("fact", "observation", "model"):
+        _write_phase2_page(tmp_path, f"tier-{tier}", f"tier: {tier}", "Nebula calibration record evidence.")
+    search = SearchEngine(tmp_path)
+    search.index.rebuild()
+    expanded = search.recall("authoritative", limit=5, budget=8000)["hits"]
+    paths = [hit["path"] for hit in expanded]
+    assert "wiki/global/extended.md" in paths, paths
+    assert "wiki/global/ordinary.md" in paths, paths
+    assert paths.index("wiki/global/extended.md") < paths.index("wiki/global/ordinary.md"), expanded
+    packed = search.recall("nebula calibration record evidence", limit=10, budget=1800)["hits"]
+    tiers = [hit["tier"] for hit in packed]
+    assert tiers and tiers[0] == "model"
+    assert tiers == sorted(tiers, key={"model": 0, "observation": 1, "fact": 2}.get)
+    assert len(json.dumps({"hits": packed}, ensure_ascii=False).encode()) <= 1800
+
+
+def test_cjk_substring_recall_uses_bigram_channel(tmp_path):
+    store = Store(tmp_path)
+    store.execute([{"op": "upsert_page", "title": "中文指南", "content": "# 中文指南\n\n配置管理后台支持检索。"}])
+    assert SearchEngine(tmp_path).recall("管理后台")["hits"]
 
 
 def test_relation_recall_expands_indexed_inbound_and_shared_source(tmp_path):
@@ -751,14 +993,14 @@ def test_runtime_config_isolated(tmp_path, monkeypatch):
     config.write_text(yaml.safe_dump({
         "schema_version": 1, "default_vault": "fixture",
         "vaults": {"fixture": {"root": str(tmp_path / "fixture"), "retrieval": {
-            "execution": {"max_concurrency": 2}, "ranking": {"rrf_weights": {"vector": 0.25}},
+            "execution": {"max_concurrency": 2}, "ranking": {"rrf_weights": {"title": 0.25}},
         }}},
     }), encoding="utf-8")
     monkeypatch.setenv("LLM_WIKI_RRF_WEIGHTS", "fts=1.8")
     selected = EngineConfig.load("fixture", config, timeout_seconds=3.0)
     assert selected.vault.root == tmp_path / "fixture"
     assert selected.max_concurrency == 2 and selected.timeout_seconds == 3.0
-    assert selected.rrf_weights.vector == 0.25 and selected.rrf_weights.fts == 1.8
+    assert selected.rrf_weights.title == 0.25 and selected.rrf_weights.fts == 1.8
     assert not (tmp_path / "fixture").exists()
 
 

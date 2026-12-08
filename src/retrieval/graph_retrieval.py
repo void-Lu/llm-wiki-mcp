@@ -22,7 +22,7 @@ from retrieval.graph_edges import WIKILINK, PageLink, extract_page_links, frontm
 # explicit, validated origin declaration and counts like a body wikilink;
 # ``related_objects`` is a looser association.  ``applies_to`` holds
 # applicability labels rather than page targets and is not scored.
-TYPED_RELATION_WEIGHTS = {"derived_from": 3.0, "related_objects": 2.0}
+TYPED_RELATION_WEIGHTS = {"derived_from": 3.0, "extends": 4.5, "related_objects": 2.0}
 _GRAPH_SCORE_RATIO_CAP = 0.15
 _PURE_GRAPH_SCORE_CAP = 0.75
 # Raw evidence at which a graph-only page reaches half of the pure-graph cap.
@@ -43,7 +43,6 @@ _SCORE_PRECISION = 12
 class RankBreakdown:
     graph_reasons: list[dict[str, Any]] = field(default_factory=list)
     lexical_rank: int | None = None
-    vector_rank: int | None = None
     rrf_contribution: float = 0.0
 
 
@@ -62,7 +61,6 @@ class QueryCandidate:
     frontmatter: dict[str, Any] = field(default_factory=dict)
     source_kind: str = "wiki"
     keyword_score: float = 0.0
-    vector_score: float = 0.0
     fusion_score: float = 0.0
     graph_score: float = 0.0
     graph_evidence: float = 0.0
@@ -82,6 +80,8 @@ class Graph:
     # Symmetric typed frontmatter relations: page -> related page -> kinds.
     typed: dict[str, dict[str, set[str]]] = field(default_factory=dict)
     source_pages: dict[str, set[str]] = field(default_factory=dict)
+    supersedes: dict[str, set[str]] = field(default_factory=dict)
+    contradicts: dict[str, set[str]] = field(default_factory=dict)
 
     def adjacent(self, rel: str) -> set[str]:
         """Pages one hop away through a wikilink or a typed relation."""
@@ -118,6 +118,8 @@ def build_graph(
 
     neighbors: dict[str, set[str]] = {rel: set() for rel in by_rel}
     typed: dict[str, dict[str, set[str]]] = {}
+    supersedes: dict[str, set[str]] = {}
+    contradicts: dict[str, set[str]] = {}
     sources: dict[str, set[str]] = {}
     types: dict[str, str] = {}
     for rel, candidate in by_rel.items():
@@ -133,6 +135,13 @@ def build_graph(
                 if target:
                     neighbors[rel].add(target)
                     neighbors.setdefault(target, set()).add(rel)
+            elif link.kind in {"supersedes", "contradicts"}:
+                target = resolve_wikilink(link, by_rel, by_stem)
+                if target and target != rel:
+                    relation = supersedes if link.kind == "supersedes" else contradicts
+                    relation.setdefault(rel, set()).add(target)
+                    if link.kind == "contradicts":
+                        relation.setdefault(target, set()).add(rel)
             elif link.kind in TYPED_RELATION_WEIGHTS:
                 target = resolve_wikilink(link, by_rel, by_stem)
                 if target and target != rel:
@@ -143,7 +152,8 @@ def build_graph(
         for rel, references in sources.items():
             for source in references:
                 source_pages.setdefault(source, set()).add(rel)
-    return Graph(neighbors=neighbors, sources=sources, types=types, typed=typed, source_pages=source_pages)
+    return Graph(neighbors=neighbors, sources=sources, types=types, typed=typed, source_pages=source_pages,
+                 supersedes=supersedes, contradicts=contradicts)
 
 
 def apply_graph_expansion(
@@ -159,7 +169,7 @@ def apply_graph_expansion(
 
     Graph-only pages score ``pure_seed_ratio`` x the best contributing seed's
     relevance x E/(E+3); ``pure_seed_ratio=None`` keeps the fixed 0.75 ceiling.
-    Pages with their own lexical/vector signal keep the 15% boost cap.
+    Pages with their own lexical signal keep the 15% boost cap.
     """
 
     candidates_by_rel = {candidate.rel: candidate for candidate in all_candidates}
@@ -268,11 +278,11 @@ def relationship_score_for(left: str, right: str, graph: Graph) -> float:
 
 
 def _has_relevance_signal(candidate: QueryCandidate) -> bool:
-    return max(candidate.fusion_score, candidate.keyword_score, candidate.vector_score) > 0
+    return max(candidate.fusion_score, candidate.keyword_score) > 0
 
 
 def _relevance_base(candidate: QueryCandidate) -> float:
-    return max(candidate.fusion_score, candidate.keyword_score, candidate.vector_score)
+    return max(candidate.fusion_score, candidate.keyword_score)
 
 
 def _relative_graph_score(evidence: float, cap: float) -> float:
@@ -288,12 +298,8 @@ def _pure_graph_score(evidence: float) -> float:
 
 
 def _graph_score_cap(candidate: QueryCandidate) -> float:
-    # Use the strongest relevance signal as the graph cap base. In lexical
-    # mode fusion_score equals keyword_score; in hybrid mode fusion_score
-    # is keyword_score + scaled_rrf. Considering keyword_score and
-    # vector_score explicitly keeps graph expansion proportional even when
-    # the fusion_score has been reduced by rank-fusion scaling.
-    base = max(candidate.fusion_score, candidate.keyword_score, candidate.vector_score)
+    # Keep graph expansion proportional when rank fusion reduces the score.
+    base = max(candidate.fusion_score, candidate.keyword_score)
     if base > 0:
         return _stable_score(base * _GRAPH_SCORE_RATIO_CAP)
     return _PURE_GRAPH_SCORE_CAP

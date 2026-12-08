@@ -59,6 +59,29 @@ def test_dataset_filter_owner_rejects_conflicting_aliases() -> None:
         normalize_evaluation_filter_contract({"type": "concept", "filter_type": "entity"}, "conflict")
 
 
+def test_dataset_case_accepts_one_to_three_query_variants() -> None:
+    case = parse_evaluation_case(
+        {
+            "schema_version": 1,
+            "id": "multilingual",
+            "query": ["Orchid turbine", "兰花涡轮", "rotor direction"],
+            "relevant": [{"path": "wiki/concepts/turbine.md", "grade": 3}],
+            "answerable": True,
+            "language": "mixed",
+        },
+        1,
+    )
+    assert case.query == ("Orchid turbine", "兰花涡轮", "rotor direction")
+
+    for invalid in ([], ["one", "two", "three", "four"], ["one", " "]):
+        with pytest.raises(RetrievalEvalError, match="query must be"):
+            parse_evaluation_case({
+                "schema_version": 1, "id": "invalid", "query": invalid,
+                "relevant": [{"path": "wiki/concepts/turbine.md", "grade": 3}],
+                "answerable": True, "language": "en",
+            }, 1)
+
+
 def test_dataset_schema_parser_rejects_invalid_answerability_and_grade() -> None:
     base = {
         "schema_version": 1,

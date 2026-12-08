@@ -6,7 +6,6 @@ import json
 import os
 import sqlite3
 from collections.abc import Sequence
-from importlib.util import find_spec
 from pathlib import Path
 from typing import Any, cast
 from uuid import uuid4
@@ -17,11 +16,13 @@ from app.public_contracts import public_error
 from archive.archive_models import ArchiveError
 from common.privacy import Privacy
 from engine.archive import bundles
+from engine.bulk import bulk_import_distill_commit, bulk_import_distill_prepare, bulk_import_index_first
 from engine.files import EngineError, PENDING, replace, stage, vault_lock
 from engine.index import SCOPES, IndexStore, Scope
+from engine.lint import lint_vault
 from engine.store import Store
 from runtime.config import EngineConfig
-from runtime.platform_paths import default_vault_root, global_config_path, persist_user_env_var, read_user_env_var
+from runtime.platform_paths import default_vault_root, persist_user_env_var, read_user_env_var
 from runtime.runtime_config import (
     VAULT_ROOT_ENV, ConfigRegistry, RuntimeConfigError, rename_global_config_vault, write_global_config,
 )
@@ -44,6 +45,9 @@ def _parser() -> argparse.ArgumentParser:
     init.add_argument("--no-set-env", action="store_true")
     _vault_option(commands.add_parser("status", help="Read index status"))
     _vault_option(commands.add_parser("recover", help="Resume the pending commit"))
+    lint = commands.add_parser("lint", help="Run read-only Vault health checks")
+    lint.add_argument("--contradictions", action="store_true")
+    _vault_option(lint)
 
     config = commands.add_parser("config").add_subparsers(dest="action", required=True)
     config.add_parser("show").add_argument("--vault")
@@ -53,22 +57,12 @@ def _parser() -> argparse.ArgumentParser:
     rename.add_argument("--to", required=True)
     rename.add_argument("--keep-dir", action="store_true")
     rename.add_argument("--no-set-env", action="store_true")
-    retrieval = config.add_parser("set-retrieval")
-    retrieval.add_argument("--vault", required=True)
-    retrieval.add_argument("--model-path", required=True)
-    retrieval.add_argument("--device", default="cpu")
-    retrieval.add_argument("--batch-size", type=int, default=16)
-    retrieval.add_argument("--max-sequence-length", type=int, default=256)
-    retrieval.add_argument("--candidate-limit", type=int, default=50)
-    retrieval.add_argument("--rrf-k", type=int, default=60)
-    retrieval.add_argument("--min-vector-score", type=float, default=0.5)
-
-    for name in ("index", "vector"):
+    for name in ("index",):
         actions = commands.add_parser(name).add_subparsers(dest="action", required=True)
         for action in ("build", "update", "status"):
             operation = actions.add_parser(action)
             _vault_option(operation)
-            operation.add_argument("--scope", choices=(*SCOPES, "all"), default="all" if name == "index" else "active")
+            operation.add_argument("--scope", choices=(*SCOPES, "all"), default="all")
 
     archive = commands.add_parser("archive").add_subparsers(dest="action", required=True)
     verify = archive.add_parser("verify")
@@ -90,6 +84,13 @@ def _parser() -> argparse.ArgumentParser:
     evaluation.add_argument("--baseline-pythonpath", type=Path, help="Source directory of an isolated v1 checkout")
     evaluation.add_argument("--baseline-root", type=Path, help="Separately indexed copy of the same corpus")
     evaluation.add_argument("--write-samples", type=int, default=0, help="Measure synthetic writes in disposable Vaults")
+    bulk = commands.add_parser("bulk-import", help="Index raw Markdown or prepare/commit offline distillation")
+    bulk.add_argument("source", type=Path)
+    bulk.add_argument("--mode", choices=("index-first", "distill-prepare", "distill-commit"), required=True)
+    bulk.add_argument("--project")
+    bulk.add_argument("--no-copy", action="store_true")
+    bulk.add_argument("--job-id")
+    _vault_option(bulk)
     return parser
 
 
@@ -144,14 +145,7 @@ def _config(args: argparse.Namespace) -> dict[str, Any]:
     vault = registry.resolve_vault(args.vault)
     if args.action == "show":
         return {"ok": True, "config": registry.public_status(vault)}
-    embedding = {key: getattr(args, key) for key in (
-        "model_path", "device", "batch_size", "max_sequence_length", "candidate_limit", "rrf_k", "min_vector_score",
-    )}
-    write_global_config(
-        global_config_path(), vault_name=vault.name, vault_root=vault.root, make_default=False,
-        retrieval={"embedding": {"enabled": True, "provider": "local_bge_m3", **embedding}},
-    )
-    return {"ok": True, "vault": vault.name, "restart_required": True}
+    raise EngineError("invalid_operation")
 
 
 def _absolute(path: Path) -> Path:
@@ -161,14 +155,11 @@ def _absolute(path: Path) -> Path:
     return path.resolve()
 
 
-def _status(index: IndexStore, scopes: tuple[Scope, ...], *, vector: bool = False) -> dict[str, Any]:
+def _status(index: IndexStore, scopes: tuple[Scope, ...]) -> dict[str, Any]:
     statuses = {}
     for scope in scopes:
         try:
             status = index.status(scope)
-            if vector:
-                with index.snapshot(scope) as conn:
-                    status["vector_count"] = conn.execute("SELECT count(*) FROM vectors").fetchone()[0]
             statuses[scope] = {"ok": True, **status}
         except EngineError as exc:
             statuses[scope] = {"ok": False, "code": exc.code}
@@ -184,22 +175,28 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
     root = config.vault.root if config else _absolute(args.root)
     if not root.is_dir():
         raise EngineError("missing_vault_root")
-    embedding = config.vault.settings.retrieval.embedding if config else None
-    index = IndexStore(root, embedding=embedding)
+    if args.command == "bulk-import":
+        if args.mode == "index-first":
+            return bulk_import_index_first(args.source, root, args.project, not args.no_copy)
+        if not args.job_id:
+            raise EngineError("invalid_import_job")
+        if args.no_copy:
+            raise EngineError("invalid_command")
+        if args.mode == "distill-prepare":
+            return bulk_import_distill_prepare(args.source, root, job_id=args.job_id)
+        return bulk_import_distill_commit(root, job_id=args.job_id)
+    index = IndexStore(root)
     if args.command == "status":
         return _status(index, SCOPES)
     if args.command == "recover":
-        return Store(root, embedding=embedding).recover()
-    if args.command in {"index", "vector"}:
-        vector = args.command == "vector"
-        if vector and find_spec("sentence_transformers") is None:
-            raise EngineError("vector_extra_missing")
-        if vector and (embedding is None or not embedding.enabled):
-            raise EngineError("vector_disabled")
+        return Store(root).recover()
+    if args.command == "lint":
+        return lint_vault(root, contradictions=args.contradictions)
+    if args.command == "index":
         scopes = SCOPES if args.scope == "all" else (cast(Scope, args.scope),)
         if args.action != "status":
             index.rebuild(*scopes, force=args.action == "build")
-        return _status(index, scopes, vector=vector)
+        return _status(index, scopes)
     if args.command == "archive":
         if args.action == "verify":
             index._check_pending("archive")
@@ -211,7 +208,7 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
             return {"ok": True, "bundle_count": len(verified), "archive_ids": verified}
         if not args.authorize:
             raise EngineError("purge_not_authorized")
-        return Store(root, embedding=embedding).execute(
+        return Store(root).execute(
             [{"op": "purge", "archive_id": args.archive_id}], entry="archive_purge",
         )
     from eval.bench import run

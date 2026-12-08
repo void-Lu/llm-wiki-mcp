@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Any
 
 import yaml
@@ -33,9 +33,36 @@ class Fact:
         return self.status == "active" and (not until or timestamp(until) > now)
 
 
-def timestamp(value: str) -> datetime:
+def timestamp(value: str | date) -> datetime:
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=UTC) if value.tzinfo is None else value
+    if isinstance(value, date):
+        return datetime(value.year, value.month, value.day, tzinfo=UTC)
+    if not isinstance(value, str):
+        raise ValueError("invalid_timestamp")
     parsed = datetime.fromisoformat(value)
     return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed
+
+
+def _validate_metadata(metadata: dict[str, Any]) -> None:
+    if "description" in metadata and not isinstance(metadata["description"], str):
+        raise ValueError("invalid_frontmatter")
+    if "updated" in metadata or "updated_at" in metadata:
+        timestamp(metadata["updated"] if "updated" in metadata else metadata["updated_at"])
+    status = metadata.get("status", "active")
+    # Existing project pages use workflow statuses such as accepted/resolved.
+    if not isinstance(status, str):
+        raise ValueError("invalid_frontmatter")
+    if "superseded_by" in metadata and (not isinstance(metadata["superseded_by"], str)
+                                         or not metadata["superseded_by"].strip()):
+        raise ValueError("invalid_frontmatter")
+    tier = metadata.get("tier", "fact")
+    if not isinstance(tier, str) or tier not in {"model", "observation", "fact"}:
+        raise ValueError("invalid_frontmatter")
+    for key in ("supersedes", "contradicts", "extends"):
+        value = metadata.get(key, [])
+        if not isinstance(value, (list, tuple)) or any(not isinstance(item, str) or not item.strip() for item in value):
+            raise ValueError("invalid_frontmatter")
 
 
 @dataclass(frozen=True)
@@ -137,6 +164,7 @@ def parse(text: str) -> Page:
             if not isinstance(decoded, dict) or any(not isinstance(key, str) for key in decoded):
                 raise ValueError("invalid_frontmatter")
             metadata = decoded
+            _validate_metadata(metadata)
         body = body[frontmatter.end():]
     headings = sections(body)
     structure = structural_text(body)

@@ -22,7 +22,6 @@ from engine.index import SCOPES, IndexStore, Scope, documents, is_shared_script
 from engine.markdown import parse, render
 from engine.mutations import Batch, fact_key, prepare, source_list
 from engine.specs import plan_specs
-from runtime.runtime_config import EmbeddingSettings
 
 PLAN_TTL = 900
 REQUEST_TTL = 86_400
@@ -78,12 +77,11 @@ def _ignore_fault(_: str) -> None:
 class Store:
     def __init__(
         self, root: str | Path, *, lock_timeout: float = 2.0, fault: Callable[[str], None] | None = None,
-        embedding: EmbeddingSettings | None = None,
     ) -> None:
         self.root = Path(root).resolve()
         self.lock_timeout = lock_timeout
         self.fault = fault or _ignore_fault
-        self.index = IndexStore(self.root, lock_timeout=lock_timeout, embedding=embedding)
+        self.index = IndexStore(self.root, lock_timeout=lock_timeout)
         self._plans: dict[str, Plan] = {}
 
     def execute(

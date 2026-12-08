@@ -1,6 +1,8 @@
-# LLM Wiki MCP 2.0.0
+# LLM Wiki MCP 2.1.0
 
-本地 MCP 知识库服务，以 Markdown 文件为事实源，用 `.llm-wiki/active.sqlite3`、`.llm-wiki/raw.sqlite3` 和 `.llm-wiki/archive.sqlite3` 三个 SQLite 投影库支持活动知识、Raw 来源与归档检索。默认仅使用本地词法与图检索；可选向量检索只加载本地模型，不会自动下载模型或发送 Vault 内容。
+本地 MCP 知识库服务，以 Markdown 文件为事实源，用 `.llm-wiki/active.sqlite3`、`.llm-wiki/raw.sqlite3` 和 `.llm-wiki/archive.sqlite3` 三个 SQLite 投影库支持活动知识、Raw 来源与归档检索。检索使用本地词法与图索引，无模型依赖。
+
+升级到 2.1 前，请从全局 `config.yaml` 删除 `retrieval.embedding` 和 `retrieval.ranking.rrf_weights.vector`。含旧字段的配置会按未知字段拒绝；索引使用 `PRAGMA user_version=3`，重建时从 Markdown 文件生成投影。2.1 移除全部向量/ML 依赖和配置，并新增只读离线 `lint`；批量 Markdown 导入使用 `bulk-import`。
 
 2.0.0 是破坏性升级：MCP 默认面收敛为五个工具，旧写入/查询/生命周期工具需迁移到 `wiki_upsert`、`wiki_recall` 与 `wiki_spec`。v2 不迁移或删除 Vault 中的旧 Markdown 路径；旧页面可读，更新时保留原路径。
 
@@ -11,19 +13,21 @@ uv sync --extra dev
 uv run llm-wiki-mcp-server
 ```
 
-可选向量依赖：`uv sync --extra dev --extra vector`。五宿主自包含插件、预热、验证和升级步骤见[插件安装说明](docs/wiki-plugin-installation.md)。
+五宿主自包含插件、预热、验证和升级步骤见[插件安装说明](docs/wiki-plugin-installation.md)。
 
 ## MCP 工具
 
 | 工具 | 用途 |
 | --- | --- |
-| `wiki_recall` | 有界检索、过滤、拒答与可定位命中；仅健康活动库零命中时可显式回退到 Raw。 |
+| `wiki_recall` | 有界检索、过滤、拒答与可定位命中；`raw_fallback` 默认 `auto`。 |
 | `wiki_get` | 按 Vault 相对路径或持久页面 ID 精确读取，并支持绑定内容 hash 的 UTF-8 续读。 |
 | `wiki_upsert` | 统一创建、更新、摄入、归档、恢复等变更；CAS、幂等和硬冲突检查由服务端执行。 |
 | `wiki_list` | 按 active、raw、archive 物理范围列举并分页；`include_status=true` 查看现有索引状态。 |
 | `wiki_spec` | 预览、应用或丢弃项目规范镜像和共享规范变更。 |
 
 正常无冲突变更可在一次 `wiki_upsert` 调用内提交。硬冲突、来源移除、受保护字段变更、破坏性缩减或重复页风险会阻断写入；需要确认的操作先返回计划，再用 `confirm_plan_id` 确认。MCP Server 不调用 LLM。工具 schema 与冲突细节见 [后端规范](.trellis/spec/backend/index.md) 和 [ADR-0019](docs/adr/0019-v2-engine-and-mcp-contract.md)。
+
+`wiki_recall` 的 `raw_fallback` 默认值为 `auto`；调用方可显式传 `false` 禁用 Raw 回退，或传 `true` 请求回退。
 
 ### v1 工具迁移
 
@@ -57,13 +61,16 @@ llm-wiki-mcp init --vault <name> --root <absolute-path> [--default]
 llm-wiki-mcp status [--vault <name> | --root <absolute-path>]
 llm-wiki-mcp recover [--vault <name> | --root <absolute-path>]
 llm-wiki-mcp index build|update|status [--scope active|raw|archive|all]
-llm-wiki-mcp vector build|update|status [--scope active|raw|archive]
+llm-wiki-mcp bulk-import <dir> --mode index-first [--project <slug>] [--no-copy]
+llm-wiki-mcp lint [--contradictions] [--vault <name> | --root <absolute-path>]
 llm-wiki-mcp eval --root <copy> --dataset <cases.jsonl> --manifest <manifest.json> [--output-dir <reports>]
 llm-wiki-mcp archive verify|purge ...
-llm-wiki-mcp config show|validate|rename-vault|set-retrieval ...
+llm-wiki-mcp config show|validate|rename-vault
 ```
 
 `eval` 只读已构建索引并输出 Recall、MRR、nDCG、过滤准确率、误命中和 P95；比较基线须保证相同语料、数据集版本与图配置。仓库 fixture 只用于验证运行链路，不代表真实 reviewed 语料质量。真实语料对比当前标记为 **unproven**。
+
+`lint` 直接只读扫描 Markdown，报告事实冲突、未解决矛盾边、近重复页、断裂 wikilink 与悬空替代；`--contradictions` 只输出事实冲突和矛盾边。五段 SimHash 桶无漏检地召回 Hamming 距离不超过 4 的候选，再精确筛选。
 
 ## Vault 布局与切换/回滚
 

@@ -113,12 +113,22 @@ async def _call(session: ClientSession, tool: str, args: dict[str, Any]) -> tupl
 def _arguments(case: RetrievalEvalCase, legacy: bool) -> tuple[str, dict[str, Any]]:
     filters = dict(normalize_evaluation_filter_contract(case.filters).query)
     project = filters.pop("project", None)
+    query = list(case.query) if isinstance(case.query, tuple) else case.query
     if legacy:
-        return "wiki_query", {"question": case.query, "scope": case.scope, "top_k": DEFAULT_LIMIT,
+        question = " ".join(query) if isinstance(query, list) else query
+        return "wiki_query", {"question": question, "scope": case.scope, "top_k": DEFAULT_LIMIT,
                               "filters": filters, **({"project": project} if project else {})}
     scope = case.scope if case.scope in {"raw", "archive"} else "active"
-    return "wiki_recall", {"query": case.query, "scope": scope, "limit": DEFAULT_LIMIT,
+    return "wiki_recall", {"query": query, "scope": scope, "limit": DEFAULT_LIMIT,
                            "budget": DEFAULT_BUDGET, **filters, **({"project": project} if project else {})}
+
+
+def _superseded_paths(root: Path) -> set[str]:
+    return {
+        file.relative_to(root).as_posix()
+        for file in scan(root, "wiki", "*.md")
+        if parse(file.read_text(encoding="utf-8")).metadata.get("status") == "superseded"
+    }
 
 
 def _filters_ok(root: Path, case: RetrievalEvalCase, hits: Sequence[dict[str, Any]]) -> bool:
@@ -173,6 +183,13 @@ def _stats(rows: list[dict[str, Any]]) -> dict[str, Any]:
         },
         "filter_accuracy": _mean([row["filters_ok"] for row in rows]),
         "false_positive_rate": _mean([bool(row["ranked_paths"]) for row in negatives]),
+        "superseded_false_recall_rate": (
+            sum(row["superseded_hits"] for row in rows) / sum(row["retrieved_count"] for row in rows)
+            if sum(row["retrieved_count"] for row in rows) else 0.0
+        ),
+        "contradicts_paired_rate": _mean([row["contradicts_paired"] for row in rows
+                                            if row["contradicts_paired"] is not None]),
+        "tier_order_ok": _mean([row["tier_order_ok"] for row in rows if row["tier_order_ok"] is not None]),
         "false_stop_rate": _mean([row["abstained"] for row in answered]),
         "abstention_rate": _mean([row["abstained"] for row in rows]),
         "execution_errors": sum(not row["ok"] for row in rows),
@@ -185,6 +202,7 @@ async def _measure(
 ) -> dict[str, Any]:
     before = _tree(root)
     corp = _corpus(root)
+    superseded_paths = _superseded_paths(root)
     for case in dataset.cases:
         for item in case.relevant:
             if item.path not in corp and case.scope != "archive":
@@ -219,6 +237,18 @@ async def _measure(
                     "id": case.id, "tags": case.tags, "scope": case.scope, "answerable": case.answerable,
                     "code": payload.get("code"), "ok": bool(ok), "ranked_paths": paths,
                     "abstained": bool(ok and not hits), "filters_ok": _filters_ok(root, case, hits),
+                    "retrieved_count": len(paths),
+                    "superseded_hits": sum(path in superseded_paths for path in paths),
+                    "contradicts_paired": (
+                        float(len(case.relevant) >= 2 and all(item.path in paths for item in case.relevant))
+                        if "contradicts-paired" in case.tags else None
+                    ),
+                    "tier_order_ok": (
+                        float([next((item.grade for item in case.relevant if item.path == path), 0) for path in paths
+                               if path in {item.path for item in case.relevant}]
+                              == sorted((item.grade for item in case.relevant), reverse=True))
+                        if "tier-order" in case.tags else None
+                    ),
                     "ranking": {str(k): calculate_ranking_metrics(paths, case.relevant, top_k=k) for k in K_VALUES},
                     "latency_ms": [elapsed], "max_output_bytes": size, "output_tokens": _tokens(encoded),
                     "budget_ok": legacy or size <= DEFAULT_BUDGET,
@@ -373,7 +403,8 @@ def _markdown(report: dict[str, Any]) -> str:
     candidate = report["candidate"]["metrics"]
     baseline = (report["baseline"] or {}).get("metrics", {})
     for key in ("cases", "sample_count", "p95_ms", "first_pass_p95_ms", "warm_p95_ms", "filter_accuracy",
-                "false_positive_rate", "false_stop_rate", "abstention_rate", "execution_errors", "budget_violations"):
+                "false_positive_rate", "superseded_false_recall_rate", "contradicts_paired_rate", "tier_order_ok",
+                "false_stop_rate", "abstention_rate", "execution_errors", "budget_violations"):
         lines.append(f"| {key} | {baseline.get(key, '')} | {candidate[key]} |")
     for k in K_VALUES:
         for key in ("recall", "mrr", "ndcg"):

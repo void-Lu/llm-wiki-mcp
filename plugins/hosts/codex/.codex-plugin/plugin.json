@@ -1,6 +1,6 @@
 {
   "name": "llm-wiki",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Use the LLM Wiki knowledge vault through MCP.",
   "skills": "./skills/",
   "mcpServers": "./mcp.json",

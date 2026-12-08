@@ -26,6 +26,7 @@ from common.privacy import Privacy
 from common.privacy_policy import LocatorError, normalize_vault_relative
 from engine.files import EngineError
 from engine.index import Scope
+from engine.markdown import parse, timestamp
 from engine.search import SearchEngine
 from engine.store import Store
 from runtime.config import EngineConfig
@@ -139,12 +140,11 @@ mcp = StrictMCPServer("llm-wiki-mcp", instructions=SERVER_INSTRUCTIONS,
 def _engine(
     root: Path, logical_vault: str, retrieval: RetrievalSettings, weights: RrfWeights, timeout: float,
 ) -> tuple[SearchEngine, Store]:
-    embedding = retrieval.embedding
     return (
         SearchEngine(root, timeout_seconds=timeout, max_concurrency=retrieval.execution.max_concurrency,
-                     embedding=embedding, rrf_weights=weights,
+                     rrf_weights=weights,
                      graph=os.environ.get("LLM_WIKI_NO_GRAPH_EXPANSION") != "1"),
-        Store(root, embedding=embedding),
+        Store(root),
     )
 
 
@@ -172,9 +172,11 @@ def _split_text(value: str, width: int) -> str:
     return value.encode("utf-8")[:width].decode("utf-8", errors="ignore")
 
 
-@mcp.tool(description="Recall indexed memory and evidence. Raw fallback requires opt-in.", annotations=_READ)
+@mcp.tool(description="Recall indexed memory and evidence. Unmatched active recalls automatically search raw sources.", annotations=_READ)
 def wiki_recall(
-    query: Annotated[str, Field(min_length=1, max_length=8000)],
+    query: Annotated[str, Field(min_length=1, max_length=8000)] | Annotated[
+        list[Annotated[str, Field(min_length=1, max_length=8000)]], Field(min_length=1, max_length=3)
+    ],
     vault: str | None = None,
     scope: Scope = "active",
     project: str | None = None,
@@ -183,10 +185,13 @@ def wiki_recall(
     path_prefix: str | None = None,
     limit: Annotated[int, Field(ge=1, le=50)] = DEFAULT_LIMIT,
     budget: Budget = DEFAULT_BUDGET,
-    raw_fallback: bool = False,
+    raw_fallback: bool | Literal["auto"] = "auto",
     include_brief: bool = False,
 ) -> CallToolResult:
-    if not query.strip() or (raw_fallback and scope != "active"):
+    queries = [query] if isinstance(query, str) else query
+    if (any(not value.strip() for value in queries)
+            or (not isinstance(raw_fallback, bool) and raw_fallback != "auto")
+            or (raw_fallback is True and scope != "active")):
         raise EngineError("validation_error")
     prefix = normalize_vault_relative(path_prefix.rstrip("/\\")) if path_prefix is not None else None
     search, _ = _engines(vault)
@@ -288,10 +293,12 @@ _NEW = {"title", "slug", "project", "type"}
 _CAS = {"expected_hash", "expected_absent"}
 _FACT = {"entity", "fact_key", "value", "evidence", "valid_until", "project"}
 _OPS = {
-    "upsert_page": ({"content"}, _TARGET | _NEW | _CAS | {"frontmatter_patch"}),
+    "upsert_page": ({"content"}, _TARGET | _NEW | _CAS | {"frontmatter_patch", "aliases", "description",
+                                                              "tier", "status", "superseded_by", "supersedes",
+                                                              "contradicts", "extends"}),
     "append_bullet": ({"section", "content"}, _TARGET),
     "replace_section": ({"section", "content"}, _TARGET | {"expected_hash"}),
-    "upsert_fact": ({"entity", "fact_key", "value"}, _TARGET | _NEW | _FACT | {"replaces_id"}),
+    "upsert_fact": ({"entity", "fact_key", "value"}, _TARGET | _NEW | _FACT | {"replaces_id", "aliases"}),
     "supersede_fact": ({"short_id", "value"}, _TARGET | {"evidence", "valid_until"}),
     "deprecate_fact": ({"short_id"}, _TARGET),
     "ingest_raw": ({"path", "content"}, set()),
@@ -326,7 +333,26 @@ def _validate_ops(ops: list[dict[str, Any]]) -> None:
             if key == "paths":
                 valid = bool(value) and _string_list(value)
             elif key == "frontmatter_patch":
-                valid = isinstance(value, dict)
+                valid = isinstance(value, dict) and all(_valid_cognitive_field(name, item)
+                                                        for name, item in value.items())
+            elif key == "content" and kind == "upsert_page":
+                try:
+                    metadata = parse(value).metadata
+                    valid = all(_valid_cognitive_field(name, item) for name, item in metadata.items())
+                except (ValueError, yaml.YAMLError):
+                    valid = False
+            elif key in {"supersedes", "contradicts", "extends"}:
+                valid = _string_list(value)
+            elif key == "tier":
+                valid = isinstance(value, str) and value in {"model", "observation", "fact"}
+            elif key == "status":
+                valid = isinstance(value, str) and value in {"active", "superseded", "deprecated"}
+            elif key in {"description", "superseded_by"}:
+                valid = isinstance(value, str) and (key == "description" or bool(value.strip()))
+            elif key == "aliases":
+                valid = isinstance(value, list) and len(value) <= 50 and all(
+                    isinstance(item, str) and item.strip() and len(item) <= 200 for item in value
+                )
             elif key == "attachments":
                 valid = isinstance(value, dict) and all(isinstance(item, str) for item in value.values())
             elif key == "expected_absent":
@@ -340,6 +366,25 @@ def _validate_ops(ops: list[dict[str, Any]]) -> None:
                 valid = isinstance(value, str) and (key == "content" or bool(value.strip()))
             if not valid:
                 raise EngineError("invalid_operation_fields")
+
+
+def _valid_cognitive_field(name: str, value: Any) -> bool:
+    if name in {"supersedes", "contradicts", "extends"}:
+        return _string_list(value)
+    if name == "tier":
+        return isinstance(value, str) and value in {"model", "observation", "fact"}
+    if name == "status":
+        return isinstance(value, str) and value in {"active", "superseded", "deprecated"}
+    if name in {"description", "superseded_by"}:
+        return isinstance(value, str) and (name == "description" or bool(value.strip()))
+    if name in {"updated", "updated_at"}:
+        if not isinstance(value, str):
+            return False
+        try:
+            timestamp(value)
+        except ValueError:
+            return False
+    return True
 
 
 def _write_result(result: dict[str, Any], root: Path) -> CallToolResult:

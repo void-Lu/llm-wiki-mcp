@@ -17,7 +17,6 @@ Read the relevant contract before changing its implementation. The backend specs
 | [Runtime Configuration](./runtime-configuration.md) | Vault snapshots, tool profiles, and redacted status |
 | [Wiki Host Plugins](./wiki-host-plugins.md) | Plugin packages and host verification |
 | [Retrieval Evaluation](./retrieval-evaluation.md) | Datasets, reports, and evaluation gates |
-| [Optional Local Vector Retrieval](./local-vector-retrieval.md) | Offline embeddings and hybrid retrieval |
 | [Knowledge Compilation](./knowledge-compilation.md) | Freshness and controlled updates |
 | [Archive Lifecycle](./archive-lifecycle.md) | Archive, restore, purge, and migration |
 | [Architecture Remediation Contracts](./architecture-remediation-contracts.md) | Cross-layer remediation contracts |

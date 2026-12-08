@@ -436,6 +436,7 @@ def test_guidance_covers_autonomous_wiki_policy_and_mcp_digest() -> None:
     assert "Never write a chat snapshot automatically at session end" in guidance
     assert len(digest) < len(guidance)
     assert SERVER_INSTRUCTIONS == digest
+    assert len(SERVER_INSTRUCTIONS) <= 720
 
 
 def test_python_hook_has_no_direct_file_or_network_access() -> None:

@@ -226,14 +226,11 @@ def test_write_global_config_creates_expected_schema(tmp_path: Path):
 
 def test_registry_decodes_profiles_and_redacts_public_status(tmp_path: Path) -> None:
     vault = _make_vault(tmp_path / "vault")
-    model = tmp_path / "model"
-    model.mkdir()
     config_path = tmp_path / "config" / "config.yaml"
     write_global_config(
         config_path,
         vault_name="primary",
         vault_root=vault,
-        retrieval={"embedding": {"enabled": True, "model_path": str(model), "candidate_limit": 80}},
         telemetry={"retention_days": 30},
         archive={"index_snapshot_ttl_days": 14},
     )
@@ -241,10 +238,9 @@ def test_registry_decodes_profiles_and_redacts_public_status(tmp_path: Path) -> 
     resolved = registry.resolve_vault()
     status: dict[str, Any] = registry.public_status(resolved)
 
-    assert resolved.settings.retrieval.embedding.candidate_limit == 80
-    assert resolved.settings.retrieval.embedding.max_sequence_length == 256
+    assert resolved.settings.retrieval.lexical_enabled is True
     assert status["telemetry"]["retention_days"] == 30
-    assert "model_path" not in status["retrieval"]["embedding"]
+    assert "embedding" not in status["retrieval"]
     assert resolved.settings.retrieval.execution.max_concurrency == 4
     assert "execution" not in status["retrieval"]
     assert status["archive"]["automatic_purge"] is False
@@ -333,9 +329,8 @@ def test_registry_decodes_trusted_query_execution_bounds_without_public_exposure
     ("patch", "code"),
     [
         ({"unknown": True}, "unknown_config_field"),
-        ({"retrieval": {"embedding": {"provider": "remote"}}}, "vector_provider_unsupported"),
-        ({"retrieval": {"embedding": {"api_key": "secret"}}}, "unknown_config_field"),
-        ({"retrieval": {"embedding": {"device": 42}}}, "invalid_config"),
+        ({"retrieval": {"embedding": {"provider": "remote"}}}, "unknown_config_field"),
+        ({"retrieval": {"ranking": {"rrf_weights": {"vector": 1}}}}, "unknown_config_field"),
         ({"retrieval": {"query_version": "v1"}}, "invalid_config"),
         ({"retrieval": {"lexical_enabled": False}}, "invalid_config"),
         ({"privacy": {"redaction_rule_version": "token=secret"}}, "invalid_config"),
@@ -349,7 +344,6 @@ def test_registry_decodes_trusted_query_execution_bounds_without_public_exposure
         ({"retrieval": {"ranking": {"unknown": 1}}}, "unknown_config_field"),
         ({"retrieval": {"ranking": {"rrf_weights": {"graph": 1.0}}}}, "unknown_config_field"),
         ({"retrieval": {"ranking": {"rrf_weights": {"fts": -0.5}}}}, "invalid_config"),
-        ({"retrieval": {"ranking": {"rrf_weights": {"vector": 11}}}}, "invalid_config"),
         ({"retrieval": {"ranking": {"rrf_weights": {"title": True}}}}, "invalid_config"),
     ],
 )
@@ -362,28 +356,16 @@ def test_registry_rejects_unknown_unsafe_and_out_of_range_profile_fields(tmp_pat
     assert exc_info.value.code == code
 
 
-def test_registry_rejects_enabled_missing_local_model(tmp_path: Path) -> None:
-    vault = _make_vault(tmp_path / "vault")
-    config_path = tmp_path / "config.yaml"
-    config_path.write_text(yaml.safe_dump({"schema_version": 1, "default_vault": "primary", "vaults": {"primary": {"root": str(vault), "retrieval": {"embedding": {"enabled": True, "model_path": str(tmp_path / "missing-model")}}}}}), encoding="utf-8")
-    with pytest.raises(RuntimeConfigError) as exc_info:
-        ConfigRegistry.from_file(config_path)
-    assert exc_info.value.code == "model_missing"
-
-
 def test_write_global_config_recursively_merges_nested_retrieval_profile(tmp_path: Path) -> None:
     vault = _make_vault(tmp_path / "vault")
-    model = tmp_path / "model"
-    model.mkdir()
     config_path = tmp_path / "config.yaml"
     write_global_config(
         config_path,
         vault_name="primary",
         vault_root=vault,
         retrieval={
-            "lexical_enabled": False,
+            "lexical_enabled": True,
             "query_version": "v2",
-            "embedding": {"enabled": True, "model_path": str(model), "candidate_limit": 40},
             "context": {"response_mode": "legacy", "hard_budget_tokens": 2048},
         },
     )
@@ -393,16 +375,15 @@ def test_write_global_config_recursively_merges_nested_retrieval_profile(tmp_pat
         vault_name="primary",
         vault_root=vault,
         make_default=False,
-        retrieval={"embedding": {"candidate_limit": 80}},
+        retrieval={"context": {"hard_budget_tokens": 4096}},
     )
 
     registry = ConfigRegistry.from_file(config_path)
     settings = registry.resolve_vault().settings.retrieval
-    assert settings.lexical_enabled is False
+    assert settings.lexical_enabled is True
     assert settings.query_version == "v2"
-    assert settings.embedding.candidate_limit == 80
     assert settings.context.response_mode == "legacy"
-    assert settings.context.hard_budget_tokens == 2048
+    assert settings.context.hard_budget_tokens == 4096
 
 
 def test_registry_snapshot_vaults_cannot_be_mutated(tmp_path: Path) -> None:
@@ -426,7 +407,7 @@ def test_registry_decodes_rrf_weights_with_exact_defaults(tmp_path: Path) -> Non
                 "schema_version": 1,
                 "default_vault": "primary",
                 "vaults": {
-                    "primary": {"root": str(vault), "retrieval": {"ranking": {"rrf_weights": {"fts": 1.5, "vector": 0}}}},
+                    "primary": {"root": str(vault), "retrieval": {"ranking": {"rrf_weights": {"fts": 1.5}}}},
                     "plain": {"root": str(vault)},
                 },
             }
@@ -435,9 +416,9 @@ def test_registry_decodes_rrf_weights_with_exact_defaults(tmp_path: Path) -> Non
     )
 
     registry = ConfigRegistry.from_file(config_path)
-    assert registry.resolve_vault().settings.retrieval.ranking.rrf_weights == RrfWeights(fts=1.5, title=1.0, vector=0.0)
-    assert registry.resolve_vault("plain").settings.retrieval.ranking.rrf_weights == RrfWeights(1.0, 1.0, 1.0)
-    assert registry.resolve_vault().settings.retrieval.ranking.configured_sources == frozenset({"fts", "vector"})
+    assert registry.resolve_vault().settings.retrieval.ranking.rrf_weights == RrfWeights(fts=1.5, title=1.0)
+    assert registry.resolve_vault("plain").settings.retrieval.ranking.rrf_weights == RrfWeights(1.0, 1.0)
+    assert registry.resolve_vault().settings.retrieval.ranking.configured_sources == frozenset({"fts"})
 
 
 def test_rrf_weight_env_override_is_partial_and_validated() -> None:
@@ -446,8 +427,8 @@ def test_rrf_weight_env_override_is_partial_and_validated() -> None:
     base = RrfWeights(fts=2.0)
     assert rrf_weights_with_env(base, {}) is base
     assert rrf_weights_with_env(base, {RRF_WEIGHTS_ENV: "  "}) is base
-    assert rrf_weights_with_env(base, {RRF_WEIGHTS_ENV: "vector=0.5, title=0"}) == RrfWeights(fts=2.0, title=0.0, vector=0.5)
-    for bad in ("vector", "graph=1", "fts=abc", "fts=-1", "fts=10.5", "fts=nan"):
+    assert rrf_weights_with_env(base, {RRF_WEIGHTS_ENV: "title=0"}) == RrfWeights(fts=2.0, title=0.0)
+    for bad in ("vector=0.5", "graph=1", "fts=abc", "fts=-1", "fts=10.5", "fts=nan"):
         with pytest.raises(RuntimeConfigError) as exc_info:
             rrf_weights_with_env(base, {RRF_WEIGHTS_ENV: bad})
         assert exc_info.value.code == "invalid_config"
@@ -475,24 +456,24 @@ def test_public_status_reports_effective_rrf_weights_and_their_sources(tmp_path:
     monkeypatch.delenv(RRF_WEIGHTS_ENV, raising=False)
 
     assert registry.public_status(registry.resolve_vault("plain"))["retrieval"]["ranking"] == {
-        "rrf_weights": {"fts": 1.0, "title": 1.0, "vector": 1.0},
-        "rrf_weight_sources": {"fts": "default", "title": "default", "vector": "default"},
+        "rrf_weights": {"fts": 1.0, "title": 1.0},
+        "rrf_weight_sources": {"fts": "default", "title": "default"},
     }
     assert registry.public_status(registry.resolve_vault())["retrieval"]["ranking"] == {
-        "rrf_weights": {"fts": 1.5, "title": 1.0, "vector": 1.0},
-        "rrf_weight_sources": {"fts": "config", "title": "config", "vector": "default"},
+        "rrf_weights": {"fts": 1.5, "title": 1.0},
+        "rrf_weight_sources": {"fts": "config", "title": "config"},
     }
 
-    monkeypatch.setenv(RRF_WEIGHTS_ENV, "fts=2, vector=0.5")
+    monkeypatch.setenv(RRF_WEIGHTS_ENV, "fts=2, title=0.5")
     assert registry.public_status(registry.resolve_vault())["retrieval"]["ranking"] == {
-        "rrf_weights": {"fts": 2.0, "title": 1.0, "vector": 0.5},
-        "rrf_weight_sources": {"fts": "env", "title": "config", "vector": "env"},
+        "rrf_weights": {"fts": 2.0, "title": 0.5},
+        "rrf_weight_sources": {"fts": "env", "title": "env"},
     }
 
     monkeypatch.setenv(RRF_WEIGHTS_ENV, "vector=lots")
     assert registry.public_status(registry.resolve_vault())["retrieval"]["ranking"] == {
-        "rrf_weights": {"fts": 1.5, "title": 1.0, "vector": 1.0},
-        "rrf_weight_sources": {"fts": "config", "title": "config", "vector": "default"},
+        "rrf_weights": {"fts": 1.5, "title": 1.0},
+        "rrf_weight_sources": {"fts": "config", "title": "config"},
         "env_error": "invalid_config",
     }
 

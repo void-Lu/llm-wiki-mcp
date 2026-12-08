@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from collections.abc import Callable
 from typing import Any
@@ -94,6 +95,9 @@ def prepare(root: Path, ops: list[dict[str, Any]]) -> Batch:
         return f"{prefix}-{maxima[prefix]:03d}"
 
     def put(path: str, content: bytes) -> None:
+        page = parse(content.decode())
+        page.metadata["updated"] = datetime.now(UTC).isoformat()
+        content = render(page.metadata, page.body)
         batch.changes[path] = content
         pages[path] = parse(content.decode())
 
@@ -126,6 +130,8 @@ def prepare(root: Path, ops: list[dict[str, Any]]) -> Batch:
             old.metadata.update(id=allocate("P"), title=op.get("title") or Path(path).stem,
                                 type=op.get("type", "knowledge"), project=op.get("project", ""))
         if kind == "upsert_fact":
+            if "aliases" in op:
+                old.metadata["aliases"] = op["aliases"]
             before = batch.changes.get(path)
             status = _upsert_fact(op, path, old, pages, batch, put, allocate)
             if status != "noop_duplicate" and before == batch.changes.get(path):
@@ -225,6 +231,10 @@ def _page_change(op: dict[str, Any], page: Page, batch: Batch) -> bytes:
         if {fact.short_id: fact.data for fact in proposed.facts} != {fact.short_id: fact.data for fact in page.facts}:
             raise EngineError("source_removal" if page.facts else "locked_field_violation")
         patch = {**proposed.metadata, **patch}
+        patch.update({key: op[key] for key in ("description", "tier", "status", "superseded_by",
+                                                "supersedes", "contradicts", "extends") if key in op})
+        if "aliases" in op:
+            patch["aliases"] = op["aliases"]
         body = proposed.body
     elif kind in {"append_bullet", "replace_section"}:
         heading = op["section"]
@@ -244,6 +254,9 @@ def _page_change(op: dict[str, Any], page: Page, batch: Batch) -> bytes:
     if any(key in SYSTEM_FIELDS and metadata.get(key) != value for key, value in patch.items()):
         raise EngineError("locked_field_violation")
     metadata.update(patch)
+    changed = metadata != page.metadata or body.rstrip() != page.body.rstrip()
+    if changed:
+        metadata["updated"] = datetime.now(UTC).isoformat()
     locked = page.metadata.get("locked_fields", [])
     if isinstance(locked, list) and any(page.metadata.get(key) != metadata.get(key) for key in locked):
         batch.conflicts.add("locked_field_violation")
@@ -283,6 +296,9 @@ def _upsert_fact(
         if op.get("replaces_id") not in {None, old_fact.short_id}:
             raise EngineError("invalid_replaces_id")
         if all(data.get(key, "") == old_fact.data.get(key, "") for key in ("value", "evidence", "valid_until")):
+            if "aliases" in op:
+                put(old_path, render(old_page.metadata, old_page.body))
+                return "committed"
             return "noop_duplicate"
         batch.conflicts.add("fact_value_conflict")
         if op.get("replaces_id") != old_fact.short_id:

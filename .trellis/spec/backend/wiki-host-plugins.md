@@ -28,6 +28,8 @@ The Python hook emits the host protocol on stdout. DSH uses a Cordis profile ada
 - Route lightweight calls, complete chat snapshots, high-impact archive/restore decisions, and conflict arbitration through the main agent. Delegate heavy or paginated reads, large-file ingestion, and mechanical updates to long pages only when a lightweight subagent can access `llm-wiki`; otherwise call MCP directly. Do not bind vendor model IDs or host-specific agent files.
 - A delegated writer receives distilled facts, scope, and exact source paths from the main agent. It may apply only a conflict-free preview; any substantive conflict or `removed_sources`, `locked_field_violations`, high-confidence `duplicate_warnings`, or `operation_conflict` stops the write and returns exact paths and evidence for main-agent arbitration. Subagents call MCP directly and do not delegate recursively.
 - Session guidance, the short digest, MCP initialize instructions, and the DSH `agent/created` system-prompt section carry the tiered routing, conflict, and fallback rules. The digest remains byte-for-byte equal to MCP initialize instructions and shorter than the full guidance.
+- `src/app/instructions.py` is the source for the byte-identical plugin digest and stays within 180 `cl100k_base` tokens. `pyproject.toml` owns the package version; all five host manifests and built wheel filenames use that version.
+- Guidance recommends 2–3 query variants, 2–4 aliases plus a tier, one authoritative page per fact, no Raw snapshot edits, bulk import above 10 Markdown files, and delegation only for work spanning more than three pages.
 
 ## 4. Validation & Error Matrix
 

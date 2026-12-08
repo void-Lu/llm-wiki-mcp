@@ -105,6 +105,7 @@ def test_stdio_five_tools_conflicts_readback_and_strict_validation(tmp_path: Pat
     root = tmp_path / "vault"
     specs = tmp_path / "local-specs"
     _seed(root, PAGE, f"---\nid: P-011\ntitle: Receiving\nproject: plant\ntags: [dock]\n"
+                      f"description: Receiving workflow\ntier: observation\nupdated: '2024-01-02T03:04:05Z'\n"
                       f"locked_fields: [title]\nsources: [{RAW}]\n---\n{BODY}")
     _seed(root, RAW, "# Raw receiving reference")
     _seed(root, "raw/sources/binary.png", b"\x89PNG\x00")
@@ -149,6 +150,8 @@ def test_stdio_five_tools_conflicts_readback_and_strict_validation(tmp_path: Pat
                 ("upsert", {"ops": [{"op": "ingest_raw", "path": RAW, "content": "x" * 2_000_001}]}),
                 ("upsert", {"ops": [{"op": "append_bullet", "path": PAGE, "section": "Checklist",
                                      "content": "Extra", "entity": "foreign"}]}),
+                ("upsert", {"ops": [{"op": "upsert_page", "path": PAGE, "content": BODY,
+                                     "aliases": ["valid", 7]}]}),
                 ("upsert", {"ops": [{"op": "unknown"}]}),
                 ("spec", {"mode": "shared", "action": "preview", "source_root": str(specs), "project": None}),
                 ("spec", {"mode": "sync", "action": "apply", "confirm_plan_id": "0" * 32, "exclude_paths": []}),
@@ -159,6 +162,9 @@ def test_stdio_five_tools_conflicts_readback_and_strict_validation(tmp_path: Pat
             catalog = await payload("list", project="PLANT", tags=["dock"], path_prefix="wiki/projects/plant/",
                                     include_status=True, page_size=1)
             assert [item["path"] for item in catalog["items"]] == [PAGE]
+            assert catalog["items"][0]["description"] == "Receiving workflow"
+            assert catalog["items"][0]["tier"] == "observation"
+            assert catalog["items"][0]["updated"] and catalog["items"][0]["status"] == "active"
             assert catalog["status"]["page_count"] == 1
             archive = await payload("list", scope="archive", include_status=True)
             assert archive["status"]["page_count"] == archive["status"]["bundle_count"] == 0
@@ -166,6 +172,10 @@ def test_stdio_five_tools_conflicts_readback_and_strict_validation(tmp_path: Pat
             assert len(recall.model_dump_json(by_alias=True, exclude_none=True).encode()) <= 512
             hits = recall.structured_content["hits"]
             assert hits
+            variants = await payload("recall", query=["no matching phrase", "Receiving dispatch"])
+            assert variants["hits"]
+            assert (await call("recall", query=["one", "two", "three", "four"])).is_error
+            assert (await call("recall", query=["Receiving", "  "])).is_error
             for hit in hits:
                 exact = await payload("get", target=hit["path"], scope=hit["scope"],
                                       content_hash=hit["content_hash"])
@@ -358,7 +368,7 @@ def test_shared_spec_scope_mirror_preview_apply_and_readback(tmp_path: Path) -> 
             script = await session.call_tool("wiki_get", {"target": f"{shared}/general/scripts/normalize.py"})
             assert doc.content and "Inspect the inbound manifest." in doc.content[0].text
             assert script.content and script.content[0].text == 'print("nested-script-sentinel")\n'
-            assert (await payload("recall", query="nested-script-sentinel"))["hits"] == []
+            assert (await payload("recall", query="nested-script-sentinel", raw_fallback=False))["hits"] == []
 
             _seed(source, "general/scripts/oversize.py", "x" * 200_001)
             too_large = await payload("spec", mode="shared", action="preview", source_root=str(source))

@@ -1,6 +1,11 @@
+from types import SimpleNamespace
+
+from retrieval import lexical_analyzer
 from retrieval.lexical_analyzer import (
     extract_namespace_wildcards,
     extract_qualified_identifiers,
+    code_tokens,
+    cjk_tokens,
     fts_query,
     has_qualified_identifier,
     identifier_phrase_fts_query,
@@ -10,6 +15,30 @@ from retrieval.lexical_analyzer import (
     parse_namespace_wildcard,
     qualified_code_fts_query,
 )
+
+
+def test_dual_channel_tokens_split_code_names_and_keep_cjk_ngrams() -> None:
+    assert {"httpserver", "http", "server", "get_record", "get", "record", "foo-bar", "bar", "foo/bar"} <= set(
+        code_tokens("HTTPServer get_record foo-bar foo/bar")
+    )
+    assert {"知识", "识库", "库检", "检索"} <= set(cjk_tokens("知识库检索"))
+
+
+def test_cjk_tokens_use_optional_jieba_and_keep_bigram_fallback(monkeypatch) -> None:
+    monkeypatch.setattr(
+        lexical_analyzer,
+        "_jieba",
+        SimpleNamespace(cut_for_search=lambda text: ["人工智能", "智能", "Search"]),
+    )
+
+    assert {"人工智能", "智能", "人工", "工智", "智能"} <= set(cjk_tokens("人工智能Search"))
+    assert "search" not in cjk_tokens("人工智能Search")
+
+
+def test_cjk_tokens_fall_back_to_deterministic_bigrams_without_jieba(monkeypatch) -> None:
+    monkeypatch.setattr(lexical_analyzer, "_jieba", None)
+
+    assert cjk_tokens("知识库检索") == ["知识", "识库", "库检", "检索"]
 
 
 def test_qualified_code_fts_query_keeps_parsed_segments_and_verbatim_phrase() -> None:

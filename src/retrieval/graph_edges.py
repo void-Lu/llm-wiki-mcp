@@ -15,6 +15,7 @@ local to the page that changed.
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,9 +26,10 @@ from wiki.wikilinks import wikilink_targets
 WIKILINK = "wikilink"
 SOURCE = "source"
 TYPED_RELATION_KINDS = ("related_objects", "applies_to", "derived_from")
+EPISTEMIC_RELATION_KINDS = ("supersedes", "contradicts", "extends")
 # Typed relations whose values address wiki pages; ``applies_to`` holds labels.
-PAGE_TARGET_RELATION_KINDS = ("related_objects", "derived_from")
-GRAPH_EDGE_KINDS = (WIKILINK, SOURCE, *TYPED_RELATION_KINDS)
+PAGE_TARGET_RELATION_KINDS = ("related_objects", "derived_from", *EPISTEMIC_RELATION_KINDS)
+GRAPH_EDGE_KINDS = (WIKILINK, SOURCE, *TYPED_RELATION_KINDS, *EPISTEMIC_RELATION_KINDS)
 GRAPH_PAGE_PREFIX = "wiki/"
 _PATH_SEPARATOR = "\x1f"
 
@@ -63,7 +65,7 @@ def extract_page_links(rel: str, body: str, frontmatter: Mapping[str, Any], *, r
         for target in wikilink_targets(body)
     ]
     links.extend(PageLink(SOURCE, str(item)) for item in frontmatter_values(frontmatter.get("sources")))
-    for kind in TYPED_RELATION_KINDS:
+    for kind in (*TYPED_RELATION_KINDS, *EPISTEMIC_RELATION_KINDS):
         for target in _typed_targets(kind, frontmatter.get(kind)):
             if kind in PAGE_TARGET_RELATION_KINDS:
                 links.append(PageLink(kind, target, _path_candidates(rel, target, root), Path(target).stem.casefold()))
@@ -122,6 +124,10 @@ def resolve_wikilink(link: PageLink, by_rel: Mapping[str, object], by_stem: Mapp
     the current candidates.
     """
 
+    if re.fullmatch(r"P-[0-9]{3,}", link.dst):
+        for rel, candidate in by_rel.items():
+            if getattr(candidate, "frontmatter", {}).get("id") == link.dst:
+                return rel
     for rel in link.dst_paths:
         if rel in by_rel:
             return rel
@@ -165,6 +171,7 @@ def _root_relative(root: Path, base: str, target_path: Path) -> str:
 
 
 __all__ = [
+    "EPISTEMIC_RELATION_KINDS",
     "GRAPH_EDGE_KINDS",
     "GRAPH_PAGE_PREFIX",
     "PAGE_TARGET_RELATION_KINDS",

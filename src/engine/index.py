@@ -4,39 +4,41 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import stat
+from hashlib import sha256
 from stat import S_ISDIR
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import Any, Literal
 from urllib.parse import quote
 
 from common.privacy import Privacy, io_path
 from common.privacy_policy import LocatorError, normalize_vault_relative, redact_storage_value
+from common.redaction import REDACTION_PATTERNS
 from engine.archive import Bundle, bundles
 from engine.files import PENDING, STATE, EngineError, digest, read, scan, vault_lock
 from engine.markdown import Page, parse
 from retrieval.graph_edges import PAGE_TARGET_RELATION_KINDS, SOURCE, WIKILINK, encode_paths, extract_page_links
-from retrieval.lexical_analyzer import normalize
+from retrieval.lexical_analyzer import code_tokens, cjk_tokens, normalize
 from retrieval.metadata_filters import page_matches_filters
-from runtime.runtime_config import EmbeddingSettings
-
-if TYPE_CHECKING:
-    from engine.vector import Embeddings
-    from retrieval.vector_provider import VectorProvider
-
 Scope = Literal["active", "raw", "archive"]
 SCOPES: tuple[Scope, ...] = ("active", "raw", "archive")
 RAW_TEXT = {".md", ".txt", ".json", ".yaml", ".yml", ".csv"}
+_RAW_SUFFIXES = tuple(RAW_TEXT)
+_RAW_NOISE = {".git", ".obsidian", "node_modules", "__pycache__", ".venv"}
 _PAGE = """
 page_path TEXT NOT NULL, page_id TEXT, title TEXT NOT NULL, page_type TEXT NOT NULL,
 asset_kind TEXT NOT NULL DEFAULT 'doc', project TEXT NOT NULL DEFAULT '', entity TEXT NOT NULL DEFAULT '',
 tags_json TEXT NOT NULL DEFAULT '[]', aliases_json TEXT NOT NULL DEFAULT '[]',
 questions_json TEXT NOT NULL DEFAULT '[]', applies_to_json TEXT NOT NULL DEFAULT '{}',
-conditions TEXT NOT NULL DEFAULT '', lifecycle TEXT NOT NULL, size_bytes INTEGER NOT NULL DEFAULT 0,
-mtime_ns INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL DEFAULT '', content_hash TEXT NOT NULL
+conditions TEXT NOT NULL DEFAULT '', lifecycle TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active', size_bytes INTEGER NOT NULL DEFAULT 0,
+mtime_ns INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL DEFAULT '',
+ content_hash TEXT NOT NULL,description TEXT NOT NULL DEFAULT '',tier TEXT NOT NULL DEFAULT 'fact',
+ simhash64 INTEGER,distilled INTEGER NOT NULL DEFAULT 0
 """
 _FACT = """
 short_id TEXT NOT NULL, page_path TEXT NOT NULL, project TEXT NOT NULL DEFAULT '',
@@ -70,30 +72,53 @@ def _schema(scope: Scope) -> str:
         );
         {index}
         CREATE INDEX IF NOT EXISTS idx_pages_project_type ON pages(project,page_type,lifecycle);
+        {"CREATE INDEX IF NOT EXISTS idx_pages_distilled ON pages(distilled);" if scope == "raw" else ""}
         CREATE INDEX IF NOT EXISTS idx_facts_page ON facts({joint}page_path);
         CREATE TABLE IF NOT EXISTS passages (
             archive_id TEXT NOT NULL, page_path TEXT NOT NULL, ordinal INTEGER NOT NULL,
             heading TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(archive_id,page_path,ordinal)
         );
         CREATE VIRTUAL TABLE IF NOT EXISTS passages_fts USING fts5(
-            archive_id UNINDEXED,page_path UNINDEXED,ordinal UNINDEXED,terms
+            archive_id UNINDEXED,page_path UNINDEXED,ordinal UNINDEXED,
+            entity_aliases,title_desc_key,code_tokens,cjk_tokens
         );
         CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(
             archive_id UNINDEXED,short_id UNINDEXED,terms
         );
         CREATE TABLE IF NOT EXISTS entity_aliases(
-            archive_id TEXT NOT NULL,page_path TEXT NOT NULL,alias TEXT NOT NULL,
-            PRIMARY KEY(archive_id,page_path,alias)
+            archive_id TEXT NOT NULL,alias_norm TEXT NOT NULL,page_path TEXT NOT NULL,
+            project TEXT NOT NULL DEFAULT '',entity TEXT NOT NULL DEFAULT '',page_id TEXT,
+            PRIMARY KEY(archive_id,alias_norm,page_path)
         );
+        CREATE INDEX IF NOT EXISTS idx_entity_aliases_lookup ON entity_aliases(archive_id,alias_norm,project);
         CREATE TABLE IF NOT EXISTS graph_edges(
             archive_id TEXT NOT NULL,page_path TEXT NOT NULL,kind TEXT NOT NULL,target TEXT NOT NULL,
-            paths TEXT NOT NULL,stem TEXT NOT NULL,PRIMARY KEY(archive_id,page_path,kind,target)
-        );
-        CREATE TABLE IF NOT EXISTS vectors(
-            archive_id TEXT NOT NULL,page_path TEXT NOT NULL,ordinal INTEGER NOT NULL,embedding BLOB NOT NULL,
-            PRIMARY KEY(archive_id,page_path,ordinal)
+            paths TEXT NOT NULL,stem TEXT NOT NULL,rel_type TEXT NOT NULL DEFAULT 'links_to',
+            PRIMARY KEY(archive_id,page_path,kind,target)
         );
     """
+
+
+def _schema_complete(conn: sqlite3.Connection, scope: Scope) -> bool:
+    archive = {"archive_id"} if scope == "archive" else set()
+    required = {
+        "meta_state": {"key", "val"},
+        "pages": archive | set("page_path page_id title page_type asset_kind project entity tags_json aliases_json "
+                               "questions_json applies_to_json conditions lifecycle status size_bytes mtime_ns "
+                               "updated_at content_hash description tier simhash64 distilled".split()),
+        "facts": archive | set("short_id page_path project entity fact_key value evidence status superseded_by "
+                               "valid_until updated_at content_hash".split()),
+        "passages": {"archive_id", "page_path", "ordinal", "heading", "body"},
+        "passages_fts": {"archive_id", "page_path", "ordinal", "entity_aliases", "title_desc_key", "code_tokens", "cjk_tokens"},
+        "facts_fts": {"archive_id", "short_id", "terms"},
+        "entity_aliases": {"archive_id", "alias_norm", "page_path", "project", "entity", "page_id"},
+        "graph_edges": {"archive_id", "page_path", "kind", "target", "paths", "stem", "rel_type"},
+        "archive_bundles": {"archive_id", "manifest_path", "archived_at", "reason", "restorable", "replaced_by"},
+    }
+    return all(
+        columns <= {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        for table, columns in required.items()
+    )
 
 
 @dataclass(frozen=True)
@@ -118,6 +143,8 @@ def documents(root: Path, scope: Scope, check: Callable[[], None] | None = None)
             if check is not None:
                 check()
             relative = file.as_posix().removeprefix(root_prefix)
+            if scope == "raw" and _raw_ignored(relative):
+                continue
             if scope == "raw" and file.suffix.lower() not in RAW_TEXT:
                 continue
             if scope == "active" and file.suffix.lower() != ".md" and not is_shared_script(relative):
@@ -150,13 +177,47 @@ def is_shared_script(relative: str) -> bool:
     return parts[:3] == ["wiki", "entities", "shared-specs"] and "scripts" in parts[3:-1]
 
 
+def _raw_ignored(relative: str) -> bool:
+    return any(part.startswith(".") or part.casefold() in _RAW_NOISE for part in relative.split("/"))
+
+
+@lru_cache(maxsize=16_384)
+def _check_fingerprint_segment(part: str) -> None:
+    Privacy.check_segment(part)
+
+
+@lru_cache(maxsize=16_384)
+def _fingerprint_path_is_safe(relative: str) -> bool:
+    for part in relative.split("/"):
+        _check_fingerprint_segment(part)
+    normalize_vault_relative(relative, check_sensitive=False)
+    return not any(pattern.search(relative) for pattern, _ in REDACTION_PATTERNS)
+
+
 def fingerprint(docs: list[Document], archive_rows: list[tuple[Any, ...]]) -> str:
     items = sorted((doc.archive_id, doc.path, doc.mtime_ns, digest(doc.data)) for doc in docs)
     return str(digest(json.dumps([items, sorted(archive_rows)]).encode()))
 
 
+def _metadata_fingerprint(items: Iterable[tuple[str, int, int]]) -> str:
+    ordered = items if isinstance(items, list) else list(items)
+    ordered.sort()
+    hasher = sha256()
+    hasher.update(b"[")
+    for offset in range(0, len(ordered), 256):
+        encoded = json.dumps(ordered[offset : offset + 256], separators=(",", ":")).encode()
+        if offset:
+            hasher.update(b",")
+        hasher.update(encoded[1:-1])
+    hasher.update(b"]")
+    return hasher.hexdigest()
 
-def tree_fingerprint(root: Path, scope: Scope, check: Callable[[], None] | None = None) -> str:
+
+
+def tree_fingerprint(
+    root: Path, scope: Scope, check: Callable[[], None] | None = None,
+    known_docs: dict[str, Document] | None = None,
+) -> str:
     # Same bytes and relative paths as fingerprint(list(documents(...))).
     directory = "wiki" if scope == "active" else "raw"
     root_prefix = root.as_posix().rstrip("/") + "/"
@@ -184,6 +245,8 @@ def tree_fingerprint(root: Path, scope: Scope, check: Callable[[], None] | None 
                 check()
             entry_path = folder / entry.name
             relative = entry_path.as_posix().removeprefix(root_prefix)
+            if scope == "raw" and _raw_ignored(relative):
+                continue
             suffix = Path(entry.name).suffix.lower()
             if scope == "raw" and suffix not in RAW_TEXT:
                 continue
@@ -194,6 +257,10 @@ def tree_fingerprint(root: Path, scope: Scope, check: Callable[[], None] | None 
             except LocatorError as exc:
                 if exc.code != "sensitive_locator":
                     raise
+                continue
+            known = (known_docs or {}).get(relative)
+            if known is not None and known.mtime_ns == info.st_mtime_ns and len(known.data) == info.st_size:
+                items.append(("", relative, info.st_mtime_ns, digest(known.data)))
                 continue
             flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
             fd = os.open(io_path(entry_path), flags)
@@ -216,6 +283,47 @@ def tree_fingerprint(root: Path, scope: Scope, check: Callable[[], None] | None 
     return str(digest(json.dumps([sorted(items), []]).encode()))
 
 
+def tree_meta_fingerprint(root: Path, scope: Scope, check: Callable[[], None] | None = None) -> str:
+    directory = "wiki" if scope == "active" else "raw"
+    base = Privacy.path(root, directory)
+    items: list[tuple[str, int, int]] = []
+    pending = [(base, directory)]
+    while pending:
+        folder, relative_folder = pending.pop()
+        subdirs: list[tuple[Path, str]] = []
+        try:
+            with os.scandir(io_path(folder)) as entries:
+                for entry in entries:
+                    name = entry.name
+                    folded = name.casefold()
+                    if scope == "raw" and (name.startswith(".") or folded in _RAW_NOISE):
+                        continue
+                    info = entry.stat(follow_symlinks=False)
+                    Privacy.check_link(info)
+                    relative = f"{relative_folder}/{name}"
+                    if stat.S_ISDIR(info.st_mode):
+                        _check_fingerprint_segment(name)
+                        subdirs.append((folder / name, relative))
+                        continue
+                    if check is not None:
+                        check()
+                    has_suffix = name.rfind(".") > 0
+                    if scope == "raw" and (not has_suffix or not folded.endswith(_RAW_SUFFIXES)):
+                        continue
+                    if (scope == "active" and (not has_suffix or not folded.endswith(".md"))
+                            and not is_shared_script(relative)):
+                        continue
+                    if not _fingerprint_path_is_safe(relative):
+                        continue
+                    items.append((relative, info.st_size, info.st_mtime_ns))
+        except FileNotFoundError:
+            if folder == base:
+                break
+            raise
+        pending.extend(subdirs)
+    return _metadata_fingerprint(items)
+
+
 def install_page_filter(
     conn: sqlite3.Connection, scope: Scope, *, project: str | None, page_type: str | None,
     tags: tuple[str, ...], path_prefix: str | None,
@@ -234,21 +342,9 @@ def install_page_filter(
 
 
 class IndexStore:
-    def __init__(
-        self, root: str | Path, *, lock_timeout: float = 2.0, embedding: EmbeddingSettings | None = None,
-        provider: VectorProvider | None = None,
-    ) -> None:
+    def __init__(self, root: str | Path, *, lock_timeout: float = 2.0) -> None:
         self.root = Path(root).resolve()
         self.lock_timeout = lock_timeout
-        self.embedding = embedding
-        self.provider = provider
-
-    def embeddings(self) -> Embeddings | None:
-        if self.embedding is None or not self.embedding.enabled:
-            return None
-        from engine.vector import Embeddings
-
-        return Embeddings(self.embedding, self.provider)
 
     def path(self, scope: Scope) -> Path:
         if scope not in SCOPES:
@@ -282,7 +378,8 @@ class IndexStore:
         conn.row_factory = sqlite3.Row
         try:
             conn.execute("BEGIN")
-            if conn.execute("PRAGMA user_version").fetchone()[0] != 2:
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version != 3 or not _schema_complete(conn, scope):
                 raise EngineError("index_incompatible")
             yield conn
             self._check_pending(scope)
@@ -315,7 +412,8 @@ class IndexStore:
             bundle = ",p.archive_id" if scope == "archive" else ""
             rows = conn.execute(
                 f"""SELECT p.page_path AS path,p.page_id,p.title,p.page_type AS type,p.project,
-                           p.tags_json,p.content_hash,p.asset_kind,p.applies_to_json,p.conditions{bundle}
+                           p.tags_json,p.content_hash,p.asset_kind,p.applies_to_json,p.conditions,
+                           p.description,p.tier,p.updated_at AS updated,p.status{bundle}
                       FROM pages p WHERE 1 {filters}
                       ORDER BY p.page_path{bundle} LIMIT ? OFFSET ?""",
                 (page_size + 1, offset),
@@ -361,11 +459,16 @@ class IndexStore:
                          item.restorable, item.replaced_by))
         return docs, rows
 
-    def fresh(self, scope: Scope, conn: sqlite3.Connection, check: Callable[[], None]) -> bool:
-        stored = conn.execute("SELECT val FROM meta_state WHERE key='fingerprint'").fetchone()
+    def fresh(
+        self, scope: Scope, conn: sqlite3.Connection, check: Callable[[], None], *, metadata_only: bool = False,
+    ) -> bool:
+        key = "meta_fingerprint" if metadata_only else "fingerprint"
+        stored = conn.execute("SELECT val FROM meta_state WHERE key=?", (key,)).fetchone()
         if scope == "archive":
             docs, rows = self._inputs(scope, check)
             current = fingerprint(docs, rows)
+        elif metadata_only:
+            current = tree_meta_fingerprint(self.root, scope, check)
         else:
             current = tree_fingerprint(self.root, scope, check)
         return stored is not None and stored[0] == current
@@ -377,13 +480,16 @@ class IndexStore:
         operation_id: str = "",
         force: bool = False,
         fault: Callable[[str], None] | None = None,
+        raw_simhashes: dict[str, int] | None = None,
+        raw_documents: list[Document] | None = None,
     ) -> None:
         """Project files while the caller holds the shared Vault writer lock."""
         now = datetime.now(UTC)
-        model = self.embeddings()
-        signature = model.signature() if model is not None else ""
+        active_sources: set[str] | None = None
         for scope in scopes:
-            docs, bundles_rows = self._inputs(scope)
+            docs, bundles_rows = (
+                (raw_documents, []) if scope == "raw" and raw_documents is not None else self._inputs(scope)
+            )
             path = self.path(scope)
             io_path(path.parent).mkdir(parents=True, exist_ok=True)
             conn = sqlite3.connect(io_path(path), timeout=self.lock_timeout)
@@ -391,31 +497,111 @@ class IndexStore:
                 conn.execute("PRAGMA journal_mode=WAL")
                 conn.execute("PRAGMA foreign_keys=ON")
                 version = conn.execute("PRAGMA user_version").fetchone()[0]
-                if version not in {0, 1, 2}:
+                if version not in {0, 1, 2, 3, 4, 5}:
                     raise EngineError("index_incompatible")
-                upgrade = "DROP TABLE IF EXISTS graph_edges;\n" if version == 1 else ""
+                previous_meta: dict[str, str] = {}
+                try:
+                    previous_meta = dict(conn.execute("SELECT key,val FROM meta_state"))
+                except sqlite3.Error:
+                    pass
+                rebuild_schema = version != 3 or not _schema_complete(conn, scope)
+                upgrade = """DROP TABLE IF EXISTS facts_fts;
+                    DROP TABLE IF EXISTS facts;
+                    DROP TABLE IF EXISTS passages_fts;
+                    DROP TABLE IF EXISTS passages;
+                    DROP TABLE IF EXISTS entity_aliases;
+                    DROP TABLE IF EXISTS graph_edges;
+                    DROP TABLE IF EXISTS pages;
+                    DROP TABLE IF EXISTS archive_bundles;
+                    DROP TABLE IF EXISTS meta_state;
+                    DROP TABLE IF EXISTS vectors;""" if rebuild_schema else ""
                 conn.executescript("BEGIN IMMEDIATE;\n" + upgrade + _schema(scope))
-                meta = dict(conn.execute("SELECT key,val FROM meta_state"))
+                meta = previous_meta if rebuild_schema else dict(conn.execute("SELECT key,val FROM meta_state"))
                 current = fingerprint(docs, bundles_rows)
-                if (version == 2 and not force and current == meta.get("fingerprint") and operation_id == meta.get("operation_id")
-                        and signature == meta.get("vector_signature")):
+                meta_current = (
+                    _metadata_fingerprint((doc.path, len(doc.data), doc.mtime_ns) for doc in docs)
+                    if scope != "archive" else current
+                )
+                if (version == 3 and not force and current == meta.get("fingerprint") and operation_id == meta.get("operation_id")):
                     continue
-                self._project(conn, scope, docs, bundles_rows, now, force or version == 1, self.root)
-                if model is not None:
-                    model.refresh(conn, signature, meta.get("vector_signature"))
-                elif meta.get("vector_signature"):
-                    conn.execute("DELETE FROM vectors")
+                self._project(conn, scope, docs, bundles_rows, now, force or rebuild_schema, self.root,
+                              raw_simhashes)
+                if scope == "active":
+                    active_sources = {
+                        row[0] for row in conn.execute(
+                            """SELECT DISTINCT e.target FROM graph_edges e JOIN pages p ON p.page_path=e.page_path
+                               WHERE e.archive_id='' AND e.kind='source'
+                               AND p.status NOT IN ('superseded','deprecated')"""
+                        )
+                    }
+                if scope == "raw":
+                    distilled = self._active_sources()
+                    current_distilled = {
+                        row[0] for row in conn.execute("SELECT page_path FROM pages WHERE distilled=1")
+                    }
+                    conn.executemany("UPDATE pages SET distilled=0 WHERE page_path=?",
+                                     ((path,) for path in current_distilled - distilled))
+                    conn.executemany("UPDATE pages SET distilled=1 WHERE page_path=?",
+                                     ((path,) for path in distilled - current_distilled))
                 conn.executemany("INSERT OR REPLACE INTO meta_state VALUES(?,?)", (
                     ("fingerprint", current), ("operation_id", operation_id),
-                    ("vector_signature", signature),
+                    ("meta_fingerprint", meta_current),
                     ("write_epoch", str(int(meta.get("write_epoch", "0")) + 1)),
                 ))
-                conn.execute("PRAGMA user_version=2")
+                conn.execute("PRAGMA user_version=3")
                 if fault is not None:
                     fault(f"before_commit:{scope}")
                 conn.commit()
             finally:
                 conn.close()
+        if "active" in scopes and "raw" not in scopes:
+            self._sync_raw_distilled(active_sources)
+
+    def _active_sources(self) -> set[str]:
+        path = self.path("active")
+        if not io_path(path).is_file():
+            return set()
+        conn = sqlite3.connect(io_path(path), timeout=self.lock_timeout)
+        try:
+            return {row[0] for row in conn.execute(
+                """SELECT DISTINCT e.target FROM graph_edges e JOIN pages p ON p.page_path=e.page_path
+                   WHERE e.archive_id='' AND e.kind='source'
+                   AND p.status NOT IN ('superseded','deprecated')"""
+            )}
+        finally:
+            conn.close()
+
+    def _sync_raw_distilled(self, distilled: set[str] | None = None) -> None:
+        path = self.path("raw")
+        if not io_path(path).is_file():
+            return
+        if distilled is None:
+            distilled = self._active_sources()
+        conn = sqlite3.connect(io_path(path), timeout=self.lock_timeout)
+        try:
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version != 3 or not _schema_complete(conn, "raw"):
+                conn.close()
+                self.publish(("raw",), force=True)
+                return
+            conn.execute("PRAGMA foreign_keys=ON")
+            indexes = {row[1] for row in conn.execute("PRAGMA index_list(pages)")}
+            if "idx_pages_distilled" not in indexes:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("CREATE INDEX idx_pages_distilled ON pages(distilled)")
+                conn.commit()
+            current = {row[0] for row in conn.execute("SELECT page_path FROM pages WHERE distilled=1")}
+            if current == distilled:
+                return
+            conn.execute("BEGIN IMMEDIATE")
+            before = conn.total_changes
+            conn.executemany("UPDATE pages SET distilled=0 WHERE page_path=?", ((item,) for item in current - distilled))
+            conn.executemany("UPDATE pages SET distilled=1 WHERE page_path=?", ((item,) for item in distilled - current))
+            if conn.total_changes > before:
+                conn.execute("UPDATE meta_state SET val=CAST(val AS INTEGER)+1 WHERE key='write_epoch'")
+            conn.commit()
+        finally:
+            conn.close()
 
     @staticmethod
     def _project(
@@ -426,6 +612,7 @@ class IndexStore:
         now: datetime,
         force: bool,
         root: Path,
+        raw_simhashes: dict[str, int] | None = None,
     ) -> None:
         archive = scope == "archive"
         key = "archive_id" if archive else "''"
@@ -447,7 +634,7 @@ class IndexStore:
                                     (archive_id, page_path)).fetchall()
             conn.executemany("DELETE FROM facts_fts WHERE archive_id=? AND short_id=?",
                              ((archive_id, short_id) for (short_id,) in fact_ids))
-            for table in ("passages", "passages_fts", "entity_aliases", "graph_edges", "vectors"):
+            for table in ("passages", "passages_fts", "entity_aliases", "graph_edges"):
                 conn.execute(f"DELETE FROM {table} WHERE archive_id=? AND page_path=?", (archive_id, page_path))
             conn.execute(f"DELETE FROM pages WHERE {key}=? AND page_path=?", (archive_id, page_path))
         if archive:
@@ -456,7 +643,7 @@ class IndexStore:
             conn.executemany("DELETE FROM archive_bundles WHERE archive_id=?", ((item,) for item in gone))
         for doc in docs:
             if (doc.archive_id, doc.path) in changed:
-                _insert(conn, scope, doc, root)
+                _insert(conn, scope, doc, root, raw_simhashes)
         # Expiry is a read-time visibility rule as well as a projection rule.
         conn.execute("DELETE FROM facts_fts")
         conn.executemany("INSERT INTO facts_fts VALUES(?,?,?)", (
@@ -468,7 +655,10 @@ class IndexStore:
         ))
 
 
-def _insert(conn: sqlite3.Connection, scope: Scope, doc: Document, root: Path) -> None:
+def _insert(
+    conn: sqlite3.Connection, scope: Scope, doc: Document, root: Path,
+    raw_simhashes: dict[str, int] | None = None,
+) -> None:
     from engine.markdown import timestamp
 
     page = doc.page()
@@ -490,6 +680,13 @@ def _insert(conn: sqlite3.Connection, scope: Scope, doc: Document, root: Path) -
     prefix = (doc.archive_id,) if scope == "archive" else ()
     page_hash = digest(doc.data)
     script = is_shared_script(doc.path)
+    simhash = None
+    if scope == "raw":
+        simhash = (raw_simhashes or {}).get(doc.path)
+        if simhash is None:
+            from engine.bulk import simhash64
+
+            simhash = simhash64(Privacy.redact_for_index(doc.data.decode("utf-8-sig")).text)
     columns = (
         *prefix, doc.path, None if script else page.page_id, title, str(metadata.get("type") or scope),
         "script" if script else str(metadata.get("asset_kind") or "doc"), project, entity,
@@ -498,9 +695,18 @@ def _insert(conn: sqlite3.Connection, scope: Scope, doc: Document, root: Path) -
         json.dumps(metadata.get("questions") or [], ensure_ascii=False),
         json.dumps(metadata.get("applies_to") or {}, ensure_ascii=False),
         str(metadata.get("conditions") or ""), "archived" if prefix else "active",
-        len(doc.data), doc.mtime_ns, str(metadata.get("updated_at") or ""), page_hash,
+        str(metadata.get("status") or "active"),
+        len(doc.data), doc.mtime_ns, str(metadata.get("updated") or metadata.get("updated_at") or ""), page_hash,
+        str(metadata.get("description") or ""),
+        str(metadata.get("tier") or ("model" if doc.path == "wiki/memories/brief.md" else "fact")),
+        simhash, 0,
     )
-    conn.execute("INSERT INTO pages VALUES(" + ",".join("?" for _ in columns) + ")", columns)
+    page_columns = (["archive_id"] if prefix else []) + [
+        "page_path", "page_id", "title", "page_type", "asset_kind", "project", "entity", "tags_json",
+        "aliases_json", "questions_json", "applies_to_json", "conditions", "lifecycle", "status", "size_bytes",
+        "mtime_ns", "updated_at", "content_hash", "description", "tier", "simhash64", "distilled",
+    ]
+    conn.execute("INSERT INTO pages (" + ",".join(page_columns) + ") VALUES (" + ",".join("?" for _ in columns) + ")", columns)
     for fact in () if script else page.facts:
         data = redact_storage_value(fact.data)
         assert isinstance(data, dict)
@@ -513,22 +719,32 @@ def _insert(conn: sqlite3.Connection, scope: Scope, doc: Document, root: Path) -
             data.get("updated_at", ""), page_hash,
         )
         conn.execute("INSERT INTO facts VALUES(" + ",".join("?" for _ in values) + ")", values)
-    aliases = metadata.get("aliases")
-    if not isinstance(aliases, list):
-        aliases = []
-    conn.executemany("INSERT OR IGNORE INTO entity_aliases VALUES(?,?,?)", (
-        (doc.archive_id, doc.path, alias) for alias in {normalize(title), *(normalize(str(a)) for a in aliases)}
-        if alias
-    ))
+    raw_aliases = metadata.get("aliases")
+    aliases: list[Any] = raw_aliases if isinstance(raw_aliases, list) else []
+    visible_facts = [fact for fact in page.facts if fact.visible(datetime.now(UTC))]
+    names = {str(metadata.get("entity") or ""), *(str(alias) for alias in aliases),
+             *(str(fact.data.get("entity") or "") for fact in visible_facts)}
+    alias_rows = {
+        (doc.archive_id, alias_norm, doc.path, project.casefold(), entity.casefold(), page.page_id)
+        for name in names if (alias_norm := normalize(name))
+        for entity in [str(metadata.get("entity") or name)]
+    }
+    conn.executemany("INSERT OR IGNORE INTO entity_aliases VALUES(?,?,?,?,?,?)", alias_rows)
+    entity_terms = " ".join(code_tokens(" ".join(names)))
     for ordinal, (heading, body) in enumerate(page.passages()):
         conn.execute("INSERT INTO passages VALUES(?,?,?,?,?)", (doc.archive_id, doc.path, ordinal, heading, body))
         if not script:
-            terms = normalize(f"{title} {heading} {body}")
-            conn.execute("INSERT INTO passages_fts VALUES(?,?,?,?)", (doc.archive_id, doc.path, ordinal, terms))
+            fact_keys = " ".join(str(fact.data.get("fact_key") or "") for fact in visible_facts)
+            title_desc_key = " ".join(code_tokens(f"{title} {metadata.get('description', '')} {heading} {fact_keys}"))
+            code = " ".join(code_tokens(f"{title} {heading} {body}"))
+            cjk = " ".join(cjk_tokens(f"{title} {metadata.get('description', '')} {heading} {body}"))
+            conn.execute("INSERT INTO passages_fts VALUES(?,?,?,?,?,?,?)",
+                         (doc.archive_id, doc.path, ordinal, entity_terms, title_desc_key, code, cjk))
     if scope == "active" and not script:
         body = Privacy.redact_for_index(page.visible_body()).text
-        conn.executemany("INSERT OR IGNORE INTO graph_edges VALUES(?,?,?,?,?,?)", (
-            (doc.archive_id, doc.path, link.kind, link.dst, encode_paths(link.dst_paths), link.dst_stem)
+        conn.executemany("INSERT OR IGNORE INTO graph_edges VALUES(?,?,?,?,?,?,?)", (
+            (doc.archive_id, doc.path, link.kind, link.dst, encode_paths(link.dst_paths), link.dst_stem,
+             "links_to" if link.kind == WIKILINK else link.kind)
             for link in extract_page_links(doc.path, body, metadata, root=root)
             if link.kind in (WIKILINK, SOURCE, *PAGE_TARGET_RELATION_KINDS)
         ))

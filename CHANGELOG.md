@@ -1,5 +1,11 @@
 # 变更记录
 
+## 2026-12-08 — v2.1.0：零向量检索与多查询召回
+
+- 完全移除模型依赖、向量 CLI 和向量配置。升级前从 `config.yaml` 删除 `retrieval.embedding` 与 `retrieval.ranking.rrf_weights.vector`；遗留字段会被拒绝，索引统一为 `PRAGMA user_version=3`，索引更新会从 Markdown 重建已知旧版或不完整投影。
+- 加入双通道代码/CJK 分词、别名精确索引、加权 FTS5、多查询 RRF 与 `NO_MEMORY_FOUND` 拒答。
+- 新增五段 SimHash 近重复和矛盾/引用健康度离线 Lint、批量 `bulk-import`、多查询合成评测及别名/tier 指引；五宿主插件统一升至 2.1.0。
+
 ## 2026-12-08 — v2.0.0：单引擎、五工具 MCP 与扁平新页布局
 
 - **破坏性变更**：默认 MCP 工具从 11 个收敛为 `wiki_recall`、`wiki_get`、`wiki_upsert`、`wiki_list`、`wiki_spec`。旧工具映射、参数变化及退役命令见 [README 迁移表](README.md#v1-工具迁移)。

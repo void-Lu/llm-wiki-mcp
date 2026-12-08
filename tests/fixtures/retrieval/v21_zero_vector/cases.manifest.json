@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "dataset_id": "v21-zero-vector-fixture",
+  "revision": "1",
+  "abstention_threshold": 0.5,
+  "status": "fixture"
+}

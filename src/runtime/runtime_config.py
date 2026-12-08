@@ -22,18 +22,6 @@ CONFIG_SCHEMA_VERSION = 1
 QUALITY_GATE_MODES = ("off", "shadow", "enforce")
 DEFAULT_QUALITY_POLICY_VERSION = "query-quality-policy-v0"
 
-# The runtime decoder and the deprecated vector_config compatibility decoder
-# consume this table. Changing it changes both parsing chains together and
-# removes the manual synchronization obligation recorded in 42d73437.
-VECTOR_SETTING_BOUNDS: dict[str, tuple[int | float, int | float, int | float]] = {
-    "batch_size": (16, 1, 256),
-    "max_sequence_length": (256, 64, 8192),
-    "candidate_limit": (50, 1, 500),
-    "rrf_k": (60, 1, 10_000),
-    "min_vector_score": (0.5, -1.0, 1.0),
-}
-
-
 class RuntimeConfigError(RuntimeError):
     def __init__(self, message: str, *, code: str = "missing_vault_root", config_path: Path | None = None):
         super().__init__(message)
@@ -41,22 +29,8 @@ class RuntimeConfigError(RuntimeError):
         self.config_path = config_path
 
 
-@dataclass(frozen=True)
-class EmbeddingSettings:
-    enabled: bool = False
-    provider: str = "local_bge_m3"
-    model_path: Path | None = None
-    index_path: Path | None = None
-    device: str = "cpu"
-    batch_size: int = 16
-    max_sequence_length: int = 256
-    candidate_limit: int = 50
-    rrf_k: int = 60
-    min_vector_score: float = 0.5
-
-
 RRF_WEIGHTS_ENV = "LLM_WIKI_RRF_WEIGHTS"
-RRF_WEIGHT_SOURCES = ("fts", "title", "vector")
+RRF_WEIGHT_SOURCES = ("fts", "title")
 RRF_WEIGHT_BOUNDS = (0.0, 10.0)
 
 
@@ -69,7 +43,6 @@ class RrfWeights:
 
     fts: float = 1.0
     title: float = 1.0
-    vector: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -107,7 +80,6 @@ class QualityGateSettings:
 class RetrievalSettings:
     lexical_enabled: bool = True
     query_version: Literal["v2"] = "v2"
-    embedding: EmbeddingSettings = EmbeddingSettings()
     context: ContextSettings = ContextSettings()
     execution: QueryExecutionSettings = QueryExecutionSettings()
     ranking: RankingSettings = RankingSettings()
@@ -266,39 +238,6 @@ def _safe_version(value: object, default: str, name: str, path: Path) -> str:
     return value
 
 
-def _decode_embedding(value: object, path: Path) -> EmbeddingSettings:
-    raw = _mapping(value or {}, "embedding", path)
-    _unknown_keys(raw, {"enabled", "provider", "model_path", "device", "batch_size", "max_sequence_length", "candidate_limit", "rrf_k", "min_vector_score"}, "embedding", path)
-    provider = raw.get("provider", "local_bge_m3")
-    if provider != "local_bge_m3":
-        raise RuntimeConfigError("only local_bge_m3 embedding is supported", code="vector_provider_unsupported", config_path=path)
-    model_value = raw.get("model_path")
-    if model_value is not None and (not isinstance(model_value, str) or not model_value):
-        raise RuntimeConfigError("embedding.model_path must be a non-empty absolute path", code="invalid_config", config_path=path)
-    model_path = _resolve_required_absolute_path(model_value, description="embedding.model_path") if model_value else None
-    enabled = _bool(raw.get("enabled"), model_path is not None, "embedding.enabled", path)
-    if enabled and (model_path is None or not model_path.is_dir()):
-        raise RuntimeConfigError("configured local embedding model is missing", code="model_missing", config_path=path)
-    device = raw.get("device", "cpu")
-    if not isinstance(device, str) or not device:
-        raise RuntimeConfigError("embedding.device must be a non-empty string", code="invalid_config", config_path=path)
-    return EmbeddingSettings(
-        enabled=enabled,
-        provider=provider,
-        model_path=model_path,
-        device=device,
-        batch_size=_integer(raw.get("batch_size"), *VECTOR_SETTING_BOUNDS["batch_size"], "embedding.batch_size", path),
-        max_sequence_length=_integer(
-            raw.get("max_sequence_length"), *VECTOR_SETTING_BOUNDS["max_sequence_length"], "embedding.max_sequence_length", path
-        ),
-        candidate_limit=_integer(raw.get("candidate_limit"), *VECTOR_SETTING_BOUNDS["candidate_limit"], "embedding.candidate_limit", path),
-        rrf_k=_integer(raw.get("rrf_k"), *VECTOR_SETTING_BOUNDS["rrf_k"], "embedding.rrf_k", path),
-        min_vector_score=_number(
-            raw.get("min_vector_score"), *VECTOR_SETTING_BOUNDS["min_vector_score"], "embedding.min_vector_score", path
-        ),
-    )
-
-
 def _decode_ranking(value: object, path: Path) -> RankingSettings:
     raw = _mapping(value or {}, "retrieval.ranking", path)
     _unknown_keys(raw, {"rrf_weights"}, "retrieval.ranking", path)
@@ -318,7 +257,7 @@ def _decode_ranking(value: object, path: Path) -> RankingSettings:
 def rrf_weights_with_env(base: RrfWeights, environ: Mapping[str, str] | None = None) -> RrfWeights:
     """Apply the optional ``LLM_WIKI_RRF_WEIGHTS`` override to configured weights.
 
-    The value is a comma-separated list such as ``fts=1.2,vector=0.8``; sources
+    The value is a comma-separated list such as ``fts=1.2,title=0.8``; sources
     that are not named keep their configured weight.  An unset or blank value
     returns ``base`` unchanged.
     """
@@ -336,7 +275,7 @@ def rrf_weights_with_env(base: RrfWeights, environ: Mapping[str, str] | None = N
             weight = -1.0
         if not separator or key not in values or not RRF_WEIGHT_BOUNDS[0] <= weight <= RRF_WEIGHT_BOUNDS[1]:
             raise RuntimeConfigError(
-                f"{RRF_WEIGHTS_ENV} must look like fts=1,title=1,vector=1 with weights between {RRF_WEIGHT_BOUNDS[0]} and {RRF_WEIGHT_BOUNDS[1]}",
+                f"{RRF_WEIGHTS_ENV} must look like fts=1,title=1 with weights between {RRF_WEIGHT_BOUNDS[0]} and {RRF_WEIGHT_BOUNDS[1]}",
                 code="invalid_config",
             )
         values[key] = weight
@@ -380,14 +319,13 @@ def _decode_vault(name: str, value: object, path: Path) -> VaultSettings:
     if not isinstance(root, str) or not root:
         raise RuntimeConfigError(f"vaults.{name}.root is required", code="invalid_config", config_path=path)
     retrieval_raw = _mapping(raw.get("retrieval", {}), "retrieval", path)
-    _unknown_keys(retrieval_raw, {"lexical_enabled", "query_version", "embedding", "context", "execution", "ranking"}, "retrieval", path)
+    _unknown_keys(retrieval_raw, {"lexical_enabled", "query_version", "context", "execution", "ranking"}, "retrieval", path)
     query_version = retrieval_raw.get("query_version", "v2")
     if query_version != "v2":
         raise RuntimeConfigError("retrieval.query_version only supports v2", code="invalid_config", config_path=path)
     lexical_enabled = _bool(retrieval_raw.get("lexical_enabled"), True, "retrieval.lexical_enabled", path)
-    embedding = _decode_embedding(retrieval_raw.get("embedding", {}), path)
-    if not lexical_enabled and not embedding.enabled:
-        raise RuntimeConfigError("retrieval.lexical_enabled=false requires local embedding to be enabled", code="invalid_config", config_path=path)
+    if not lexical_enabled:
+        raise RuntimeConfigError("retrieval.lexical_enabled must remain true", code="invalid_config", config_path=path)
     context_raw = _mapping(retrieval_raw.get("context", {}), "retrieval.context", path)
     _unknown_keys(context_raw, {"response_mode", "hard_budget_tokens"}, "retrieval.context", path)
     response_mode = context_raw.get("response_mode", "context_pack")
@@ -435,7 +373,6 @@ def _decode_vault(name: str, value: object, path: Path) -> VaultSettings:
         retrieval=RetrievalSettings(
             lexical_enabled=lexical_enabled,
             query_version=query_version,
-            embedding=embedding,
             context=ContextSettings(response_mode=response_mode, hard_budget_tokens=_integer(context_raw.get("hard_budget_tokens"), 16_000, 512, 200_000, "retrieval.context.hard_budget_tokens", path)),
             execution=QueryExecutionSettings(
                 max_concurrency=_integer(execution_raw.get("max_concurrency"), 4, 1, 32, "retrieval.execution.max_concurrency", path),
@@ -552,13 +489,6 @@ class ConfigRegistry:
             "retrieval": {
                 "lexical_enabled": settings.retrieval.lexical_enabled,
                 "query_version": settings.retrieval.query_version,
-                "embedding": {
-                    "enabled": settings.retrieval.embedding.enabled,
-                    "provider": settings.retrieval.embedding.provider,
-                    "model_configured": settings.retrieval.embedding.model_path is not None,
-                    "model_available": bool(settings.retrieval.embedding.model_path and settings.retrieval.embedding.model_path.exists()),
-                    "device": settings.retrieval.embedding.device,
-                },
                 "context": {"response_mode": settings.retrieval.context.response_mode, "hard_budget_tokens": settings.retrieval.context.hard_budget_tokens},
                 "ranking": ranking_public_status(settings.retrieval.ranking),
             },

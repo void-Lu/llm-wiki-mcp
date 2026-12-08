@@ -5,6 +5,13 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
+from importlib import import_module
+from typing import Any
+
+try:
+    _jieba: Any | None = import_module("jieba")
+except ImportError:
+    _jieba = None
 
 _LATIN_OR_CODE = re.compile(r"[a-z0-9_]+")
 _CJK_RUN = re.compile(r"[一-鿿]+")
@@ -271,22 +278,34 @@ def edit_distance(left: str, right: str) -> int:
     return previous[-1]
 
 
+def code_tokens(text: str) -> list[str]:
+    """Return identifiers and their stable code-name components."""
+    lowered = _NAMESPACE_WILDCARD.sub(" ", text)
+    values: list[str] = []
+    for identifier in re.findall(r"[A-Za-z0-9]+(?:[_./-][A-Za-z0-9]+)*", lowered):
+        values.append(identifier.casefold())
+        parts = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", " ", identifier)
+        values.extend(part.casefold() for part in re.split(r"[_./-]+|\s+", parts) if part)
+    return list(dict.fromkeys(value for value in values if value not in _STOPWORDS))
+
+
+def cjk_tokens(text: str) -> list[str]:
+    """Use optional jieba terms plus deterministic CJK bigrams."""
+    values: list[str] = []
+    if _jieba is not None:
+        values.extend(
+            token.casefold()
+            for token in _jieba.cut_for_search(text)
+            if isinstance(token, str) and _CJK_RUN.fullmatch(token)
+        )
+    for run in _CJK_RUN.findall(text.casefold()):
+        values.extend([run] if len(run) == 1 else [run[index : index + 2] for index in range(len(run) - 1)])
+    return list(dict.fromkeys(values))
+
+
 def tokens(text: str) -> list[str]:
-    """Return stable English/code tokens and CJK unigrams/bigrams.
-
-    SQLite's default tokenizer does not provide a portable Chinese analyser.
-    Pre-tokenising keeps FTS behaviour stable across all supported platforms.
-    """
-
-    # Namespace wildcards are a discovery directive, not a namespace FTS
-    # term.  Removing the whole expression prevents ``N/*`` from becoming a
-    # broad query for the ordinary token ``n``.
-    lowered = _NAMESPACE_WILDCARD.sub(" ", text.casefold())
-    latin = [value for value in _LATIN_OR_CODE.findall(lowered) if value not in _STOPWORDS]
-    cjk: list[str] = []
-    for run in _CJK_RUN.findall(lowered):
-        cjk.append(run) if len(run) == 1 else cjk.extend(run[index : index + 2] for index in range(len(run) - 1))
-    return latin + cjk
+    """Return stable code and CJK tokens for SQLite's portable FTS index."""
+    return list(dict.fromkeys((*code_tokens(text), *cjk_tokens(text))))
 
 
 def normalize(text: str | Iterable[str]) -> str:
