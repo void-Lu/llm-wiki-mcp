@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from common.privacy_policy import PrivacyPolicy, project_public_result as _project_public_result
 from common.redaction import redact_sensitive_text
+from common.vault_names import VAULT_PATH_ERROR, vault_path_error_message
 
 
 _SAFE_CODE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
@@ -33,6 +34,7 @@ _ERROR_MESSAGES: dict[str, str] = {
     "query_cancelled": "query was cancelled",
     "query_capacity_exhausted": "query capacity is exhausted",
     "unknown_vault": "the requested vault is not configured",
+    "vault_path_not_name": VAULT_PATH_ERROR,
     "validation_error": "the request is invalid",
     "internal_error": "the operation could not be completed",
     "invalid_action": "the requested action is invalid",
@@ -262,7 +264,8 @@ class PublicError:
         code = _safe_code(getattr(exc, "code", None), fallback_code)
         if not getattr(exc, "code", None):
             code = fallback_code
-        return cls(code, _message_for(code), code in _RETRYABLE_CODES, correlation or new_correlation_id())
+        message = vault_path_error_message(getattr(exc, "logical_vault", None)) if code == "vault_path_not_name" else _message_for(code)
+        return cls(code, message, code in _RETRYABLE_CODES, correlation or new_correlation_id())
 
     @classmethod
     def from_payload(cls, payload: Mapping[str, Any], *, fallback_code: str = "internal_error") -> "PublicError":
@@ -316,13 +319,17 @@ def public_error(
     *,
     message: str | None = None,
     correlation: str | None = None,
+    logical_vault: str | None = None,
 ) -> dict[str, object]:
     normalized = _safe_code(code)
+    error_message = _message_for(normalized)
+    if normalized == "validation_error" and message is not None and _safe_unknown_argument_message(message):
+        error_message = message
+    elif normalized == "vault_path_not_name":
+        error_message = vault_path_error_message(logical_vault)
     error = PublicError(
         normalized,
-        message if normalized == "validation_error" and message is not None
-        and _safe_unknown_argument_message(message)
-        else _message_for(normalized),
+        error_message,
         normalized in _RETRYABLE_CODES,
         correlation or new_correlation_id(),
     )

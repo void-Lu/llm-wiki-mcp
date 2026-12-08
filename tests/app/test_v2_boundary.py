@@ -16,7 +16,7 @@ from mcp.types import CallToolResult
 from app import cli as app_cli
 from app.instructions import SERVER_INSTRUCTIONS
 from app import server as app_server
-from engine.files import digest
+from engine.files import EngineError, digest
 from engine.index import IndexStore
 from engine.store import Store
 from eval.bench import _tree, stdio_session
@@ -77,6 +77,36 @@ def test_server_configuration_is_an_immutable_process_snapshot(tmp_path: Path, m
     assert app_server._engine_config("fixture").vault.root == first.resolve()
 
 
+def test_server_engine_uses_graph_expansion_from_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config_dir = tmp_path / "config"
+    config_path = config_dir / "config.yaml"
+    root = tmp_path / "vault"
+    _seed(root, "wiki/global/catalog.md", "# Dispatch Catalog\n\nRegistry for outgoing pickups.")
+    _seed(root, "wiki/global/team.md", "# Dock Team\n\nMaintains the manifest. See [[catalog]].")
+    IndexStore(root).rebuild()
+    write_global_config(config_path, vault_name="fixture", vault_root=root,
+                        retrieval={"graph_expansion": False})
+    monkeypatch.setenv("LLM_WIKI_CONFIG_DIR", str(config_dir))
+    monkeypatch.setattr(app_server, "_config_snapshot", None)
+
+    async def recall_paths() -> set[str]:
+        response = await app_server.mcp.call_tool("wiki_recall", {"query": "outgoing pickups", "limit": 10})
+        assert not response.is_error
+        assert isinstance(response.structured_content, dict)
+        assert response.structured_content["ok"] is True
+        return {hit["path"] for hit in response.structured_content["hits"]}
+
+    without_graph = anyio.run(recall_paths)
+    assert "wiki/global/catalog.md" in without_graph
+    assert "wiki/global/team.md" not in without_graph
+
+    write_global_config(config_path, vault_name="fixture", vault_root=root,
+                        retrieval={"graph_expansion": True})
+    monkeypatch.setattr(app_server, "_config_snapshot", None)
+    with_graph = anyio.run(recall_paths)
+    assert "wiki/global/team.md" in with_graph
+
+
 def test_call_tool_uses_selected_engine_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     config_path = tmp_path / "config.yaml"
     write_global_config(config_path, vault_name="fixture", vault_root=tmp_path / "vault")
@@ -93,24 +123,77 @@ def test_call_tool_uses_selected_engine_timeout(tmp_path: Path, monkeypatch: pyt
     assert payload["code"] == "query_timeout"
 
 
+def test_call_tool_explains_vault_path_misuse(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config_dir = tmp_path / "config"
+    root = tmp_path / "registered-vault"
+    write_global_config(config_dir / "config.yaml", vault_name="primary", vault_root=root)
+    monkeypatch.setenv("LLM_WIKI_CONFIG_DIR", str(config_dir))
+    monkeypatch.setattr(app_server, "_config_snapshot", None)
+
+    async def call() -> dict[str, Any]:
+        response = await app_server.mcp.call_tool("wiki_list", {"vault": str(root)})
+        assert isinstance(response.structured_content, dict)
+        return response.structured_content
+
+    payload = anyio.run(call)
+    assert payload["code"] == "vault_path_not_name"
+    assert "primary" in payload["message"]
+    assert "default vault" in payload["message"]
+    assert str(root) not in payload["message"]
+
+
+@pytest.mark.parametrize("sensitive_name", ["sk-1234567890ab", "13800138000"])
+def test_call_tool_keeps_friendly_error_for_sensitive_vault_name(
+    sensitive_name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config_dir = tmp_path / "config"
+    root = tmp_path / "registered-vault"
+    write_global_config(config_dir / "config.yaml", vault_name=sensitive_name, vault_root=root)
+    monkeypatch.setenv("LLM_WIKI_CONFIG_DIR", str(config_dir))
+    monkeypatch.setattr(app_server, "_config_snapshot", None)
+
+    async def call() -> dict[str, Any]:
+        response = await app_server.mcp.call_tool("wiki_list", {"vault": str(root)})
+        assert isinstance(response.structured_content, dict)
+        return response.structured_content
+
+    payload = anyio.run(call)
+    assert payload["code"] == "vault_path_not_name"
+    assert "logical name only" in payload["message"]
+    assert sensitive_name not in payload["message"]
+    assert payload["message"] != "The operation could not be completed."
+
+
+def test_cli_explains_vault_path_misuse(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    config_dir = tmp_path / "config"
+    root = tmp_path / "registered-vault"
+    write_global_config(config_dir / "config.yaml", vault_name="primary", vault_root=root)
+
+    payload = _cli(config_dir, "status", "--vault", str(root), monkeypatch=monkeypatch, capsys=capsys)
+
+    assert payload["code"] == "vault_path_not_name"
+    assert "primary" in payload["message"]
+    assert str(root) not in payload["message"]
+
+
 def test_cli_init_rebuild_and_status_preserve_legacy_vault(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     root = tmp_path / "vault"
     cfg = tmp_path / "config"
     options = ("--root", str(root))
-    assert _cli(cfg, "init", *options, "--no-set-env", monkeypatch=monkeypatch, capsys=capsys)["ok"]
+    assert _cli(cfg, "init", *options, monkeypatch=monkeypatch, capsys=capsys)["ok"]
     assert (root / "wiki/memories/brief.md").is_file()
     before = _tree(tmp_path)
     assert not any(path.endswith(("/index.md", "/_index.md", "/overview.md", "/log.md")) for path in before)
-    assert _cli(cfg, "init", *options, "--no-set-env", monkeypatch=monkeypatch, capsys=capsys)["ok"]
+    assert _cli(cfg, "init", *options, monkeypatch=monkeypatch, capsys=capsys)["ok"]
     assert _tree(tmp_path) == before
     assert _cli(cfg, "status", *options, monkeypatch=monkeypatch, capsys=capsys)["scopes"]["active"]["code"] == "index_missing"
     assert _tree(tmp_path) == before
     for path in (PAGE, "wiki/log.md", "wiki/index.md", "wiki/global/_index.md", "wiki/overview.md"):
         _seed(root, path, "# Historical bytes\r\n\r\nPreserve manual content.\r\n")
     facts = _tree(root / "wiki")
-    assert _cli(cfg, "init", *options, "--no-set-env", monkeypatch=monkeypatch, capsys=capsys)["ok"]
+    assert _cli(cfg, "init", *options, monkeypatch=monkeypatch, capsys=capsys)["ok"]
     assert _cli(cfg, "index", "build", *options, monkeypatch=monkeypatch, capsys=capsys)["ok"]
     assert _tree(root / "wiki") == facts
     before = _tree(root)
@@ -121,6 +204,13 @@ def test_cli_init_rebuild_and_status_preserve_legacy_vault(
     assert _cli(cfg, "index", "status", *options, monkeypatch=monkeypatch, capsys=capsys)["ok"]
     assert _cli(cfg, "index", "update", *options, monkeypatch=monkeypatch, capsys=capsys)["ok"]
     assert _tree(root) == before
+
+
+def test_cli_no_longer_accepts_no_set_env() -> None:
+    with pytest.raises(SystemExit):
+        app_cli._parser().parse_args(["init", "--no-set-env"])
+    with pytest.raises(SystemExit):
+        app_cli._parser().parse_args(["config", "rename-vault", "--to", "new", "--no-set-env"])
 
 
 def test_stdio_five_tools_conflicts_readback_and_strict_validation(tmp_path: Path) -> None:
@@ -150,6 +240,11 @@ def test_stdio_five_tools_conflicts_readback_and_strict_validation(tmp_path: Pat
             assert "wiki/projects" in (list_tool.description or "")
             assert "project_index" in (list_tool.description or "")
             assert all(not tool.input_schema["additionalProperties"] for tool in tools)
+            for tool in tools:
+                vault_description = tool.input_schema["properties"]["vault"]["description"]
+                assert "Logical Vault name only" in vault_description
+                assert "null" in vault_description
+                assert "filesystem paths" in vault_description.lower()
 
             async def call(name: str, **kwargs: Any) -> CallToolResult:
                 result = await session.call_tool("wiki_" + name, kwargs)
@@ -364,6 +459,76 @@ def test_project_spec_mirror_deletes_only_in_scope_pages(tmp_path: Path) -> None
         "wiki/entities/shared-specs/general/specs/common/a.md",
     ):
         assert (root / path).is_file(), path
+
+
+def test_wiki_spec_skip_placeholders_is_preview_only_and_strict(tmp_path: Path) -> None:
+    root = tmp_path / "vault"
+    source = tmp_path / "specs"
+    _seed(source, "template.md", "# Guidelines\n\n<!-- Document... -->\nTODO")
+    _seed(source, "real.md", "# Orchid protocol\n\nVerify the inbound manifest.")
+    _seed(source, "general/specs/common/template.md", "<!-- Document... -->\nTBD")
+    _seed(source, "general/specs/common/real.md", "# Shared orchid protocol\n\nVerify inbound manifests.")
+    _seed(source, "general/scripts/normalize.py", b'print("script sentinel")\r\n')
+
+    async def exercise() -> None:
+        async with stdio_session(root) as (session, _details):
+            tool = next(item for item in (await session.list_tools()).tools if item.name == "wiki_spec")
+            assert "skip_placeholders" in tool.input_schema["properties"]
+            assert "Preview only" in tool.input_schema["properties"]["skip_placeholders"]["description"]
+
+            async def payload(action: str, mode: str = "sync", **kwargs: Any) -> dict[str, Any]:
+                result = await session.call_tool("wiki_spec", {"mode": mode, "action": action, **kwargs})
+                assert isinstance(result.structured_content, dict), result
+                return result.structured_content
+
+            default = await payload("preview", source_root=str(source), project="sample", skip_placeholders=None)
+            assert {change["action"] for change in default["changes"]} == {"create"}
+            assert str(source) not in json.dumps(default)
+            assert str(root) not in json.dumps(default)
+
+            preview = await payload("preview", source_root=str(source), project="sample", skip_placeholders=True)
+            assert preview["changes"] == [
+                {"path": "wiki/projects/sample/specs/general/specs/common/real.md", "action": "create"},
+                {"path": "wiki/projects/sample/specs/general/specs/common/template.md", "action": "skip_placeholder"},
+                {"path": "wiki/projects/sample/specs/real.md", "action": "create"},
+                {"path": "wiki/projects/sample/specs/template.md", "action": "skip_placeholder"}
+            ]
+            assert str(source) not in json.dumps(preview)
+            assert str(root) not in json.dumps(preview)
+            applied = await payload("apply", confirm_plan_id=preview["plan_id"])
+            assert applied["status"] == "committed"
+            assert (root / "wiki/projects/sample/specs/real.md").is_file()
+            assert not (root / "wiki/projects/sample/specs/template.md").exists()
+
+            for value in (False, True):
+                assert (await payload("apply", confirm_plan_id=preview["plan_id"],
+                                      skip_placeholders=value))["code"] == "invalid_spec_request"
+                assert (await payload("discard", confirm_plan_id=preview["plan_id"],
+                                      skip_placeholders=value))["code"] == "invalid_spec_request"
+                for action in ("apply", "discard"):
+                    with pytest.raises(EngineError, match="invalid_spec_request"):
+                        app_server.wiki_spec(mode="sync", action=action, confirm_plan_id="a" * 32,
+                                             skip_placeholders=value)
+            for value in ("true", 1):
+                assert (await payload("preview", source_root=str(source), project="sample",
+                                      skip_placeholders=value))["code"] == "validation_error"
+
+            shared = await payload("preview", mode="shared", source_root=str(source), skip_placeholders=True)
+            shared_actions = {change["path"]: change["action"] for change in shared["changes"]}
+            assert shared_actions == {
+                "wiki/entities/shared-specs/general/scripts/normalize.py": "create",
+                "wiki/entities/shared-specs/general/specs/common/real.md": "create",
+                "wiki/entities/shared-specs/general/specs/common/template.md": "skip_placeholder",
+            }
+            assert str(source) not in json.dumps(shared)
+            assert str(root) not in json.dumps(shared)
+            shared_applied = await payload("apply", mode="shared", confirm_plan_id=shared["plan_id"])
+            assert shared_applied["status"] == "committed"
+            assert (root / "wiki/entities/shared-specs/general/specs/common/real.md").is_file()
+            assert not (root / "wiki/entities/shared-specs/general/specs/common/template.md").exists()
+            assert (root / "wiki/entities/shared-specs/general/scripts/normalize.py").read_bytes() == b'print("script sentinel")\n'
+
+    anyio.run(exercise)
 
 
 def test_shared_spec_scope_mirror_preview_apply_and_readback(tmp_path: Path) -> None:

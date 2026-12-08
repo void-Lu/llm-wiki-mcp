@@ -15,7 +15,7 @@ Use `general` or `netsuite` scope and `common` or `scenarios` tier. Preserve pro
 
 ## Add or update shared content
 
-Update shared Markdown and scripts in the authorized source tree, then use `wiki_spec(mode="shared", action="preview", vault=<logical name>, source_root=<absolute path>)`. The canonical layout is `<source_root>/<scope>/specs/<tier>/<file>.md` and `<source_root>/<scope>/scripts/<file>`; the legacy flat `specs/...` and `scripts/...` source layout remains supported. Review every create, update, and delete, including legacy flat-page removals. Only source subtrees represented in the preview are managed; include the complete intended contents for each managed subtree. Apply only an authorized, conflict-free plan with `wiki_spec(mode="shared", action="apply", vault=<logical name>, confirm_plan_id=<plan id>)`.
+Update shared Markdown and scripts in the authorized source tree, then use `wiki_spec(mode="shared", action="preview", vault=<logical name>, source_root=<absolute path>)`. Preview may opt into `skip_placeholders=true` (default `false`) to list empty and placeholder-only Markdown as `skip_placeholder`; those paths are neither written nor used to delete existing mirrors. Shared mode always treats `scripts/` as assets, and a `<scope>/specs/` subtree containing only skipped files remains unmanaged. The canonical layout is `<source_root>/<scope>/specs/<tier>/<file>.md` and `<source_root>/<scope>/scripts/<file>`; the legacy flat `specs/...` and `scripts/...` source layout remains supported. Review every create, update, and delete, including legacy flat-page removals. Only source subtrees represented in the preview are managed; include the complete intended contents for each managed subtree. Apply only an authorized, conflict-free plan with `wiki_spec(mode="shared", action="apply", vault=<logical name>, confirm_plan_id=<plan id>)`.
 
 Do not write shared-spec destinations with `wiki_upsert`. Use `wiki_upsert` for ordinary Wiki pages outside the shared-spec tree.
 
@@ -23,7 +23,7 @@ Do not include secrets or project-only rules. Keep frontmatter and source proven
 
 ## Sync project specifications
 
-Read [sync-contract](references/sync-contract.md) before mirroring. `wiki_spec(mode="sync")` copies Markdown from the authorized project source root to `wiki/projects/<project>/specs/`; a missing source page deletes its mirror. Preview first and inspect each deletion. Pass `exclude_paths` only on preview to preserve intentionally out-of-scope subtrees.
+Read [sync-contract](references/sync-contract.md) before mirroring. `wiki_spec(mode="sync")` copies Markdown from the authorized project source root to `wiki/projects/<project>/specs/`; a missing source page deletes its mirror. Preview first and inspect each deletion. Pass `skip_placeholders=true` on preview to skip empty or placeholder-only files while preserving existing mirrors; the option defaults to `false` and is unavailable on apply/discard. Pass `exclude_paths` only on preview to preserve intentionally out-of-scope subtrees.
 
 For adoption or script distribution, read [project-adoption](references/project-adoption.md). For moves, deletions, or downgrades, also read [document-migration](references/document-migration.md).
 

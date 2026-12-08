@@ -73,16 +73,17 @@ def _tokens(text: str) -> dict[str, int | str]:
 
 @asynccontextmanager
 async def stdio_session(
-    root: Path, src: Path = CANDIDATE_SRC, *, graph: bool = True,
+    root: Path, src: Path = CANDIDATE_SRC, *, graph: bool = True, legacy: bool = False,
 ) -> AsyncIterator[tuple[ClientSession, dict[str, Any]]]:
     with TemporaryDirectory(prefix="wiki-eval-config-") as config:
         write_global_config(Path(config) / "config.yaml", vault_name="fixture", vault_root=root,
+                            retrieval=None if legacy else {"graph_expansion": graph},
                             telemetry={"enabled": False}, tool_profile="core")
         params = StdioServerParameters(
             command=sys.executable, args=["-m", "app.cli", "server"],
             env={**os.environ, "PYTHONPATH": str(src), "LLM_WIKI_CONFIG_DIR": config,
-                 "LLM_WIKI_VAULT_ROOT": str(root), "LLM_WIKI_DEFAULT_VAULT_ROOT": str(root),
-                 "LLM_WIKI_NO_GRAPH_EXPANSION": "0" if graph else "1"},
+                 "LLM_WIKI_DEFAULT_VAULT_ROOT": str(root),
+                 **({"LLM_WIKI_VAULT_ROOT": str(root)} if legacy else {})},
             cwd=src.parent,
         )
         try:
@@ -214,7 +215,7 @@ async def _measure(
         for item in case.relevant:
             if item.path not in corp and case.scope != "archive":
                 raise EngineError("relevant_path_missing")
-    async with stdio_session(root, src, graph=graph) as (session, handshake):
+    async with stdio_session(root, src, graph=graph, legacy=legacy) as (session, handshake):
         rows: dict[str, dict[str, Any]] = {}
         locators: set[tuple[str, str, str, str]] = set()
         for repeat in range(repeats):
@@ -332,11 +333,12 @@ async def _write_samples(src: Path, samples: int, *, legacy: bool = False) -> di
             [sys.executable, "-m", "app.cli", "index", "build", "--scope", "active",
              "--vault" if legacy else "--root", str(root)],
             env={**os.environ, "PYTHONPATH": str(src), "LLM_WIKI_CONFIG_DIR": directory,
-                 "LLM_WIKI_VAULT_ROOT": str(root)}, cwd=src.parent, check=False,
+                 **({"LLM_WIKI_VAULT_ROOT": str(root)} if legacy else {})},
+            cwd=src.parent, check=False,
         )
         if cli.returncode:
             raise EngineError("write_benchmark_index_failed")
-        async with stdio_session(root, src) as (session, _):
+        async with stdio_session(root, src, legacy=legacy) as (session, _):
             outcomes: dict[int, dict[str, Any]] = {}
 
             async def write(number: int) -> None:

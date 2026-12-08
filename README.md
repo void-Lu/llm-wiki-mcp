@@ -23,7 +23,7 @@ uv run llm-wiki-mcp-server
 | `wiki_get` | 按 Vault 相对路径或持久页面 ID 精确读取，并支持绑定内容 hash 的 UTF-8 续读。 |
 | `wiki_upsert` | 统一创建、更新、摄入、归档、恢复等变更；CAS、幂等和硬冲突检查由服务端执行。 |
 | `wiki_list` | 按 active、raw、archive 物理范围列举并分页；`include_status=true` 查看现有索引状态。 |
-| `wiki_spec` | 预览、应用或丢弃项目规范镜像和共享规范变更。 |
+| `wiki_spec` | 预览、应用或丢弃项目规范镜像和共享规范变更；preview 可选 `skip_placeholders=true`（默认 false），以 `skip_placeholder` 标注并双向跳过空白或纯占位 Markdown；shared 模式始终豁免 `scripts/`。 |
 
 正常无冲突变更可在一次 `wiki_upsert` 调用内提交。硬冲突、来源移除、受保护字段变更、破坏性缩减或重复页风险会阻断写入；需要确认的操作先返回计划，再用 `confirm_plan_id` 确认。MCP Server 不调用 LLM。工具 schema 与冲突细节见 [后端规范](.trellis/spec/backend/index.md) 和 [ADR-0019](docs/adr/0019-v2-engine-and-mcp-contract.md)。
 
@@ -52,7 +52,7 @@ uv run llm-wiki-mcp-server
 
 ## 配置
 
-CLI 的 `--vault <name>` 选择用户配置中的逻辑 Vault，`--root <absolute-path>` 可显式指定本地目录。默认 Vault 可通过 `LLM_WIKI_VAULT_ROOT` 或 CLI `init` 设置；开发测试可用 `LLM_WIKI_CONFIG_DIR` 隔离全局配置。
+CLI 的 `--vault <name>` 选择用户配置中的逻辑 Vault，`--root <absolute-path>` 可显式指定本地目录。未配置默认 Vault 时，服务使用 `~/Documents/llm-wiki-vault`（Windows 为 `%USERPROFILE%\Documents\llm-wiki-vault`）；运行 `llm-wiki-mcp init` 可自定义路径或注册多个 Vault。设置写入用户级 `config.yaml`。
 
 ## CLI
 

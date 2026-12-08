@@ -169,7 +169,8 @@ class Store:
                 return _error("plan_intent_drift")
             if entry in SPEC_ENTRIES:
                 current = self._prepare(plan.ops, entry)
-                if current.changes != plan.batch.changes or current.read_set != plan.batch.read_set:
+                if (current.changes != plan.batch.changes or current.read_set != plan.batch.read_set
+                        or current.skipped_placeholders != plan.batch.skipped_placeholders):
                     return _error("plan_base_mismatch")
             if plan.inputs != self._inputs(plan.batch, plan.ops):
                 return _error("plan_base_mismatch")
@@ -191,11 +192,13 @@ class Store:
                 return {"ok": True, "status": "confirmation_required", "plan_id": identifier,
                         "conflicts": sorted(batch.conflicts), "results": batch.results,
                         **({"conflict_details": batch.conflict_details} if batch.conflict_details else {}),
-                        "changes": [
-                            {"path": path, "action": "delete" if data is None else
-                             "update" if batch.read_set[path] is not None else "create"}
-                            for path, data in sorted(batch.changes.items())
-                        ]}
+                        "changes": sorted([
+                            *({"path": path, "action": "delete" if data is None else
+                              "update" if batch.read_set[path] is not None else "create"}
+                              for path, data in batch.changes.items()),
+                            *({"path": path, "action": "skip_placeholder"}
+                              for path in batch.skipped_placeholders),
+                        ], key=lambda item: item["path"])}
         self._verify_reads(batch)
         record = {
             "schema_version": 1, "operation_id": uuid4().hex, "request_id": key, "intent": intent,
@@ -221,9 +224,12 @@ class Store:
         if entry in SPEC_ENTRIES:
             if len(ops) != 1 or kind != "spec" or entry not in {"wiki_spec", f"wiki_spec:{op['mode']}"}:
                 raise EngineError("invalid_spec_request")
+            if not isinstance(op.get("skip_placeholders", False), bool):
+                raise EngineError("invalid_spec_request")
             return plan_specs(
                 self.root, Path(op["source_root"]).expanduser().absolute(),
                 mode=op["mode"], project=op.get("project", ""), exclude_paths=tuple(op.get("exclude_paths", ())),
+                skip_placeholders=op.get("skip_placeholders", False),
             )
         if kind in {"archive", "restore"} and len(ops) == 1:
             if kind == "archive":

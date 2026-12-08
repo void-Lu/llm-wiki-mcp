@@ -26,8 +26,8 @@ $wikiPluginBundle = (Resolve-Path dist/wiki-plugins).Path
 
 ## 零配置 Vault、自定义初始化与重命名
 
-- **全新环境免 `init` 自动启动**：若本机既未配置 `config.yaml`（`default_vault`）也未设置 `LLM_WIKI_VAULT_ROOT`，首次拉起内置 MCP 服务会自动创建默认目录 `%USERPROFILE%\Documents\llm-wiki-vault`（macOS/Linux 为 `~/Documents/llm-wiki-vault`），写入用户级 `config.yaml`，并在 Windows 上同步设置用户级环境变量 `LLM_WIKI_VAULT_ROOT`。
-- **尊重已有用户配置**：如果本机已存在 `config.yaml` 的 `default_vault` 或已设置 `LLM_WIKI_VAULT_ROOT`，服务端直接沿用用户配置，不会覆盖或新建默认目录。
+- **全新环境免 `init` 自动启动**：若本机尚无 `config.yaml` 默认 Vault，服务使用默认目录 `%USERPROFILE%\Documents\llm-wiki-vault`（macOS/Linux 为 `~/Documents/llm-wiki-vault`）。
+- **尊重已有用户配置**：如果本机已在 `config.yaml` 配置默认 Vault，服务端沿用该配置。
 - **运行数据与缓存落在 Vault 内**：所有 SQLite 状态库、检索索引、缓存和归档都位于 `<vault>/.llm-wiki/` 与 `<vault>/archives/`，不写入插件目录。
 
 如需预先温热 `uv` 缓存（避免宿主首次启动下载依赖超时）、自定义 vault 路径，或重命名本地 vault：
@@ -40,7 +40,7 @@ $req = Join-Path $hostDir "server\constraints.txt"
 # 无参一键初始化（自动 mkdir 默认目录，兼预热缓存）；也可传 --vault / --root
 uvx --python ">=3.11" --with-requirements $req --from $wheel llm-wiki-mcp init
 
-# 修改本地 vault 名称（默认同步重命名本地目录、config.yaml 与 LLM_WIKI_VAULT_ROOT；仅改逻辑名可加 --keep-dir）
+# 修改本地 vault 名称（默认重命名本地目录和 config.yaml；仅改逻辑名可加 --keep-dir）
 uvx --python ">=3.11" --with-requirements $req --from $wheel llm-wiki-mcp config rename-vault --to my-wiki
 ```
 

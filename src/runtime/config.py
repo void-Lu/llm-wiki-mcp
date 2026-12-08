@@ -12,7 +12,6 @@ from runtime.runtime_config import (
     RuntimeConfigError,
     VaultSettings,
     ranking_public_status,
-    rrf_weights_with_env,
 )
 
 DEFAULT_TIMEOUT_SECONDS = 300.0
@@ -44,7 +43,7 @@ class EngineConfig:
             root = default_vault_root()
             selected = ResolvedVault(root.name, root, VaultSettings(root.name, root), "default")
         ranking = selected.settings.retrieval.ranking
-        return cls(selected, rrf_weights_with_env(ranking.rrf_weights), {
+        return cls(selected, ranking.rrf_weights, {
             "resolution_source": selected.resolution_source,
             "ranking": ranking_public_status(ranking),
             "runtime": RUNTIME_PROVENANCE.to_public_dict(),

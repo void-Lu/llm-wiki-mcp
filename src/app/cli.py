@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sqlite3
 from collections.abc import Sequence
 from pathlib import Path
@@ -12,7 +11,7 @@ from uuid import uuid4
 
 import yaml
 
-from app.public_contracts import emit_diagnostic, public_error
+from app.public_contracts import PublicError, emit_diagnostic
 from archive.archive_models import ArchiveError
 from common.privacy import Privacy
 from engine.archive import bundles
@@ -22,10 +21,8 @@ from engine.index import SCOPES, IndexStore, Scope
 from engine.lint import lint_vault
 from engine.store import Store
 from runtime.config import EngineConfig
-from runtime.platform_paths import default_vault_root, persist_user_env_var, read_user_env_var
-from runtime.runtime_config import (
-    VAULT_ROOT_ENV, ConfigRegistry, RuntimeConfigError, rename_global_config_vault, write_global_config,
-)
+from runtime.platform_paths import default_vault_root
+from runtime.runtime_config import ConfigRegistry, RuntimeConfigError, rename_global_config_vault, write_global_config
 from runtime.runtime_provenance import RUNTIME_PROVENANCE
 
 
@@ -43,7 +40,6 @@ def _parser() -> argparse.ArgumentParser:
     init.add_argument("--vault", help="Logical name")
     init.add_argument("--root", type=Path)
     init.add_argument("--default", action="store_true")
-    init.add_argument("--no-set-env", action="store_true")
     _vault_option(commands.add_parser("status", help="Read index status"))
     _vault_option(commands.add_parser("recover", help="Resume the pending commit"))
     lint = commands.add_parser("lint", help="Run read-only Vault health checks")
@@ -57,7 +53,6 @@ def _parser() -> argparse.ArgumentParser:
     rename.add_argument("--from", dest="from_vault")
     rename.add_argument("--to", required=True)
     rename.add_argument("--keep-dir", action="store_true")
-    rename.add_argument("--no-set-env", action="store_true")
     for name in ("index",):
         actions = commands.add_parser(name).add_subparsers(dest="action", required=True)
         for action in ("build", "update", "status"):
@@ -98,7 +93,6 @@ def _parser() -> argparse.ArgumentParser:
 def _init(args: argparse.Namespace) -> dict[str, Any]:
     registry = ConfigRegistry.from_file()
     configured = registry.config.vaults.get(args.vault or registry.config.default_vault or "")
-    env_root = os.environ.get(VAULT_ROOT_ENV) or read_user_env_var(VAULT_ROOT_ENV)
     if args.vault:
         if (args.vault.strip() != args.vault or not args.vault or args.vault.startswith(".")
                 or any(char in args.vault for char in '/\\<>:"|?*')):
@@ -106,7 +100,7 @@ def _init(args: argparse.Namespace) -> dict[str, Any]:
     root = args.root or (configured.root if configured else None)
     if root is None:
         default = default_vault_root()
-        root = Path(env_root) if env_root else default.with_name(args.vault) if args.vault else default
+        root = default.with_name(args.vault) if args.vault else default
     root = _absolute(root)
     name = args.vault or (configured.name if configured and configured.root == root else root.name)
     if configured and configured.name == name and configured.root != root:
@@ -123,8 +117,6 @@ def _init(args: argparse.Namespace) -> dict[str, Any]:
     make_default = args.default or registry.config.default_vault is None
     if not configured or configured.name != name or (make_default and registry.config.default_vault != name):
         write_global_config(registry.config_path, vault_name=name, vault_root=root, make_default=make_default)
-    if not args.no_set_env and (make_default or not env_root):
-        persist_user_env_var(VAULT_ROOT_ENV, str(root))
     return {"ok": True, "vault": name}
 
 
@@ -133,15 +125,10 @@ def _config(args: argparse.Namespace) -> dict[str, Any]:
     if args.action == "validate":
         return {"ok": True, "schema_version": registry.config.schema_version}
     if args.action == "rename-vault":
-        path, old, old_root, new_root, moved = rename_global_config_vault(
+        _, old, _, _, moved = rename_global_config_vault(
             registry.config_path, old_name=args.from_vault, new_name=args.to,
             rename_directory=not args.keep_dir,
         )
-        after = ConfigRegistry.from_file(path)
-        env_root = os.environ.get(VAULT_ROOT_ENV) or read_user_env_var(VAULT_ROOT_ENV)
-        if not args.no_set_env and (after.config.default_vault == args.to or
-                                    env_root and Path(env_root).resolve() == old_root):
-            persist_user_env_var(VAULT_ROOT_ENV, str(new_root))
         return {"ok": True, "old_vault": old, "vault": args.to, "directory_renamed": moved, "restart_required": True}
     vault = registry.resolve_vault(args.vault)
     if args.action == "show":
@@ -237,7 +224,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (EngineError, RuntimeConfigError, ArchiveError, OSError, sqlite3.Error,
             yaml.YAMLError, ValueError, RuntimeError, TypeError, LookupError) as exc:
         code = getattr(exc, "code", "invalid_command")
-        result = public_error(code)
+        fallback_code = "invalid_command" if not hasattr(exc, "code") else "internal_error"
+        result = PublicError.from_exception(exc, fallback_code=fallback_code).to_payload()
         if not isinstance(exc, (EngineError, RuntimeConfigError, ArchiveError)):
             emit_diagnostic("cli.main", code, exc, correlation_id=str(result["correlation_id"]))
     print(json.dumps(Privacy.project_public_result(result), ensure_ascii=False, indent=2))

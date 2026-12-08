@@ -871,7 +871,6 @@ def test_bundled_stdio_server_handshake_and_concurrent_writes(
     vault.mkdir()
     isolated_env = os.environ | {
         "LLM_WIKI_CONFIG_DIR": str(tmp_path / "config dir"),
-        "LLM_WIKI_USER_DATA_DIR": str(tmp_path / "data dir"),
     }
 
     # Initialize vault via bundled wheel CLI (also warms uvx cache)
@@ -977,13 +976,11 @@ def test_bundled_stdio_server_handshake_and_concurrent_writes(
 def test_bundled_server_zero_config_auto_creates_default_vault(
     real_bundle: Path, tmp_path: Path
 ) -> None:
-    """Fresh environment with no init and no LLM_WIKI_VAULT_ROOT auto-bootstraps default vault."""
+    """Fresh environment with no init auto-bootstraps the default vault."""
 
     default_vault = tmp_path / "Documents" / "llm-wiki-vault"
     config_dir = tmp_path / "fresh config"
-    isolated_env = {
-        k: v for k, v in os.environ.items() if k != "LLM_WIKI_VAULT_ROOT"
-    } | {
+    isolated_env = os.environ | {
         "LLM_WIKI_CONFIG_DIR": str(config_dir),
         "LLM_WIKI_DEFAULT_VAULT_ROOT": str(default_vault),
     }

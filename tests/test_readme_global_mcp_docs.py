@@ -31,8 +31,7 @@ def test_repository_mcp_config_has_no_absolute_paths():
     if not isinstance(servers, dict) or not servers:
         return
     assert "C:\\" not in text and "D:\\" not in text and "F:\\" not in text
-    # vault root 与 server 安装目录都通过环境变量引用传入，不硬编码绝对路径
-    assert "${env:LLM_WIKI_VAULT_ROOT}" in text
+    # server 安装目录通过环境变量引用传入，不硬编码绝对路径
     assert "${env:LLM_WIKI_MCP_DIR}" in text
 
 
@@ -74,7 +73,8 @@ def test_installation_docs_prefer_uv_commands():
 
     assert "uv sync --extra dev" in readme
     assert "uv run pytest" in readme
-    assert "LLM_WIKI_VAULT_ROOT" in readme
+    assert "LLM_WIKI_VAULT_ROOT" not in readme
+    assert "LLM_WIKI_CONFIG_DIR" not in readme
 
     assert "uv sync --extra dev" in claude
     assert "命令为 `uv run pytest tests/<package>/test_<module>.py`" in claude

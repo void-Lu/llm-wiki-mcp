@@ -67,6 +67,7 @@ class Batch:
     conflicts: set[str] = field(default_factory=set)
     link_suggestions: list[str] = field(default_factory=list)
     conflict_details: list[dict[str, Any]] = field(default_factory=list)
+    skipped_placeholders: list[str] = field(default_factory=list)
 
 
 def prepare(root: Path, ops: list[dict[str, Any]]) -> Batch:

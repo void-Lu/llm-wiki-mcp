@@ -12,11 +12,9 @@ download pinned runtime dependencies (and Python 3.11+ if not already present).
 The bundled server includes lexical and wikilink retrieval only (no optional
 `vector` extra).
 
-On a fresh machine with no `config.yaml` and no `LLM_WIKI_VAULT_ROOT`, starting
-the bundled MCP server automatically creates `~/Documents/llm-wiki-vault`
-(`%USERPROFILE%\Documents\llm-wiki-vault` on Windows), writes user-level
-`config.yaml`, and persists `LLM_WIKI_VAULT_ROOT` on Windows. Existing user
-configuration is always respected. All runtime state and caches stay inside
+On a fresh machine with no configured default Vault, the bundled MCP server uses
+`~/Documents/llm-wiki-vault` (`%USERPROFILE%\Documents\llm-wiki-vault` on
+Windows). Existing `config.yaml` configuration is respected. All runtime state and caches stay inside
 `<vault>/.llm-wiki/`.
 
 You can also run `init` (zero-arg or custom `--vault`/`--root`, auto-creating

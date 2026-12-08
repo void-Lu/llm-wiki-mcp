@@ -307,9 +307,7 @@ def _verify_stdio(bundle_root: Path) -> None:
         vault.mkdir()
         env = os.environ | {
             "LLM_WIKI_CONFIG_DIR": str(cwd / "config"),
-            "LLM_WIKI_USER_DATA_DIR": str(cwd / "data"),
             "LLM_WIKI_DEFAULT_VAULT_ROOT": str(vault),
-            "LLM_WIKI_VAULT_ROOT": str(vault),
         }
         params = StdioServerParameters(command=command, args=args, env=env, cwd=plugin_cwd)
         async with stdio_client(params) as (read, write), ClientSession(read, write) as session:

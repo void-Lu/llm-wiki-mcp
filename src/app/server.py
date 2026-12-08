@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import sqlite3
 from collections.abc import Callable
@@ -40,6 +39,7 @@ Offset = Annotated[int, Field(ge=0, le=2**53 - 1)]
 Identifier = Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")]
 ContentHash = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 RequestID = Annotated[str, Field(min_length=1, max_length=128)]
+Vault = Annotated[str | None, Field(description="Logical Vault name only. Leave blank or pass null to use the default vault; whitespace-only values also select the default. Filesystem paths are not accepted.")]
 Mode = Literal["sync", "shared"]
 _READ = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=False)
 _ID = re.compile(r"[PM]-[0-9]+")
@@ -105,6 +105,7 @@ class StrictMCPServer(MCPServer):  # type: ignore[type-arg]
                 allowed = {"vault", "mode", "action"}
                 if action == "preview":
                     allowed |= {"source_root", "exclude_paths"}
+                    allowed.add("skip_placeholders")
                     if arguments.get("mode") == "sync":
                         allowed.add("project")
                 else:
@@ -127,7 +128,9 @@ class StrictMCPServer(MCPServer):  # type: ignore[type-arg]
             finally:
                 cancel.set()
                 _request.reset(token)
-        except (EngineError, ArchiveError, LocatorError, RuntimeConfigError) as exc:
+        except RuntimeConfigError as exc:
+            return _result(PublicError.from_exception(exc))
+        except (EngineError, ArchiveError, LocatorError) as exc:
             return _result(public_error(exc.code))
         except (ValidationError, ValueError, RecursionError):
             return _result(public_error("validation_error"))
@@ -148,7 +151,7 @@ def _engine(
     return (
         SearchEngine(root, timeout_seconds=timeout, max_concurrency=retrieval.execution.max_concurrency,
                      rrf_weights=weights,
-                     graph=os.environ.get("LLM_WIKI_NO_GRAPH_EXPANSION") != "1"),
+                     graph=retrieval.graph_expansion),
         Store(root),
     )
 
@@ -182,7 +185,7 @@ def wiki_recall(
     query: Annotated[str, Field(min_length=1, max_length=8000)] | Annotated[
         list[Annotated[str, Field(min_length=1, max_length=8000)]], Field(min_length=1, max_length=3)
     ],
-    vault: str | None = None,
+    vault: Vault = None,
     scope: Scope = "active",
     project: str | None = None,
     type: str | None = None,
@@ -267,7 +270,7 @@ def wiki_recall(
 @mcp.tool(description="Read a vault path or persistent P-/M- ID. Resume at next_offset with content_hash.", annotations=_READ)
 def wiki_get(
     target: Annotated[str, Field(min_length=1, max_length=4096)],
-    vault: str | None = None,
+    vault: Vault = None,
     scope: Scope | None = None,
     archive_id: str | None = None,
     content_hash: ContentHash | None = None,
@@ -448,7 +451,7 @@ def _write_result(result: dict[str, Any], root: Path) -> CallToolResult:
 ))
 def wiki_upsert(
     ops: Annotated[list[dict[str, Any]], Field(min_length=1, max_length=20)] | None = None,
-    vault: str | None = None,
+    vault: Vault = None,
     request_id: RequestID | None = None,
     confirm_plan_id: Identifier | None = None,
 ) -> CallToolResult:
@@ -477,7 +480,7 @@ def _server_provenance() -> dict[str, object]:
     annotations=_READ,
 )
 def wiki_list(
-    vault: str | None = None,
+    vault: Vault = None,
     scope: Scope = "active",
     path_prefix: str | None = None,
     project: str | None = None,
@@ -501,10 +504,14 @@ def wiki_list(
 def wiki_spec(
     mode: Mode,
     action: Literal["preview", "apply", "discard"],
-    vault: str | None = None,
+    vault: Vault = None,
     source_root: str | None = None,
     project: str | None = None,
     exclude_paths: Annotated[list[str], Field(max_length=200)] | None = None,
+    skip_placeholders: Annotated[
+        bool | None,
+        Field(description="Preview only. Skip empty and placeholder-only Markdown specs; defaults to false."),
+    ] = None,
     confirm_plan_id: Identifier | None = None,
     request_id: RequestID | None = None,
 ) -> CallToolResult:
@@ -516,11 +523,12 @@ def wiki_spec(
             raise EngineError("invalid_spec_request")
         ops = [{"op": "spec", "mode": mode, "source_root": source_root,
                 "exclude_paths": [path.rstrip("/\\") for path in exclude_paths or []],
+                "skip_placeholders": bool(skip_placeholders),
                 **({"project": project} if project else {})}]
         if len(_json(ops).encode()) > 2_000_000:
             raise EngineError("invalid_operations")
     else:
-        if (present & {"source_root", "project", "exclude_paths"} or confirm_plan_id is None
+        if (present & {"source_root", "project", "exclude_paths", "skip_placeholders"} or confirm_plan_id is None
                 or (action == "discard" and "request_id" in present)):
             raise EngineError("invalid_spec_request")
         ops = None

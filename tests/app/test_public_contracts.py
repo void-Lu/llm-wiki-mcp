@@ -149,6 +149,20 @@ def test_public_error_round_trip_keeps_correlation_id() -> None:
     assert restored.message == "the query scope is invalid"
 
 
+def test_public_error_from_exception_uses_only_safe_vault_hints() -> None:
+    from runtime.runtime_config import RuntimeConfigError
+
+    safe = RuntimeConfigError("path supplied", code="vault_path_not_name", logical_vault="primary")
+    sensitive = RuntimeConfigError("path supplied", code="vault_path_not_name", logical_vault="sk-1234567890ab")
+
+    safe_message = PublicError.from_exception(safe).message
+    sensitive_message = PublicError.from_exception(sensitive).message
+
+    assert "primary" in safe_message
+    assert "logical name only" in sensitive_message
+    assert "sk-1234567890ab" not in sensitive_message
+
+
 def test_public_result_projection_is_the_single_safe_boundary() -> None:
     result = project_public_result(
         {

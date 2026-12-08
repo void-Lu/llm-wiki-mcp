@@ -23,6 +23,7 @@ from engine.files import EngineError, read, replace, scan, stage
 from engine.index import INDEX_SCHEMA_VERSION, SCOPES, IndexStore, tree_fingerprint
 from engine.markdown import parse, render
 from engine.search import SearchEngine
+from engine.specs import is_placeholder_spec
 import engine.search as search_module
 from engine.store import Store
 from runtime.config import EngineConfig
@@ -651,6 +652,117 @@ def test_shared_specs_cleanup_and_scripts_excluded_from_search(tmp_path):
     assert SearchEngine(vault).recall("public checklist")["hits"]
 
 
+@pytest.mark.parametrize("body", [
+    "", "  \n", "<!-- Document the component. -->", "---\nowner: team\n---\n",
+    "# Component Guidelines\n\n<!-- Add guidance here. -->\n\n---\nTo be filled by the team.",
+    "- TODO", "> TBD", ">   - TODO", "***TODO***", "| Name | Description |\n| --- | --- |\n| TODO | To fill |",
+    "```md\n  - TODO\n```",
+])
+def test_placeholder_spec_classifier_skips_template_only_content(body):
+    assert is_placeholder_spec(parse(body))
+
+
+@pytest.mark.parametrize("body", [
+    "# Tiny spec\n\nReject PRs with unresolved TODO markers.",
+    "A standalone rule.", "- Verify the manifest", "- [x] Verify the manifest",
+    "```html\n<!-- example -->\n```", "| Name | Description |\n| --- | --- |\n| Dock | Check manifest |",
+    "## Facts\n<!-- fact:M-001 {\"entity\":\"dock\",\"fact_key\":\"name\",\"value\":\"Bay 1\"} -->",
+])
+def test_placeholder_spec_classifier_keeps_substantive_content(body):
+    assert not is_placeholder_spec(parse(body))
+
+
+def test_spec_sync_skips_placeholders_without_deleting_existing_mirrors_or_ignoring_drift(tmp_path):
+    vault = tmp_path / "vault"
+    source = tmp_path / "inputs"
+    source.mkdir()
+    (source / "template.md").write_text("# Guidelines\n\n<!-- Document... -->\nTo be filled by the team.", encoding="utf-8")
+    (source / "new-template.md").write_text("<!-- Add content -->", encoding="utf-8")
+    (source / "real.md").write_text("# Rule\n\nOrchid inbound manifest verification.", encoding="utf-8")
+    mirror = vault / "wiki/projects/sample/specs/template.md"
+    mirror.parent.mkdir(parents=True)
+    mirror.write_bytes(b"# Previously imported knowledge")
+    store = Store(vault)
+    op = {"op": "spec", "mode": "sync", "project": "sample", "source_root": str(source),
+          "exclude_paths": [], "skip_placeholders": True}
+    plan = store.execute([op], entry="wiki_spec", preview=True)
+    assert plan["results"] == ["committed"]
+    assert plan["changes"] == [
+        {"path": "wiki/projects/sample/specs/new-template.md", "action": "skip_placeholder"},
+        {"path": "wiki/projects/sample/specs/real.md", "action": "create"},
+        {"path": "wiki/projects/sample/specs/template.md", "action": "skip_placeholder"},
+    ]
+    assert store.execute(entry="wiki_spec", confirm_plan_id=plan["plan_id"])["status"] == "committed"
+    assert mirror.read_bytes() == b"# Previously imported knowledge"
+    assert (vault / "wiki/projects/sample/specs/real.md").is_file()
+    assert not (vault / "wiki/projects/sample/specs/new-template.md").exists()
+    assert SearchEngine(vault).recall("orchid inbound manifest", raw_fallback=False)["hits"]
+    assert SearchEngine(vault).recall("filled by the team", raw_fallback=False)["hits"] == []
+
+    plan = store.execute([op], entry="wiki_spec", preview=True)
+    (source / "template.md").write_text("# Completed\n\nActual guidance.", encoding="utf-8")
+    assert store.execute(entry="wiki_spec", confirm_plan_id=plan["plan_id"])["code"] == "plan_base_mismatch"
+
+
+def test_all_placeholder_sync_is_noop_and_shared_scope_stays_unmanaged(tmp_path):
+    vault = tmp_path / "vault"
+    source = tmp_path / "source"
+    (source / "general/specs/common").mkdir(parents=True)
+    (source / "general/specs/common/template.md").write_text("<!-- Document... -->\nTODO", encoding="utf-8")
+    (source / "general/scripts").mkdir()
+    (source / "general/scripts/tool.py").write_text("TODO", encoding="utf-8")
+    shared = vault / "wiki/entities/shared-specs"
+    for relative in ("general/specs/common/template.md", "general/specs/common/old.md", "legacy.md"):
+        path = shared / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"keep")
+    store = Store(vault)
+    op = {"op": "spec", "mode": "sync", "project": "sample", "source_root": str(source),
+          "exclude_paths": [], "skip_placeholders": True}
+    plan = store.execute([op], entry="wiki_spec", preview=True)
+    assert plan["results"] == ["noop"]
+    assert plan["changes"] == [{"path": "wiki/projects/sample/specs/general/specs/common/template.md",
+                                 "action": "skip_placeholder"}]
+    before = {path.relative_to(vault).as_posix(): path.read_bytes() for path in vault.rglob("*") if path.is_file()}
+    assert store.execute(entry="wiki_spec", confirm_plan_id=plan["plan_id"])["status"] == "noop"
+    after = {path.relative_to(vault).as_posix(): path.read_bytes() for path in vault.rglob("*") if path.is_file()}
+    assert after == before
+
+    shared_op = {"op": "spec", "mode": "shared", "source_root": str(source), "exclude_paths": [],
+                 "skip_placeholders": True}
+    shared_plan = store.execute([shared_op], entry="wiki_spec:shared", preview=True)
+    actions = {item["path"]: item["action"] for item in shared_plan["changes"]}
+    assert actions["wiki/entities/shared-specs/general/specs/common/template.md"] == "skip_placeholder"
+    assert actions["wiki/entities/shared-specs/general/scripts/tool.py"] == "create"
+    assert store.execute(entry="wiki_spec:shared", confirm_plan_id=shared_plan["plan_id"])["status"] == "committed"
+    for relative in ("general/specs/common/template.md", "general/specs/common/old.md", "legacy.md"):
+        assert (shared / relative).read_bytes() == b"keep"
+    assert (shared / "general/scripts/tool.py").read_text(encoding="utf-8") == "TODO"
+
+
+def test_spec_skip_placeholders_is_opt_in_and_does_not_hide_invalid_sources(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    empty = source / "empty.md"
+    empty.write_bytes(b"")
+    base = {"op": "spec", "mode": "sync", "project": "sample", "source_root": str(source),
+            "exclude_paths": []}
+    default = Store(tmp_path / "default-vault").execute([base], entry="wiki_spec", preview=True)
+    assert default["changes"] == [{"path": "wiki/projects/sample/specs/empty.md", "action": "create"}]
+    enabled = Store(tmp_path / "enabled-vault").execute(
+        [{**base, "skip_placeholders": True}], entry="wiki_spec", preview=True,
+    )
+    assert enabled["changes"] == [{"path": "wiki/projects/sample/specs/empty.md", "action": "skip_placeholder"}]
+
+    for content, expected in ((b"\xef\xbb\xbf# Bad BOM", "invalid_spec_encoding"),
+                              (b"---\nitems: [\n---\nTODO", "write_failed")):
+        empty.write_bytes(content)
+        result = Store(tmp_path / expected).execute(
+            [{**base, "skip_placeholders": True}], entry="wiki_spec", preview=True,
+        )
+        assert result["code"] == expected
+
+
 def test_wal_read_keeps_handles_closed(tmp_path):
     store = Store(tmp_path)
     store.execute([PAGE])
@@ -1096,22 +1208,21 @@ def test_relation_recall_expands_indexed_inbound_and_shared_source(tmp_path):
 def test_runtime_config_isolated(tmp_path, monkeypatch):
     config = tmp_path / "config.yaml"
     monkeypatch.setenv("LLM_WIKI_DEFAULT_VAULT_ROOT", str(tmp_path / "default"))
-    monkeypatch.delenv("LLM_WIKI_VAULT_ROOT", raising=False)
-    monkeypatch.delenv("OBSIDIAN_VAULT_ROOT", raising=False)
     assert EngineConfig.load(config_path=config).vault.root == tmp_path / "default"
     assert not (tmp_path / "default").exists()
     import yaml
     config.write_text(yaml.safe_dump({
         "schema_version": 1, "default_vault": "fixture",
         "vaults": {"fixture": {"root": str(tmp_path / "fixture"), "retrieval": {
-            "execution": {"max_concurrency": 2}, "ranking": {"rrf_weights": {"title": 0.25}},
+            "graph_expansion": False, "execution": {"max_concurrency": 2},
+            "ranking": {"rrf_weights": {"fts": 1.8, "title": 0.25}},
         }}},
     }), encoding="utf-8")
-    monkeypatch.setenv("LLM_WIKI_RRF_WEIGHTS", "fts=1.8")
     selected = EngineConfig.load("fixture", config, timeout_seconds=3.0)
     assert selected.vault.root == tmp_path / "fixture"
     assert selected.max_concurrency == 2 and selected.timeout_seconds == 3.0
     assert selected.rrf_weights.title == 0.25 and selected.rrf_weights.fts == 1.8
+    assert selected.vault.settings.retrieval.graph_expansion is False
     assert not (tmp_path / "fixture").exists()
 
 
