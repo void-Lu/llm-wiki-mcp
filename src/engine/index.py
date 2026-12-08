@@ -27,6 +27,7 @@ from retrieval.lexical_analyzer import code_tokens, cjk_tokens, normalize
 from retrieval.metadata_filters import page_matches_filters
 Scope = Literal["active", "raw", "archive"]
 SCOPES: tuple[Scope, ...] = ("active", "raw", "archive")
+INDEX_SCHEMA_VERSION = 3
 RAW_TEXT = {".md", ".txt", ".json", ".yaml", ".yml", ".csv"}
 _RAW_SUFFIXES = tuple(RAW_TEXT)
 _RAW_NOISE = {".git", ".obsidian", "node_modules", "__pycache__", ".venv"}
@@ -379,7 +380,7 @@ class IndexStore:
         try:
             conn.execute("BEGIN")
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version != 3 or not _schema_complete(conn, scope):
+            if version != INDEX_SCHEMA_VERSION or not _schema_complete(conn, scope):
                 raise EngineError("index_incompatible")
             yield conn
             self._check_pending(scope)
@@ -497,14 +498,14 @@ class IndexStore:
                 conn.execute("PRAGMA journal_mode=WAL")
                 conn.execute("PRAGMA foreign_keys=ON")
                 version = conn.execute("PRAGMA user_version").fetchone()[0]
-                if version not in {0, 1, 2, 3, 4, 5}:
+                if version not in range(6):
                     raise EngineError("index_incompatible")
                 previous_meta: dict[str, str] = {}
                 try:
                     previous_meta = dict(conn.execute("SELECT key,val FROM meta_state"))
                 except sqlite3.Error:
                     pass
-                rebuild_schema = version != 3 or not _schema_complete(conn, scope)
+                rebuild_schema = version != INDEX_SCHEMA_VERSION or not _schema_complete(conn, scope)
                 upgrade = """DROP TABLE IF EXISTS facts_fts;
                     DROP TABLE IF EXISTS facts;
                     DROP TABLE IF EXISTS passages_fts;
@@ -522,7 +523,7 @@ class IndexStore:
                     _metadata_fingerprint((doc.path, len(doc.data), doc.mtime_ns) for doc in docs)
                     if scope != "archive" else current
                 )
-                if (version == 3 and not force and current == meta.get("fingerprint") and operation_id == meta.get("operation_id")):
+                if (version == INDEX_SCHEMA_VERSION and not force and current == meta.get("fingerprint") and operation_id == meta.get("operation_id")):
                     continue
                 self._project(conn, scope, docs, bundles_rows, now, force or rebuild_schema, self.root,
                               raw_simhashes)
@@ -548,7 +549,7 @@ class IndexStore:
                     ("meta_fingerprint", meta_current),
                     ("write_epoch", str(int(meta.get("write_epoch", "0")) + 1)),
                 ))
-                conn.execute("PRAGMA user_version=3")
+                conn.execute(f"PRAGMA user_version={INDEX_SCHEMA_VERSION}")
                 if fault is not None:
                     fault(f"before_commit:{scope}")
                 conn.commit()
@@ -580,7 +581,7 @@ class IndexStore:
         conn = sqlite3.connect(io_path(path), timeout=self.lock_timeout)
         try:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version != 3 or not _schema_complete(conn, "raw"):
+            if version != INDEX_SCHEMA_VERSION or not _schema_complete(conn, "raw"):
                 conn.close()
                 self.publish(("raw",), force=True)
                 return

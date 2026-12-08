@@ -33,6 +33,8 @@ EXPECTED_CORE_TOOLS = frozenset(
 )
 _ANCHOR = re.compile(r"(?<![\w.-])((?:src|tests)/[A-Za-z0-9_./-]+\.py)(?::([A-Za-z_][A-Za-z0-9_.]*))?")
 _PLACEHOLDER = re.compile(r"<!--|-->|\b(?:to be filled(?: by the team)?|todo|placeholder)\b", re.IGNORECASE)
+_RETIRED_TOOLS = ("wiki_status", "wiki_query", "wiki_ingest", "wiki_archive", "wiki_sync_specs",
+                  "wiki_manage_shared_spec", "wiki_update")
 
 
 def lint_specs(repo_root: str | Path = ".", *, delivery: bool = False) -> dict[str, object]:
@@ -55,6 +57,8 @@ def lint_specs(repo_root: str | Path = ".", *, delivery: bool = False) -> dict[s
                 "errors": [{"code": "git_index_unavailable", "detail": detail}],
             }
         specs = _delivery_specs(root, tracked, untracked, errors)
+        _delivery_test_fixtures(root, tracked, errors)
+        _delivery_claude_doc(root, tracked, errors)
     else:
         specs = sorted(path.relative_to(root) for path in (root / BACKEND_SPECS).glob("*.md"))
     if not specs:
@@ -96,6 +100,66 @@ def lint_specs(repo_root: str | Path = ".", *, delivery: bool = False) -> dict[s
         "core_tools": sorted(registry),
         "errors": errors,
     }
+
+
+def _delivery_test_fixtures(root: Path, tracked: set[str], errors: list[dict[str, str]]) -> None:
+    for relative in sorted(path for path in tracked if path.startswith("tests/") and path.endswith(".py")):
+        test = root / relative
+        if not test.is_file():
+            continue
+        try:
+            tree = ast.parse(test.read_text(encoding="utf-8"), filename=relative)
+        except (SyntaxError, UnicodeDecodeError):
+            continue
+        for fixture in _fixture_paths(tree):
+            target = root / fixture
+            if not target.exists():
+                errors.append({"code": "delivery_fixture_missing", "path": fixture})
+            elif fixture not in tracked and not any(path.startswith(fixture.rstrip("/") + "/") for path in tracked):
+                errors.append({"code": "delivery_fixture_untracked", "path": fixture})
+
+
+def _fixture_paths(tree: ast.AST) -> set[str]:
+    candidates: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            candidates.update(_fixture_suffix(node.value))
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            joined = "/".join(_path_string_parts(node))
+            candidates.update(_fixture_suffix(joined))
+    return candidates
+
+
+def _path_string_parts(node: ast.AST) -> list[str]:
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+        return _path_string_parts(node.left) + _path_string_parts(node.right)
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return [node.value.replace("\\", "/")]
+    return []
+
+
+def _fixture_suffix(value: str) -> set[str]:
+    value = value.replace("\\", "/").strip().strip("'\"")
+    if value.startswith("tests/fixtures/"):
+        return {posixpath.normpath(value).rstrip(".")}
+    if value.startswith("fixtures/"):
+        return {posixpath.normpath(f"tests/{value}").rstrip(".")}
+    return set()
+
+
+def _delivery_claude_doc(root: Path, tracked: set[str], errors: list[dict[str, str]]) -> None:
+    claude = root / "CLAUDE.md"
+    if not claude.is_file():
+        return
+    text = claude.read_text(encoding="utf-8")
+    for source, _ in _anchors(text):
+        if not (root / source).is_file():
+            errors.append({"code": "delivery_claude_anchor_missing", "path": source})
+        elif source not in tracked:
+            errors.append({"code": "delivery_claude_anchor_untracked", "path": source})
+    for tool in _RETIRED_TOOLS:
+        if re.search(rf"\b{re.escape(tool)}\b", text):
+            errors.append({"code": "delivery_retired_tool", "path": "CLAUDE.md", "tool": tool})
 
 
 def _git_paths(root: Path, *options: str) -> set[str]:

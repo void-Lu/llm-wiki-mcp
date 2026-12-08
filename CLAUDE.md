@@ -5,6 +5,7 @@
 ## 常用命令
 
 - 开发依赖：`uv sync --extra dev`
+- 若本机 MCP Server 占用 `.venv` 导致 `uv run` 同步失败，命令加 `--no-sync`，并用 `uv lock --check` 校验锁文件。
 - 快速测试：`uv run pytest -m "not slow"`
 - 全量测试：`uv run pytest -n auto`
 - 质量检查：`uv run ruff check src tests`

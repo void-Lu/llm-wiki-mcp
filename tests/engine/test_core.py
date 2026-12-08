@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import errno
 import json
 import os
@@ -19,7 +20,7 @@ from common.privacy import Privacy, io_path
 from common.privacy_policy import LocatorError
 from engine.archive import bundles
 from engine.files import EngineError, read, replace, scan, stage
-from engine.index import SCOPES, IndexStore, tree_fingerprint
+from engine.index import INDEX_SCHEMA_VERSION, SCOPES, IndexStore, tree_fingerprint
 from engine.markdown import parse, render
 from engine.search import SearchEngine
 import engine.search as search_module
@@ -32,6 +33,50 @@ PAGE = {"op": "upsert_page", "title": "Receiving Procedure",
 FACT = {"op": "upsert_fact", "title": "Receiving Procedure", "entity": "receiving",
         "fact_key": "approval", "value": "quicksilver threshold", "evidence": "manual"}
 PAGE_PATH = "wiki/global/receiving-procedure.md"
+
+
+def test_sqlite_connections_are_owned_by_index_module():
+    def sqlite_constructors(tree):
+        modules = set()
+        constructors = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                modules.update(alias.asname or alias.name.split(".")[0]
+                               for alias in node.names if alias.name == "sqlite3")
+            elif isinstance(node, ast.ImportFrom) and node.module == "sqlite3":
+                constructors.update(alias.asname or alias.name for alias in node.names
+                                    if alias.name in {"connect", "Connection"})
+        return [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and (
+                isinstance(node.func, ast.Name) and node.func.id in constructors
+                or isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name)
+                and node.func.value.id in modules and node.func.attr in {"connect", "Connection"}
+            )
+        ]
+
+    violations = []
+    for path in Path("src").rglob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        if path.as_posix() != "src/engine/index.py":
+            violations.extend(f"{path}:{node.lineno}" for node in sqlite_constructors(tree))
+    assert violations == []
+    for source in (
+        "import sqlite3 as db\ndb.connect(':memory:')\ndb.Connection(':memory:')",
+        "from sqlite3 import connect as open_db, Connection as Db\nopen_db(':memory:')\nDb(':memory:')",
+    ):
+        assert len(sqlite_constructors(ast.parse(source))) == 2
+
+
+def test_index_schema_version_matches_database_and_user_docs(tmp_path):
+    store = Store(tmp_path)
+    for scope in SCOPES:
+        store.index.rebuild(scope)
+        with store.index.snapshot(scope) as conn:
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == INDEX_SCHEMA_VERSION
+    for path in (Path("CLAUDE.md"), Path("README.md"),
+                 Path(".trellis/spec/backend/database-guidelines.md")):
+        assert f"PRAGMA user_version={INDEX_SCHEMA_VERSION}" in path.read_text(encoding="utf-8")
 
 
 def test_fact_rebuild_and_expired_visibility(tmp_path):

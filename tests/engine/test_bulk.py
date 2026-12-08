@@ -33,6 +33,12 @@ def _files(root: Path) -> dict[str, bytes]:
     return {path.relative_to(root).as_posix(): path.read_bytes() for path in root.rglob("*") if path.is_file()}
 
 
+def _deep_path(root: Path) -> Path:
+    for index in range(8):
+        root /= f"nested-{index}-" + "x" * 30
+    return root
+
+
 def test_simhash_signed_width_and_empty_input():
     assert simhash64("") == 0
     assert -(1 << 63) <= simhash64("token sample") < (1 << 63)
@@ -205,13 +211,38 @@ def test_bulk_copy_routes_and_separately_reports_copy_time(tmp_path):
 
 
 def test_bulk_read_markdown_uses_relative_paths_for_long_windows_paths(tmp_path):
-    source = tmp_path / "raw"
-    for index in range(8):
-        source /= f"nested-{index}-" + "x" * 30
+    source = _deep_path(tmp_path / "raw")
     target = source / "guide.md"
     io_path(target).parent.mkdir(parents=True)
     io_path(target).write_text("# Long path\n\nLong path content.", encoding="utf-8")
     assert _read_markdown(source)[0][0] == "guide.md"
+
+
+@pytest.mark.parametrize("copy_files", [False, True])
+def test_bulk_import_handles_long_paths_and_bom(tmp_path, copy_files):
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    if copy_files:
+        source = tmp_path / "external"
+    else:
+        source = vault / "raw/sources"
+    source_file = _deep_path(source) / "guide.md"
+    io_path(source_file).parent.mkdir(parents=True)
+    io_path(source_file).write_bytes(b"\xef\xbb\xbf# Long BOM Guide\n\nLong path import.")
+    assert len(str(source_file)) >= 260
+
+    result = bulk_import_index_first(source, vault, copy_files=copy_files)
+
+    assert result["ok"] is True and result["indexed"] == 1
+    with IndexStore(vault).snapshot("raw") as conn:
+        row = conn.execute("SELECT title FROM pages").fetchone()
+        assert row[0] == "Long BOM Guide"
+    if copy_files:
+        copied = _deep_path(vault / "raw/sources/references") / "guide.md"
+        assert len(str(copied)) >= 260
+        assert not io_path(copied).read_bytes().startswith(b"\xef\xbb\xbf")
+    else:
+        assert io_path(source_file).read_bytes().startswith(b"\xef\xbb\xbf")
 
 
 def test_distill_prepare_commit_resume_and_conflict_report(tmp_path):
