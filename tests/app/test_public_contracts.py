@@ -9,6 +9,7 @@ from app.public_contracts import (
     PublicError,
     _ERROR_MESSAGES,
     _RETRYABLE_CODES,
+    emit_diagnostic,
     project_public_result,
     public_error,
     public_error_from_exception,
@@ -250,3 +251,31 @@ def test_public_error_rejects_carriage_return_in_custom_message() -> None:
     assert result["code"] == "validation_error"
     assert result["message"] == "the request is invalid"
     assert result["error"] == "the request is invalid"
+
+
+def test_emit_diagnostic_writes_privacy_safe_stderr_line(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import json
+
+    emit_diagnostic(
+        "store.resume",
+        "projection_repair_required",
+        RuntimeError(f"failed reading {tmp_path}/secret/token=abc1234567890"),
+        correlation_id="corr-123",
+        operation_id="a" * 32,
+        path=str(tmp_path / "wiki/global/note.md"),
+        vault_root=tmp_path,
+    )
+    captured = capsys.readouterr()
+    assert not captured.out
+    record = json.loads(captured.err.strip())
+    assert record["event"] == "diagnostic"
+    assert record["stage"] == "store.resume"
+    assert record["code"] == "projection_repair_required"
+    assert record["exception_type"] == "RuntimeError"
+    assert record["correlation_id"] == "corr-123"
+    assert record["operation_id"] == "a" * 32
+    assert record["path"] == "wiki/global/note.md"
+    assert "abc1234567890" not in captured.err
+    assert str(tmp_path) not in captured.err

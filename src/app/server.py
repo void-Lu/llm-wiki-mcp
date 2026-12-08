@@ -20,7 +20,7 @@ from mcp.types import CallToolResult, TextContent, Tool, ToolAnnotations
 from pydantic import Field, ValidationError
 
 from app.instructions import SERVER_INSTRUCTIONS
-from app.public_contracts import PublicError, public_error
+from app.public_contracts import PublicError, emit_diagnostic, public_error
 from archive.archive_models import ArchiveError
 from common.privacy import Privacy
 from common.privacy_policy import LocatorError, normalize_vault_relative
@@ -67,9 +67,12 @@ def _project(value: object, root: Path | None = None) -> dict[str, Any]:
 
 
 def _result(value: object, root: Path | None = None, *, text: str = "") -> CallToolResult:
+    if text and isinstance(value, dict) and "text" not in value:
+        value = {**value, "text": text}
     payload = _project(value, root)
+    rendered = payload["text"] if text and isinstance(payload.get("text"), str) else text
     return CallToolResult(
-        content=[TextContent(type="text", text=text)] if text else [],
+        content=[TextContent(type="text", text=rendered)] if rendered else [],
         structured_content=payload,
         is_error=payload.get("ok") is False,
     )
@@ -128,8 +131,10 @@ class StrictMCPServer(MCPServer):  # type: ignore[type-arg]
             return _result(public_error(exc.code))
         except (ValidationError, ValueError, RecursionError):
             return _result(public_error("validation_error"))
-        except (OSError, sqlite3.Error, yaml.YAMLError, RuntimeError, TypeError, LookupError):
-            return _result(public_error("internal_error"))
+        except (OSError, sqlite3.Error, yaml.YAMLError, RuntimeError, TypeError, LookupError) as exc:
+            err = public_error("internal_error")
+            emit_diagnostic("mcp.call_tool", "internal_error", exc, correlation_id=str(err["correlation_id"]))
+            return _result(err)
 
 
 mcp = StrictMCPServer("llm-wiki-mcp", instructions=SERVER_INSTRUCTIONS,
@@ -211,8 +216,9 @@ def wiki_recall(
         try:
             brief = _project(search.get("wiki/memories/brief.md"), root)
             briefs = _split_text(brief.get("text", ""), 250)
-        except (EngineError, OSError, sqlite3.Error):
-            pass
+        except EngineError as exc:
+            if exc.code != "content_not_found":
+                raise
     body = [hit.pop("text", "") for hit in hits]
     if result.get("code") in {"low_confidence", "no_match"}:
         result["outcome"] = "NO_MEMORY_FOUND"
@@ -221,16 +227,32 @@ def wiki_recall(
     # Budget the serialized public payload, including JSON escaping and metadata.
     if briefs:
         result["brief"] = briefs
-    while True:
+    def _recall_response() -> CallToolResult:
         text = "\n\n".join(f"[{i}] {part}" for i, part in enumerate(body, 1) if part)
-        response = _result(result, root, text=text)
-        excess = _bytes(response) - budget
-        if excess <= 0:
+        return _result(result, root, text=text)
+
+    while True:
+        response = _recall_response()
+        if _bytes(response) <= budget:
             return response
         for i in range(len(body) - 1, -1, -1):
             if body[i]:
-                size = len(body[i].encode())
-                body[i] = _split_text(body[i], max(0, size - excess))
+                original = body[i]
+                body[i] = ""
+                without = _recall_response()
+                if _bytes(without) <= budget:
+                    lo, hi = 0, len(original.encode())
+                    best = without
+                    while lo <= hi:
+                        mid = (lo + hi) // 2
+                        body[i] = _split_text(original, mid)
+                        candidate = _recall_response()
+                        if _bytes(candidate) <= budget:
+                            best = candidate
+                            lo = mid + 1
+                        else:
+                            hi = mid - 1
+                    return best
                 break
         else:
             if result.pop("brief", None) is not None:
@@ -269,23 +291,46 @@ def wiki_get(
         raise EngineError("invalid_offset")
     remaining = data[offset:]
     payload["offset"] = offset
-    width = min(len(remaining), budget)
-    while True:
+    if not remaining:
+        payload.pop("next_offset", None)
+        if payload.get("code") != "content_binary_body_unsupported":
+            payload["text"] = ""
+        response = _result(payload, root)
+        if _bytes(response) <= budget:
+            return response
+        raise EngineError("content_budget_too_small")
+
+    def _page_response(width: int) -> tuple[int, CallToolResult] | None:
         page = remaining[:width].decode("utf-8", errors="ignore")
         consumed = len(page.encode())
-        if remaining and not consumed:
-            raise EngineError("content_budget_too_small")
+        if not consumed:
+            return None
         if consumed < len(remaining):
             payload["next_offset"] = offset + consumed
         else:
             payload.pop("next_offset", None)
-        response = _result(payload, root, text=page)
-        excess = _bytes(response) - budget
-        if excess <= 0:
-            return response
-        if not page:
-            raise EngineError("content_budget_too_small")
-        width = max(0, consumed - excess)
+        return consumed, _result(payload, root, text=page)
+
+    limit_width = min(len(remaining), budget)
+    initial = _page_response(limit_width)
+    if initial is not None and _bytes(initial[1]) <= budget:
+        return initial[1]
+    lo, hi = 1, limit_width
+    best: CallToolResult | None = None
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        built = _page_response(mid)
+        if built is None:
+            lo = mid + 1
+            continue
+        if _bytes(built[1]) <= budget:
+            best = built[1]
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    if best is None:
+        raise EngineError("content_budget_too_small")
+    return best
 
 
 _TARGET = {"path", "page_id"}
@@ -415,7 +460,22 @@ def wiki_upsert(
     return _write_result(store.execute(ops, request_id=request_id, confirm_plan_id=confirm_plan_id), store.root)
 
 
-@mcp.tool(description="List metadata in stable path order. Concurrent edits can shift offsets.", annotations=_READ)
+def _server_provenance() -> dict[str, object]:
+    return {
+        "version": RUNTIME_PROVENANCE.server_version,
+        "revision": RUNTIME_PROVENANCE.revision or "unknown",
+        "dirty": RUNTIME_PROVENANCE.dirty,
+        "revision_source": RUNTIME_PROVENANCE.revision_source,
+    }
+
+
+@mcp.tool(
+    description=(
+        "List metadata in stable path order. Concurrent edits can shift offsets. "
+        "To list projects, filter with path_prefix='wiki/projects' and type='project_index'."
+    ),
+    annotations=_READ,
+)
 def wiki_list(
     vault: str | None = None,
     scope: Scope = "active",
@@ -432,6 +492,8 @@ def wiki_list(
     payload = store.index.list_pages(scope, path_prefix=prefix, project=project, page_type=type,
                                      tags=tuple(tags or ()), offset=offset, page_size=page_size,
                                      include_status=include_status)
+    if include_status and isinstance(payload.get("status"), dict):
+        payload["status"]["server"] = _server_provenance()
     return _result(payload, store.root)
 
 

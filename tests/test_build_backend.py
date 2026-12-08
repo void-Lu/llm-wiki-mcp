@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.slow
+pytestmark = [pytest.mark.slow, pytest.mark.packaging]
 
 FULL_REVISION = "b" * 40
 BUILD_REVISION_ENV = "LLM_WIKI_BUILD_REVISION"

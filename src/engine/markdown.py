@@ -155,17 +155,22 @@ def sections(body: str) -> tuple[Section, ...]:
     )
 
 
-def parse(text: str) -> Page:
+def parse(text: str, *, strict_frontmatter: bool = True) -> Page:
     body = text.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     metadata: dict[str, Any] = {}
     if frontmatter := re.match(r"\A---[ \t]*\n(.*?)^---[ \t]*\n?", body, re.M | re.S):
-        decoded = yaml.safe_load(frontmatter[1])
-        if decoded is not None:
-            if not isinstance(decoded, dict) or any(not isinstance(key, str) for key in decoded):
-                raise ValueError("invalid_frontmatter")
-            metadata = decoded
-            _validate_metadata(metadata)
-        body = body[frontmatter.end():]
+        try:
+            decoded = yaml.safe_load(frontmatter[1])
+            if decoded is not None:
+                if not isinstance(decoded, dict) or any(not isinstance(key, str) for key in decoded):
+                    raise ValueError("invalid_frontmatter")
+                metadata = decoded
+                _validate_metadata(metadata)
+            body = body[frontmatter.end():]
+        except (ValueError, yaml.YAMLError):
+            if strict_frontmatter:
+                raise
+            metadata = {}
     headings = sections(body)
     structure = structural_text(body)
     facts = []
@@ -193,9 +198,14 @@ def parse(text: str) -> Page:
 def render(metadata: dict[str, Any], body: str) -> bytes:
     title = metadata.get("title")
     if isinstance(title, str) and title.strip():
-        first, separator, remainder = body.partition("\n")
-        if (heading := _HEADING.fullmatch(first.rstrip("\r"))) and len(heading[1]) == 1:
-            body = remainder if separator else ""
+        lines = body.splitlines(keepends=True)
+        index = 0
+        while index < len(lines) and not lines[index].strip():
+            index += 1
+        if index < len(lines):
+            first = lines[index].rstrip("\r\n")
+            if (heading := _HEADING.fullmatch(first)) and len(heading[1]) == 1:
+                body = "".join(lines[index + 1:])
         body = f"# {title.strip().splitlines()[0]}\n\n{body.lstrip()}"
     header = yaml.safe_dump(metadata, allow_unicode=True, sort_keys=False)
     return f"---\n{header}---\n{body.rstrip()}\n".encode()

@@ -694,6 +694,7 @@ def real_bundle(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 @pytest.mark.slow
+@pytest.mark.packaging
 def test_real_repo_bundle_wheel_and_constraints_are_clean(real_bundle: Path) -> None:
     project_version = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))[
         "project"
@@ -755,6 +756,7 @@ def test_source_host_manifests_match_project_version() -> None:
 
 
 @pytest.mark.slow
+@pytest.mark.packaging
 def test_bundled_wheel_imports_isolated_with_five_tools_and_no_vector_stack(
     real_bundle: Path, tmp_path: Path
 ) -> None:
@@ -782,6 +784,7 @@ def test_bundled_wheel_imports_isolated_with_five_tools_and_no_vector_stack(
 
 
 @pytest.mark.slow
+@pytest.mark.packaging
 def test_installed_codex_plugin_discovers_exact_five_tools(real_bundle: Path, tmp_path: Path) -> None:
     codex = shutil.which("codex")
     if codex is None:
@@ -860,6 +863,7 @@ def _expand_host_mcp(host_root: Path, host: str) -> tuple[str, list[str]]:
 
 
 @pytest.mark.slow
+@pytest.mark.packaging
 def test_bundled_stdio_server_handshake_and_concurrent_writes(
     real_bundle: Path, tmp_path: Path
 ) -> None:
@@ -969,6 +973,7 @@ def test_bundled_stdio_server_handshake_and_concurrent_writes(
 
 
 @pytest.mark.slow
+@pytest.mark.packaging
 def test_bundled_server_zero_config_auto_creates_default_vault(
     real_bundle: Path, tmp_path: Path
 ) -> None:
@@ -1010,3 +1015,35 @@ def test_bundled_server_zero_config_auto_creates_default_vault(
     assert default_vault.is_dir()
     assert (default_vault / ".llm-wiki").is_dir()
     assert not (real_bundle / "codex" / ".llm-wiki").exists()
+
+
+def test_check_plugin_drift_detects_matching_and_stale_wheels(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "README.md").write_text("hello\n", encoding="utf-8")
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+    head = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        capture_output=True, text=True, check=True,
+    ).stdout.strip()
+
+    plugin_dir = tmp_path / "installed-plugin"
+    wheel_path = plugin_dir / "server" / "llm_wiki_mcp-2.1.0-py3-none-any.whl"
+    wheel_path.parent.mkdir(parents=True)
+
+    with zipfile.ZipFile(wheel_path, "w") as archive:
+        archive.writestr("_build_info.py", f'REVISION = "{head}"\nDIRTY = False\nSCHEMA_VERSION = 1\n')
+    fresh = BUILDER.check_plugin_drift(repo, plugin_dir)
+    assert fresh["ok"] is True
+    assert fresh["wheels"] == [{"wheel": "server/llm_wiki_mcp-2.1.0-py3-none-any.whl",
+                                "revision": head, "dirty": False, "stale": False}]
+
+    with zipfile.ZipFile(wheel_path, "w") as archive:
+        archive.writestr("_build_info.py", f'REVISION = "{"0" * 40}"\nDIRTY = False\nSCHEMA_VERSION = 1\n')
+    stale = BUILDER.check_plugin_drift(repo, plugin_dir)
+    assert stale["ok"] is False
+    assert stale["wheels"][0]["stale"] is True

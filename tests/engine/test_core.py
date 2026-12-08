@@ -352,6 +352,30 @@ def test_render_uses_one_canonical_title_h1():
     assert page.body.startswith("# Canonical\n")
     assert [section.title for section in page.sections if section.level == 1] == ["Canonical", "Later"]
 
+    with_blank_lines = render({"title": "Canonical"}, "\n\n  \n# Supplied\n\n## Details\nText").decode()
+    blank_page = parse(with_blank_lines)
+    assert blank_page.body.startswith("# Canonical\n")
+    assert [section.title for section in blank_page.sections if section.level == 1] == ["Canonical"]
+
+
+def test_upsert_with_leading_blank_line_before_h1_does_not_trigger_false_shrink(tmp_path):
+    store = Store(tmp_path)
+    body = "## 阶段一\n\n" + "记录详细的触发器执行顺序与窗口说明。\n" * 20
+    first = {
+        "op": "upsert_page",
+        "title": "工作流与UE脚本各入口执行顺序",
+        "slug": "execution-order",
+        "content": f"# 工作流与UE脚本各入口执行顺序\n\n{body}",
+    }
+    assert store.execute([first])["status"] == "committed"
+    path = "wiki/global/execution-order.md"
+    updated_content = f"---\ntitle: 工作流与UE脚本各入口执行顺序\n---\n\n# 工作流与UE脚本各入口执行顺序\n\n{body}"
+    result = store.execute([{"op": "upsert_page", "path": path, "content": updated_content}])
+    assert result["ok"] is True
+    assert result["status"] == "committed"
+    parsed = parse((tmp_path / path).read_text(encoding="utf-8"))
+    assert [section.title for section in parsed.sections if section.level == 1] == ["工作流与UE脚本各入口执行顺序"]
+
 
 @pytest.mark.parametrize("metadata", [{"type": "knowledge"}, {"project": ""}, {}])
 def test_duplicate_candidates_normalize_legacy_scope_defaults(tmp_path, metadata):
@@ -378,6 +402,8 @@ def test_destructive_receipt_reports_final_batch_lengths_without_content(tmp_pat
     assert detail["kind"] == "shrink"
     assert detail["old_length"] == 115
     assert detail["new_length"] == 80
+    section_detail = next(item for item in plan["conflict_details"] if item.get("scope") == "section")
+    assert section_detail["heading"] == "Length Check"
     assert "x" * 65 not in json.dumps(plan)
     receipt = store.execute(confirm_plan_id=plan["plan_id"], request_id="confirmed-shrink")
     assert receipt["conflict_details"] == plan["conflict_details"]
@@ -653,12 +679,52 @@ def test_manifest_and_projection_failure_receipts(tmp_path):
             raise sqlite3.OperationalError("disk full")
 
     result = Store(tmp_path, fault=projection_failed).execute(ops, request_id="pending")
-    assert result["status"] == "committed"
+    assert result["ok"] is False
+    assert result["status"] == "recovery_pending"
+    assert result["code"] == "projection_repair_required"
     assert result["projection_state"] == "pending"
+    assert (tmp_path / ".llm-wiki/pending-commit.json").is_file()
     assert Store(tmp_path).execute(ops, request_id="pending") == result
+    still_failing = Store(tmp_path, fault=projection_failed).recover()
+    assert still_failing["ok"] is False
+    assert still_failing["status"] == "recovery_pending"
+    assert still_failing["code"] == "projection_repair_required"
+    assert still_failing["projection_state"] == "pending"
+    assert (tmp_path / ".llm-wiki/pending-commit.json").is_file()
     assert SearchEngine(tmp_path).recall("receiving")["code"] == "recovery_pending"
-    assert Store(tmp_path).recover()["projection_state"] == "fresh"
+    recovered = Store(tmp_path).recover()
+    assert recovered["ok"] is True
+    assert recovered["status"] == "committed"
+    assert recovered["projection_state"] == "fresh"
+    assert not (tmp_path / ".llm-wiki/pending-commit.json").exists()
     assert Store(tmp_path).recover()["status"] == "noop"
+
+
+def test_active_write_skips_incompatible_raw_schema_and_raw_rebuild_tolerates_bad_frontmatter(tmp_path):
+    raw_file = tmp_path / "raw/sources/clipping.md"
+    raw_file.parent.mkdir(parents=True)
+    raw_file.write_text(
+        '---\ntitle: "Broken"\ntags:\n  - "web"\n  - "source/x"---\nActual raw body.\n\n---\n\nMore text.\n',
+        encoding="utf-8",
+    )
+    raw_db = tmp_path / ".llm-wiki/raw.sqlite3"
+    raw_db.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(raw_db) as conn:
+        conn.execute("CREATE TABLE meta_state (key TEXT PRIMARY KEY, val TEXT NOT NULL)")
+        conn.execute("PRAGMA user_version=2")
+        conn.commit()
+
+    store = Store(tmp_path)
+    result = store.execute([PAGE])
+    assert result["ok"] is True
+    assert result["status"] == "committed"
+    assert result["projection_state"] == "fresh"
+    assert not (tmp_path / ".llm-wiki/pending-commit.json").exists()
+
+    store.index.rebuild("raw")
+    fetched = SearchEngine(tmp_path).get("raw/sources/clipping.md", scope="raw")
+    assert fetched["ok"] is True
+    assert "Actual raw body." in fetched["text"]
 
 
 def test_windows_held_reader_handle(tmp_path):

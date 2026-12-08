@@ -14,6 +14,7 @@ from uuid import uuid4
 
 import yaml
 
+from app.public_contracts import emit_diagnostic
 from common.privacy import Privacy, io_path
 from common.privacy_policy import normalize_vault_relative
 from engine.archive import plan_archive, plan_purge, plan_restore, read_bundle
@@ -38,6 +39,18 @@ def _encode(value: Any) -> bytes:
 
 def _error(code: str, *, status: str = "failed") -> dict[str, Any]:
     return {"ok": False, "status": status, "code": code}
+
+
+def _pending_error(record: dict[str, Any], exc: BaseException | None = None) -> dict[str, Any]:
+    code = getattr(exc, "code", None) if exc is not None else None
+    if not isinstance(code, str) or not code:
+        code = "projection_repair_required"
+    return {
+        **_error(code, status="recovery_pending"),
+        "operation_id": record["operation_id"],
+        "projection_state": "pending",
+        "affected_scopes": record["affected_scopes"],
+    }
 
 
 def _scopes(changes: dict[str, bytes | None]) -> list[str]:
@@ -114,7 +127,7 @@ class Store:
                         if record["entry"] != entry or not (same_intent or same_plan):
                             return _error("request_id_conflict")
                         if self._facts_published(record):
-                            return self._receipt(record, pending=True)
+                            return _pending_error(record)
                     return {**_error("recovery_pending", status="recovery_pending"),
                             "affected_scopes": record["affected_scopes"]}
                 if discard:
@@ -125,7 +138,10 @@ class Store:
                     return {"ok": True, "status": "discarded"}
                 return self._execute(ops, request_id, confirm_plan_id, entry, preview)
         except (ValueError, KeyError, TypeError, OSError, sqlite3.Error, yaml.YAMLError, RuntimeError) as exc:
-            return _error(getattr(exc, "code", "write_failed"))
+            code = getattr(exc, "code", "write_failed")
+            if not isinstance(exc, EngineError):
+                emit_diagnostic("store.execute", code, exc, vault_root=self.root)
+            return _error(code)
 
     def _execute(
         self, ops: list[dict[str, Any]] | None, request_id: str | None,
@@ -312,10 +328,15 @@ class Store:
             staged.append(temporary)
             replace(temporary, pending)
             return self._resume(record)
-        except (OSError, ValueError, RuntimeError, yaml.YAMLError):
+        except (OSError, sqlite3.Error, ValueError, RuntimeError, yaml.YAMLError) as exc:
             if io_path(pending).exists():
                 if self._facts_published(record):
-                    return self._receipt(record, pending=True)
+                    result = _pending_error(record, exc)
+                    emit_diagnostic("store.publish", str(result["code"]), exc,
+                                    operation_id=record["operation_id"], vault_root=self.root)
+                    return result
+                emit_diagnostic("store.publish", "recovery_pending", exc,
+                                operation_id=record["operation_id"], vault_root=self.root)
                 return _error("recovery_pending", status="recovery_pending")
             for path in staged:
                 io_path(path).unlink(missing_ok=True)
@@ -379,8 +400,11 @@ class Store:
             pending = Privacy.path(self.root, PENDING)
             io_path(pending).unlink()
             check_directory(pending.parent)
-        except (OSError, sqlite3.Error, ValueError, RuntimeError, yaml.YAMLError):
-            return self._receipt(record, pending=True)
+        except (OSError, sqlite3.Error, ValueError, RuntimeError, yaml.YAMLError) as exc:
+            result = _pending_error(record, exc)
+            emit_diagnostic("store.resume", str(result["code"]), exc,
+                            operation_id=record["operation_id"], vault_root=self.root)
+            return result
         self.fault("before_return")
         return self._receipt(record)
 
@@ -431,11 +455,17 @@ class Store:
         if not isinstance(detail, dict):
             return False
         if detail.get("kind") == "shrink":
-            return (set(detail) == {"kind", "path", "scope", "old_length", "new_length"}
+            allowed = {"kind", "path", "scope", "old_length", "new_length"}
+            keys = set(detail)
+            has_heading = "heading" in keys
+            if detail.get("scope") == "section" and has_heading:
+                keys = keys - {"heading"}
+            return (keys == allowed
                     and isinstance(detail["path"], str)
                     and normalize_vault_relative(detail["path"]) == detail["path"]
                     and detail["path"].startswith("wiki/")
                     and detail["scope"] in {"body", "section"}
+                    and (not has_heading or (isinstance(detail["heading"], str) and bool(detail["heading"].strip())))
                     and type(detail["old_length"]) is int and detail["old_length"] > 0
                     and type(detail["new_length"]) is int and detail["new_length"] >= 0)
         if detail.get("kind") == "duplicate":
@@ -447,10 +477,10 @@ class Store:
         return False
 
     @staticmethod
-    def _receipt(record: dict[str, Any], *, pending: bool = False) -> dict[str, Any]:
+    def _receipt(record: dict[str, Any]) -> dict[str, Any]:
         scopes = record["affected_scopes"]
         return {"ok": True, "status": "committed" if scopes else "noop",
-                "operation_id": record["operation_id"], "projection_state": "pending" if pending else "fresh",
+                "operation_id": record["operation_id"], "projection_state": "fresh",
                 "affected_scopes": scopes, "results": record["results"],
                 **({"conflict_details": record["conflict_details"]} if record.get("conflict_details") else {}),
                 **({"link_suggestions": record["link_suggestions"]} if record.get("link_suggestions") else {})}

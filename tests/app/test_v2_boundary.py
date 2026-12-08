@@ -13,6 +13,7 @@ import anyio
 import pytest
 from mcp.types import CallToolResult
 
+from app import cli as app_cli
 from app.instructions import SERVER_INSTRUCTIONS
 from app import server as app_server
 from engine.files import digest
@@ -27,7 +28,23 @@ RAW = "raw/sources/reference.md"
 BODY = "## Checklist\n" + "Inspect receiving manifests and dispatch receipts. 中文配送\n" * 30
 
 
-def _cli(config: Path, *args: str) -> dict[str, Any]:
+def _cli(
+    config: Path,
+    *args: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> dict[str, Any]:
+    monkeypatch.setenv("LLM_WIKI_CONFIG_DIR", str(config))
+    capsys.readouterr()
+    returncode = app_cli.main(list(args))
+    captured = capsys.readouterr()
+    assert captured.out, captured.err
+    payload = json.loads(captured.out)
+    assert returncode == (0 if payload["ok"] else 2)
+    return payload
+
+
+def _cli_subprocess(config: Path, *args: str) -> dict[str, Any]:
     result = subprocess.run(
         [sys.executable, "-m", "app.cli", *args],
         env={**os.environ, "LLM_WIKI_CONFIG_DIR": str(config), "PYTHONPATH": str(Path("src").resolve())},
@@ -76,28 +93,33 @@ def test_call_tool_uses_selected_engine_timeout(tmp_path: Path, monkeypatch: pyt
     assert payload["code"] == "query_timeout"
 
 
-def test_cli_init_rebuild_and_status_preserve_legacy_vault(tmp_path: Path) -> None:
+def test_cli_init_rebuild_and_status_preserve_legacy_vault(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     root = tmp_path / "vault"
     cfg = tmp_path / "config"
     options = ("--root", str(root))
-    assert _cli(cfg, "init", *options, "--no-set-env")["ok"]
+    assert _cli(cfg, "init", *options, "--no-set-env", monkeypatch=monkeypatch, capsys=capsys)["ok"]
     assert (root / "wiki/memories/brief.md").is_file()
     before = _tree(tmp_path)
     assert not any(path.endswith(("/index.md", "/_index.md", "/overview.md", "/log.md")) for path in before)
-    assert _cli(cfg, "init", *options, "--no-set-env")["ok"]
+    assert _cli(cfg, "init", *options, "--no-set-env", monkeypatch=monkeypatch, capsys=capsys)["ok"]
     assert _tree(tmp_path) == before
-    assert _cli(cfg, "status", *options)["scopes"]["active"]["code"] == "index_missing"
+    assert _cli(cfg, "status", *options, monkeypatch=monkeypatch, capsys=capsys)["scopes"]["active"]["code"] == "index_missing"
     assert _tree(tmp_path) == before
     for path in (PAGE, "wiki/log.md", "wiki/index.md", "wiki/global/_index.md", "wiki/overview.md"):
         _seed(root, path, "# Historical bytes\r\n\r\nPreserve manual content.\r\n")
     facts = _tree(root / "wiki")
-    assert _cli(cfg, "init", *options, "--no-set-env")["ok"]
-    assert _cli(cfg, "index", "build", *options)["ok"]
+    assert _cli(cfg, "init", *options, "--no-set-env", monkeypatch=monkeypatch, capsys=capsys)["ok"]
+    assert _cli(cfg, "index", "build", *options, monkeypatch=monkeypatch, capsys=capsys)["ok"]
     assert _tree(root / "wiki") == facts
     before = _tree(root)
-    assert _cli(cfg, "status", *options)["ok"]
-    assert _cli(cfg, "index", "status", *options)["ok"]
-    assert _cli(cfg, "index", "update", *options)["ok"]
+    status_payload = _cli_subprocess(cfg, "status", *options)
+    assert status_payload["ok"]
+    assert status_payload["server"]["version"]
+    assert status_payload["server"]["revision"]
+    assert _cli(cfg, "index", "status", *options, monkeypatch=monkeypatch, capsys=capsys)["ok"]
+    assert _cli(cfg, "index", "update", *options, monkeypatch=monkeypatch, capsys=capsys)["ok"]
     assert _tree(root) == before
 
 
@@ -124,6 +146,9 @@ def test_stdio_five_tools_conflicts_readback_and_strict_validation(tmp_path: Pat
             assert [tool.name for tool in tools if tool.annotations and tool.annotations.read_only_hint] == [
                 "wiki_recall", "wiki_get", "wiki_list",
             ]
+            list_tool = next(tool for tool in tools if tool.name == "wiki_list")
+            assert "wiki/projects" in (list_tool.description or "")
+            assert "project_index" in (list_tool.description or "")
             assert all(not tool.input_schema["additionalProperties"] for tool in tools)
 
             async def call(name: str, **kwargs: Any) -> CallToolResult:
@@ -166,35 +191,45 @@ def test_stdio_five_tools_conflicts_readback_and_strict_validation(tmp_path: Pat
             assert catalog["items"][0]["tier"] == "observation"
             assert catalog["items"][0]["updated"] and catalog["items"][0]["status"] == "active"
             assert catalog["status"]["page_count"] == 1
+            assert catalog["status"]["server"]["version"]
+            assert catalog["status"]["server"]["revision"]
             archive = await payload("list", scope="archive", include_status=True)
             assert archive["status"]["page_count"] == archive["status"]["bundle_count"] == 0
             recall = await call("recall", query="Receiving", budget=512, tags=["dock"])
             assert len(recall.model_dump_json(by_alias=True, exclude_none=True).encode()) <= 512
             hits = recall.structured_content["hits"]
             assert hits
-            variants = await payload("recall", query=["no matching phrase", "Receiving dispatch"])
-            assert variants["hits"]
+            variants_res = await call("recall", query=["no matching phrase", "Receiving dispatch"])
+            variants = variants_res.structured_content
+            assert isinstance(variants, dict) and variants["hits"]
+            assert variants.get("text")
+            assert variants_res.content and variants["text"] == variants_res.content[0].text
             assert (await call("recall", query=["one", "two", "three", "four"])).is_error
             assert (await call("recall", query=["Receiving", "  "])).is_error
             for hit in hits:
                 exact = await payload("get", target=hit["path"], scope=hit["scope"],
                                       content_hash=hit["content_hash"])
                 assert exact["content_hash"] == digest((root / hit["path"]).read_bytes())
+                assert exact.get("text")
             assert (await payload("recall", query="unanswerable quasar fern"))["outcome"] == "NO_MEMORY_FOUND"
             assert (await payload("get", target="raw/sources/binary.png"))["code"] == "content_binary_body_unsupported"
             assert (await payload("get", target="P-011", content_hash="0" * 64))["code"] == "content_hash_mismatch"
             text = ""
+            structured_text = ""
             args = {"target": "P-011", "budget": 512}
             while True:
                 page = await call("get", **args)
                 assert isinstance(page.structured_content, dict)
                 assert len(page.model_dump_json(by_alias=True, exclude_none=True).encode()) <= 512
+                assert page.structured_content.get("text") == page.content[0].text
                 text += page.content[0].text
+                structured_text += page.structured_content["text"]
                 cursor = page.structured_content
                 if "next_offset" not in cursor:
                     break
                 args.update(offset=cursor["next_offset"], content_hash=cursor["content_hash"])
             assert text.strip() == BODY.strip()
+            assert structured_text.strip() == BODY.strip()
             mid_char = text.encode().index("中".encode()) + 1
             assert (await payload("get", target="P-011", offset=mid_char,
                                   content_hash=cursor["content_hash"]))["code"] == "invalid_offset"
@@ -211,6 +246,8 @@ def test_stdio_five_tools_conflicts_readback_and_strict_validation(tmp_path: Pat
             shrink = await payload("upsert", ops=[{"op": "replace_section", "path": PAGE, "section": "Checklist",
                                                    "content": "Short"}])
             assert shrink["conflicts"] == ["destructive_or_duplicate"]
+            section_shrinks = [item for item in shrink["conflict_details"] if item.get("scope") == "section"]
+            assert section_shrinks and section_shrinks[0]["heading"] == "Checklist"
             assert _tree(root) == before
 
             commit = await payload("upsert", confirm_plan_id=preview["plan_id"], request_id="confirm")
@@ -367,7 +404,9 @@ def test_shared_spec_scope_mirror_preview_apply_and_readback(tmp_path: Path) -> 
             doc = await session.call_tool("wiki_get", {"target": f"{shared}/general/specs/common/receiving.md"})
             script = await session.call_tool("wiki_get", {"target": f"{shared}/general/scripts/normalize.py"})
             assert doc.content and "Inspect the inbound manifest." in doc.content[0].text
+            assert isinstance(doc.structured_content, dict) and doc.structured_content["text"] == doc.content[0].text
             assert script.content and script.content[0].text == 'print("nested-script-sentinel")\n'
+            assert isinstance(script.structured_content, dict) and script.structured_content["text"] == script.content[0].text
             assert (await payload("recall", query="nested-script-sentinel", raw_fallback=False))["hits"] == []
 
             _seed(source, "general/scripts/oversize.py", "x" * 200_001)
@@ -402,7 +441,9 @@ def test_plan_and_request_expiry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     assert (tmp_path / PAGE).read_bytes().count(b"- Verify seal") == 2
 
 
-def test_cli_archive_verify_and_purge_preserve_id_high_water(tmp_path: Path) -> None:
+def test_cli_archive_verify_and_purge_preserve_id_high_water(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     root = tmp_path / "vault"
     cfg = tmp_path / "config"
     _seed(root, PAGE, f"---\nid: P-099\n---\n{BODY}")
@@ -410,13 +451,47 @@ def test_cli_archive_verify_and_purge_preserve_id_high_water(tmp_path: Path) -> 
     plan = store.execute([{"op": "archive", "paths": [PAGE]}])
     assert store.execute(confirm_plan_id=plan["plan_id"])["projection_state"] == "fresh"
     before = _tree(root)
-    archive = _cli(cfg, "archive", "verify", "--root", str(root))
+    archive = _cli(cfg, "archive", "verify", "--root", str(root), monkeypatch=monkeypatch, capsys=capsys)
     assert archive["bundle_count"] == 1
     assert _tree(root) == before
     args = ("archive", "purge", "--root", str(root), "--archive-id", archive["archive_ids"][0])
-    assert _cli(cfg, *args)["code"] == "purge_not_authorized"
+    assert _cli(cfg, *args, monkeypatch=monkeypatch, capsys=capsys)["code"] == "purge_not_authorized"
     assert _tree(root) == before
-    assert _cli(cfg, *args, "--authorize")["projection_state"] == "fresh"
-    assert _cli(cfg, "archive", "verify", "--root", str(root))["bundle_count"] == 0
+    assert _cli(cfg, *args, "--authorize", monkeypatch=monkeypatch, capsys=capsys)["projection_state"] == "fresh"
+    assert _cli(cfg, "archive", "verify", "--root", str(root), monkeypatch=monkeypatch, capsys=capsys)["bundle_count"] == 0
     assert store.execute([{"op": "upsert_page", "title": "New record", "content": "# Different content"}])["ok"]
     assert b"P-100" in (root / "wiki/global/new-record.md").read_bytes()
+
+
+def test_mcp_reads_return_recovery_pending_while_pending_commit_exists(tmp_path: Path) -> None:
+    import sqlite3
+
+    root = tmp_path / "vault"
+    _seed(root, PAGE, f"---\nid: P-011\ntitle: Receiving\n---\n{BODY}")
+    IndexStore(root).rebuild()
+
+    def fail_publish(stage: str) -> None:
+        if stage == "before_commit:active":
+            raise sqlite3.OperationalError("simulated publish failure")
+
+    failed = Store(root, fault=fail_publish).execute([
+        {"op": "append_bullet", "path": PAGE, "section": "Checklist", "content": "Pending check"},
+    ])
+    assert failed["ok"] is False
+    assert failed["status"] == "recovery_pending"
+    assert failed["code"] == "projection_repair_required"
+    assert (root / ".llm-wiki/pending-commit.json").is_file()
+
+    async def exercise() -> None:
+        async with stdio_session(root) as (session, _details):
+            for name, kwargs in (
+                ("wiki_recall", {"query": "Receiving"}),
+                ("wiki_get", {"target": PAGE}),
+                ("wiki_list", {"path_prefix": "wiki/projects"}),
+            ):
+                result = await session.call_tool(name, kwargs)
+                assert result.is_error is True
+                assert isinstance(result.structured_content, dict)
+                assert result.structured_content["code"] == "recovery_pending"
+
+    anyio.run(exercise)

@@ -45,12 +45,13 @@ build_py = "build_backend.BuildPy"
 sdist = "build_backend.Sdist"
 
 [tool.pytest.ini_options]
-addopts = ["--dist=loadfile"] # Plugin tests share writable sdist build paths.
+addopts = ["--dist=loadfile", "-m", "not benchmark and not packaging"] # Plugin tests share writable sdist build paths; skip opt-in benchmarks and wheel packaging tests by default.
 pythonpath = ["src", "."]
 testpaths = ["tests"]
 markers = [
     "slow: subprocess, wheel build, or heavy integration tests",
-    "real_10k_simhash: isolated real 10k SimHash timing gate; run with xdist disabled",
+    "packaging: wheel build and bundled uvx/plugin smoke tests; excluded by default (run with -m packaging -n auto)",
+    "benchmark: opt-in large-scale performance benchmarks; excluded by default (run with -m benchmark -n 0)",
 ]
 filterwarnings = ["error::DeprecationWarning:^(app|archive|common|engine|eval|retrieval|runtime|wiki)(\\.|$)"]
 

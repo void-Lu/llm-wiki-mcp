@@ -342,7 +342,7 @@ def _validate_final(root: Path, originals: dict[str, Page], pages: dict[str, Pag
             old_sections = _section_bodies(parse(original_body))
             new_sections = _section_bodies(parse(final_body))
             for key, text in old_sections.items():
-                if detail := _shrink_detail(path, "section", text, new_sections.get(key, "")):
+                if detail := _shrink_detail(path, "section", text, new_sections.get(key, ""), heading=key[1]):
                     batch.conflicts.add("destructive_or_duplicate")
                     batch.conflict_details.append(detail)
         else:
@@ -401,11 +401,18 @@ def _section_bodies(page: Page) -> dict[tuple[int, str, int], str]:
     return bodies
 
 
-def _shrink_detail(path: str, scope: str, original: str, final: str) -> dict[str, Any] | None:
+def _shrink_detail(
+    path: str, scope: str, original: str, final: str, *, heading: str | None = None,
+) -> dict[str, Any] | None:
     before = len(" ".join(structural_text(original).split()))
     after = len(" ".join(structural_text(final).split()))
     if before > 0 and 10 * after < 7 * before:
-        return {"kind": "shrink", "path": path, "scope": scope,
-                "old_length": before, "new_length": after}
+        detail: dict[str, Any] = {"kind": "shrink", "path": path, "scope": scope,
+                                  "old_length": before, "new_length": after}
+        if heading is not None:
+            safe_heading = Privacy.redact_for_index(heading).text
+            if safe_heading.strip():
+                detail["heading"] = safe_heading
+        return detail
     return None
 

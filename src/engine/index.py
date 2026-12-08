@@ -129,8 +129,8 @@ class Document:
     mtime_ns: int
     archive_id: str = ""
 
-    def page(self) -> Page:
-        return parse(self.data.decode("utf-8"))
+    def page(self, *, strict_frontmatter: bool = True) -> Page:
+        return parse(self.data.decode("utf-8"), strict_frontmatter=strict_frontmatter)
 
 
 def documents(root: Path, scope: Scope, check: Callable[[], None] | None = None) -> Iterator[Document]:
@@ -582,8 +582,6 @@ class IndexStore:
         try:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
             if version != INDEX_SCHEMA_VERSION or not _schema_complete(conn, "raw"):
-                conn.close()
-                self.publish(("raw",), force=True)
                 return
             conn.execute("PRAGMA foreign_keys=ON")
             indexes = {row[1] for row in conn.execute("PRAGMA index_list(pages)")}
@@ -662,9 +660,9 @@ def _insert(
 ) -> None:
     from engine.markdown import timestamp
 
-    page = doc.page()
-    metadata_values = page.metadata
     is_raw_page = scope == "raw" or (scope == "archive" and doc.path.startswith("raw/"))
+    page = doc.page(strict_frontmatter=not is_raw_page)
+    metadata_values = page.metadata
     if is_raw_page:
         # Raw citations are external URLs and the v2 index stores only Vault-relative locators.
         metadata_values = {

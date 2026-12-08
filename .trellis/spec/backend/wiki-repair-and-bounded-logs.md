@@ -8,7 +8,7 @@ Markdown and Raw bytes are authoritative. The engine preflights the complete ope
 
 For every staged target, recovery compares the actual bytes with the recorded base and intended hashes. Base means the write did not land; intended means it landed; any third hash is an external edit and blocks automatic overwrite. Replaying recovery twice is safe. Readers and index rebuilds must stop while an unresolved pending commit exists.
 
-The CLI `recover` command is the administrative entry point. MCP writes do not expose a repair tool or silently rebuild an index. A committed fact with an incomplete projection is returned as committed with `projection_state=pending`; rerunning the same request replays its receipt.
+The CLI `recover` command is the administrative entry point. MCP writes do not expose a repair tool or silently rebuild an index. A committed fact with an incomplete projection returns an error (`status=recovery_pending`, `projection_state=pending`, `code=projection_repair_required` or the underlying engine error code) rather than reporting `committed`; rerunning the same request replays that pending error until recovery finishes.
 
 ## Audit
 

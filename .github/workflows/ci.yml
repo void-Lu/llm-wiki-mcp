@@ -21,6 +21,7 @@ jobs:
       - run: uv run --with mypy --with types-PyYAML python -m mypy src
       - run: uv run python .trellis/scripts/spec_lint.py --delivery
       - run: uv run pytest -n auto
+      - run: uv run pytest -m packaging -n auto
 
   windows-long-paths:
     runs-on: windows-latest

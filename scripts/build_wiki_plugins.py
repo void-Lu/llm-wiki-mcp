@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import argparse
 from email.parser import Parser
@@ -632,6 +633,78 @@ def build_plugins(
     return output
 
 
+def _git_output(repo_root: Path, *args: str) -> str:
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(repo_root), *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise BuildError(f"git {' '.join(args)} failed: {exc}") from exc
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip()
+        raise BuildError(f"git {' '.join(args)} failed: {detail}")
+    return result.stdout.strip()
+
+
+def _read_wheel_build_info(wheel: Path) -> tuple[str | None, bool | None]:
+    with zipfile.ZipFile(wheel) as archive:
+        if "_build_info.py" not in archive.namelist():
+            return None, None
+        tree = ast.parse(archive.read("_build_info.py").decode("utf-8"), filename="_build_info.py")
+    values: dict[str, object] = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            try:
+                values[node.targets[0].id] = ast.literal_eval(node.value)
+            except ValueError:
+                pass
+    revision = values.get("REVISION")
+    dirty = values.get("DIRTY")
+    return (revision if isinstance(revision, str) else None), (dirty if isinstance(dirty, bool) else None)
+
+
+def check_plugin_drift(repo_root: Path, target_dir: Path) -> dict[str, object]:
+    """Compare packaged wheel build metadata under target_dir against repo HEAD."""
+    head_rev = _git_output(repo_root, "rev-parse", "HEAD")
+    head_dirty = bool(_git_output(repo_root, "status", "--porcelain"))
+    target = target_dir.resolve()
+    candidates: list[Path] = []
+    direct = target / "server"
+    if direct.is_dir():
+        candidates.extend(sorted(direct.glob("*.whl")))
+    for host in HOSTS:
+        host_server = target / host / "server"
+        if host_server.is_dir():
+            candidates.extend(sorted(host_server.glob("*.whl")))
+    seen: set[Path] = set()
+    wheels: list[dict[str, object]] = []
+    for wheel in candidates:
+        resolved = wheel.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        rev, dirty = _read_wheel_build_info(resolved)
+        stale = (rev != head_rev) or bool(dirty) or head_dirty
+        wheels.append({
+            "wheel": resolved.relative_to(target).as_posix(),
+            "revision": rev or "unknown",
+            "dirty": dirty,
+            "stale": stale,
+        })
+    return {
+        "ok": bool(wheels) and not any(item["stale"] for item in wheels),
+        "head_revision": head_rev,
+        "head_dirty": head_dirty,
+        "wheels": wheels,
+    }
+
+
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -658,12 +731,26 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=False,
         help="handshake with the bundled server and verify its MCP tools before publishing",
     )
+    parser.add_argument(
+        "--check-drift",
+        action="store_true",
+        default=False,
+        help="check whether packaged wheel(s) under --output-dir match current git HEAD",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     options = parse_args(argv)
     repo_root = Path(__file__).resolve().parents[1]
+    if options.check_drift:
+        try:
+            report = check_plugin_drift(repo_root, options.output_dir)
+        except (BuildError, OSError, zipfile.BadZipFile) as exc:
+            print(f"drift check failed: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0 if report["ok"] else 2
     try:
         output = build_plugins(
             repo_root,

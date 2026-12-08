@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import json
 import re
+import sys
 from pathlib import Path
 from collections.abc import Iterable, Mapping
 from typing import Any
@@ -387,9 +389,41 @@ def project_public_result(
     return _project_public_result(payload, logical_vault=logical_vault, vault_root=vault_root, policy=policy)
 
 
+def emit_diagnostic(
+    stage: str,
+    code: str,
+    exc: BaseException,
+    *,
+    correlation_id: str | None = None,
+    operation_id: str | None = None,
+    path: str | None = None,
+    vault_root: str | Path | None = None,
+) -> None:
+    """Write one privacy-projected JSON diagnostic line to stderr without raw exception text."""
+    record: dict[str, Any] = {
+        "event": "diagnostic",
+        "stage": stage,
+        "code": _safe_code(code),
+        "exception_type": type(exc).__name__,
+    }
+    if correlation_id:
+        record["correlation_id"] = correlation_id
+    if operation_id:
+        record["operation_id"] = operation_id
+    if path:
+        record["path"] = path
+    safe = _project_public_result(record, vault_root=vault_root)
+    try:
+        sys.stderr.write(json.dumps(safe, ensure_ascii=False, separators=(",", ":")) + "\n")
+        sys.stderr.flush()
+    except OSError:
+        pass
+
+
 __all__ = [
     "PublicError",
     "PublicResult",
+    "emit_diagnostic",
     "new_correlation_id",
     "project_public_result",
     "public_error",

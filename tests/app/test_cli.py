@@ -21,6 +21,7 @@ def test_cli_exposes_v2_commands() -> None:
         _parser().parse_args(["bench", "--profile", "ci", "--output-dir", "reports"])
 
 
+@pytest.mark.slow
 def test_eval_cli_builds_report_from_an_isolated_vault_copy(tmp_path: Path, capfd: pytest.CaptureFixture[str]) -> None:
     vault = tmp_path / "vault"
     shutil.copytree(GRAPH_FIXTURE / "vault", vault)

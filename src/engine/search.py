@@ -354,7 +354,7 @@ class SearchEngine:
                 data = io_path(Privacy.path(self.index.root, relative)).read_bytes()
             if digest(data) != row["content_hash"]:
                 raise EngineError("content_hash_mismatch")
-            page = parse(data.decode())
+            page = parse(data.decode(), strict_frontmatter=scope != "raw" and not relative.startswith("raw/"))
             body = fact if fact is not None else page.visible_body()
             return {
                 "ok": True, "scope": scope, "path": relative, "page_id": row["page_id"],

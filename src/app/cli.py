@@ -12,7 +12,7 @@ from uuid import uuid4
 
 import yaml
 
-from app.public_contracts import public_error
+from app.public_contracts import emit_diagnostic, public_error
 from archive.archive_models import ArchiveError
 from common.privacy import Privacy
 from engine.archive import bundles
@@ -26,6 +26,7 @@ from runtime.platform_paths import default_vault_root, persist_user_env_var, rea
 from runtime.runtime_config import (
     VAULT_ROOT_ENV, ConfigRegistry, RuntimeConfigError, rename_global_config_vault, write_global_config,
 )
+from runtime.runtime_provenance import RUNTIME_PROVENANCE
 
 
 def _vault_option(parser: argparse.ArgumentParser) -> None:
@@ -163,7 +164,16 @@ def _status(index: IndexStore, scopes: tuple[Scope, ...]) -> dict[str, Any]:
             statuses[scope] = {"ok": True, **status}
         except EngineError as exc:
             statuses[scope] = {"ok": False, "code": exc.code}
-    return {"ok": all(row["ok"] for row in statuses.values()), "scopes": statuses}
+    return {
+        "ok": all(row["ok"] for row in statuses.values()),
+        "scopes": statuses,
+        "server": {
+            "version": RUNTIME_PROVENANCE.server_version,
+            "revision": RUNTIME_PROVENANCE.revision or "unknown",
+            "dirty": RUNTIME_PROVENANCE.dirty,
+            "revision_source": RUNTIME_PROVENANCE.revision_source,
+        },
+    }
 
 
 def _run(args: argparse.Namespace) -> dict[str, Any]:
@@ -226,7 +236,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         result = _run(args)
     except (EngineError, RuntimeConfigError, ArchiveError, OSError, sqlite3.Error,
             yaml.YAMLError, ValueError, RuntimeError, TypeError, LookupError) as exc:
-        result = public_error(getattr(exc, "code", "invalid_command"))
+        code = getattr(exc, "code", "invalid_command")
+        result = public_error(code)
+        if not isinstance(exc, (EngineError, RuntimeConfigError, ArchiveError)):
+            emit_diagnostic("cli.main", code, exc, correlation_id=str(result["correlation_id"]))
     print(json.dumps(Privacy.project_public_result(result), ensure_ascii=False, indent=2))
     return 0 if result.get("ok") else 2
 

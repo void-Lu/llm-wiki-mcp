@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import hashlib
 import json
 import os
@@ -84,22 +85,28 @@ async def stdio_session(
                  "LLM_WIKI_NO_GRAPH_EXPANSION": "0" if graph else "1"},
             cwd=src.parent,
         )
-        async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as session:
-            initialized = await session.initialize()
-            tools = await session.list_tools()
-            init = initialized.model_dump(mode="json", by_alias=True, exclude_none=True)
-            tool_list = tools.model_dump(mode="json", by_alias=True, exclude_none=True)
-            yield session, {
-                "tool_count": len(tools.tools), "server": init["serverInfo"],
-                "tools_list": _tokens(_compact(tool_list)),
-                "initialize": _tokens(_compact(init)),
-                "instructions": _tokens(initialized.instructions or ""),
-                "combined": _tokens(_compact(tool_list) + _compact(init)),
-                "stage0_format": _tokens(
-                    json.dumps([tool.model_dump(mode="json", exclude_none=True) for tool in tools.tools],
-                               ensure_ascii=False, separators=(",", ":")) + (initialized.instructions or "")
-                ),
-            }
+        try:
+            async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as session:
+                initialized = await session.initialize()
+                tools = await session.list_tools()
+                init = initialized.model_dump(mode="json", by_alias=True, exclude_none=True)
+                tool_list = tools.model_dump(mode="json", by_alias=True, exclude_none=True)
+                yield session, {
+                    "tool_count": len(tools.tools), "server": init["serverInfo"],
+                    "tools_list": _tokens(_compact(tool_list)),
+                    "initialize": _tokens(_compact(init)),
+                    "instructions": _tokens(initialized.instructions or ""),
+                    "combined": _tokens(_compact(tool_list) + _compact(init)),
+                    "stage0_format": _tokens(
+                        json.dumps([tool.model_dump(mode="json", exclude_none=True) for tool in tools.tools],
+                                   ensure_ascii=False, separators=(",", ":")) + (initialized.instructions or "")
+                    ),
+                }
+        finally:
+            if os.name == "nt":
+                # Drain Windows Proactor pipe transport callbacks before event-loop teardown.
+                await anyio.sleep(0.05)
+                gc.collect()
 
 
 async def _call(session: ClientSession, tool: str, args: dict[str, Any]) -> tuple[CallToolResult, float]:
