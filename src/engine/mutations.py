@@ -7,14 +7,16 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from collections.abc import Callable
+from stat import S_ISDIR
 from typing import Any
 
+from common.entity_layout import DEFAULT_ENTITY_CATEGORIES, is_entity_category_slug
 from common.privacy import Privacy, io_path
 from common.privacy_policy import redact_storage_value
 from engine.files import EngineError, digest, read, scan
 from engine.index import documents, is_shared_script
 from engine.markdown import Fact, Page, add_fact, parse, render, render_fact, structural_text, timestamp
-from retrieval.lexical_analyzer import tokens
+from retrieval.lexical_analyzer import normalize, tokens
 
 SYSTEM_FIELDS = {"id", "source_hashes", "content_hash", "path", "lifecycle", "locked_fields"}
 SHARED = ("wiki", "entities", "shared-specs")
@@ -36,7 +38,10 @@ def component(value: str) -> str:
 def names(page: Page, path: str) -> list[str]:
     aliases = page.metadata.get("aliases", [])
     title = page.metadata.get("title") or Path(path).stem
-    return [str(title), *(map(str, aliases) if isinstance(aliases, list) else [])]
+    entities = [fact.data["entity"] for fact in page.facts if fact.data.get("entity")]
+    entity = page.metadata.get("entity")
+    return [str(title), *(map(str, aliases) if isinstance(aliases, list) else []),
+            *([str(entity)] if entity else []), *entities]
 
 
 def source_list(page: Page) -> set[str]:
@@ -72,7 +77,10 @@ class Batch:
     unresolved_spec_references: list[dict[str, str]] = field(default_factory=list)
 
 
-def prepare(root: Path, ops: list[dict[str, Any]]) -> Batch:
+def prepare(
+    root: Path, ops: list[dict[str, Any]],
+    entity_categories: tuple[str, ...] = DEFAULT_ENTITY_CATEGORIES,
+) -> Batch:
     batch = Batch()
     active = {doc.path: doc.data for doc in documents(root, "active") if not is_shared_script(doc.path)}
     pages = {path: parse(data.decode()) for path, data in active.items()}
@@ -161,7 +169,7 @@ def prepare(root: Path, ops: list[dict[str, Any]]) -> Batch:
             put(path, content)
         batch.results.append("noop" if content == current else "committed")
 
-    _validate_final(root, originals, pages, batch)
+    _validate_final(root, originals, pages, batch, entity_categories)
     batch.changes = {path: data for path, data in batch.changes.items() if batch.read_set[path] != digest(data)}
     changed_terms: set[str] = set()
     for path in batch.changes.keys() & pages.keys():
@@ -196,8 +204,15 @@ def _target(root: Path, op: dict[str, Any], pages: dict[str, Page]) -> str:
         if slug is None:
             slug = re.sub(r"[\W_]+", "-", (op.get("title") or op.get("entity", "")).casefold()).strip("-")
         project = op.get("project")
-        directory = f"wiki/projects/{component(project)}" if project else "wiki/global"
-        value = f"{directory}/{component(slug)}.md"
+        category = op.get("entity_category", "systems")
+        if not is_entity_category_slug(category):
+            raise EngineError("invalid_path")
+        slug = component(slug)
+        if project:
+            value = f"wiki/projects/{component(project)}/{slug}.md"
+        else:
+            legacy_path = f"wiki/global/{slug}.md"
+            value = legacy_path if legacy_path in pages else f"wiki/entities/{component(category)}/{slug}.md"
     path = Privacy.path(root, value).relative_to(root).as_posix()
     validate_ordinary_page_path(root, path, pages, must_be_absent=path not in pages)
     if path in pages and "path" not in op and "page_id" not in op and op.get("type"):
@@ -211,6 +226,10 @@ def validate_ordinary_page_path(
 ) -> str:
     path = Privacy.path(root, value).relative_to(root).as_posix()
     components = path.split("/")
+    if (len(components) >= 4 and components[:2] == ["wiki", "entities"]
+            and components[2] != "shared-specs"
+            and not is_entity_category_slug(components[2])):
+        raise EngineError("invalid_path")
     if not path.startswith("wiki/") or not path.endswith(".md") or spec_path(path):
         raise EngineError("invalid_page_path")
     if (path not in pages or must_be_absent) and (
@@ -266,7 +285,10 @@ def _page_change(op: dict[str, Any], page: Page, batch: Batch) -> bytes:
         raise EngineError("invalid_operation")
     if any(key in SYSTEM_FIELDS and metadata.get(key) != value for key, value in patch.items()):
         raise EngineError("locked_field_violation")
-    metadata.update(patch)
+    metadata.update({key: value for key, value in patch.items() if value is not None})
+    for key, value in patch.items():
+        if value is None:
+            metadata.pop(key, None)
     changed = metadata != page.metadata or body.rstrip() != page.body.rstrip()
     if changed:
         metadata["updated"] = datetime.now(UTC).isoformat()
@@ -330,7 +352,10 @@ def _upsert_fact(
     return "committed"
 
 
-def _validate_final(root: Path, originals: dict[str, Page], pages: dict[str, Page], batch: Batch) -> None:
+def _validate_final(
+    root: Path, originals: dict[str, Page], pages: dict[str, Page], batch: Batch,
+    entity_categories: tuple[str, ...] = DEFAULT_ENTITY_CATEGORIES,
+) -> None:
     for path in batch.changes:
         if path not in pages:
             continue
@@ -359,6 +384,43 @@ def _validate_final(root: Path, originals: dict[str, Page], pages: dict[str, Pag
                     batch.conflicts.add("destructive_or_duplicate")
                     batch.conflict_details.append(detail)
         else:
+            parts = path.split("/")
+            if len(parts) >= 4 and parts[:2] == ["wiki", "entities"] and parts[2] != "shared-specs":
+                category = parts[2]
+                existing_categories = set(entity_categories)
+                entities_root = Privacy.path(root, "wiki/entities")
+                try:
+                    entities_info = io_path(entities_root).lstat()
+                except FileNotFoundError:
+                    entities_info = None
+                if entities_info is not None:
+                    Privacy.check_link(entities_info)
+                    if S_ISDIR(entities_info.st_mode):
+                        for item in io_path(entities_root).iterdir():
+                            item_info = io_path(item).lstat()
+                            Privacy.check_link(item_info)
+                            if S_ISDIR(item_info.st_mode) and is_entity_category_slug(item.name):
+                                existing_categories.add(item.name)
+                if category not in existing_categories:
+                    batch.conflicts.add("new_entity_category_confirmation_required")
+                    batch.conflict_details.append({
+                        "kind": "new_entity_category", "category": category,
+                        "existing_categories": sorted(existing_categories),
+                    })
+                for other_path, other in pages.items():
+                    if other_path == path or not other_path.startswith("wiki/entities/"):
+                        continue
+                    other_parts = other_path.split("/")
+                    if len(other_parts) < 4 or other_parts[2] in {category, "shared-specs"}:
+                        continue
+                    left_names = {normalize(name) for name in names(page, path)} - {""}
+                    right_names = {normalize(name) for name in names(other, other_path)} - {""}
+                    if match := sorted(left_names & right_names):
+                        batch.conflicts.add("destructive_or_duplicate")
+                        batch.conflict_details.append({
+                            "kind": "cross_subdir_duplicate", "candidate_path": other_path,
+                            "matched_name": match[0],
+                        })
             left = set(tokens(" ".join(names(page, path))))
             scope = (page.metadata.get("project", ""), page.metadata.get("type", "knowledge"))
             for other_path, other in pages.items():

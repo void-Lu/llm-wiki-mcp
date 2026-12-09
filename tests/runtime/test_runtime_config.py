@@ -8,6 +8,7 @@ import yaml
 
 from runtime.runtime_config import (
     ConfigRegistry,
+    DEFAULT_ENTITY_CATEGORIES,
     QualityGateSettings,
     RuntimeConfigError,
     rename_global_config_vault,
@@ -62,6 +63,27 @@ def test_registry_rejects_filesystem_path_in_vault_argument(tmp_path: Path) -> N
     assert exc_info.value.code == "vault_path_not_name"
     assert "omit it" in str(exc_info.value)
     assert r"Z:\unregistered-vault" not in str(exc_info.value)
+
+
+def test_layout_entity_categories_default_validate_and_show(tmp_path: Path) -> None:
+    config_path = tmp_path / "config.yaml"
+    write_global_config(config_path, vault_name="primary", vault_root=tmp_path / "vault")
+    registry = ConfigRegistry.from_file(config_path)
+    resolved = registry.resolve_vault()
+    assert resolved.settings.layout.entity_categories == DEFAULT_ENTITY_CATEGORIES
+    assert registry.public_status(resolved)["layout"] == {"entity_categories": list(DEFAULT_ENTITY_CATEGORIES)}
+
+    raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    raw["vaults"]["primary"]["layout"] = {"entity_categories": ["devices", "shared-specs"]}
+    config_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    registry = ConfigRegistry.from_file(config_path)
+    assert registry.resolve_vault().settings.layout.entity_categories == ("devices", "shared-specs")
+
+    raw["vaults"]["primary"]["layout"]["entity_categories"] = ["../outside"]
+    config_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    with pytest.raises(RuntimeConfigError) as exc_info:
+        ConfigRegistry.from_file(config_path)
+    assert exc_info.value.code == "invalid_config"
 
 
 def test_registry_resolves_short_path_vault_values(tmp_path: Path) -> None:
@@ -417,6 +439,28 @@ def test_graph_expansion_can_be_disabled_and_rejects_non_boolean(tmp_path: Path)
     config_path.write_text(yaml.safe_dump({
         "schema_version": 1, "default_vault": "primary",
         "vaults": {"primary": {"root": str(vault), "retrieval": {"graph_expansion": "false"}}},
+    }), encoding="utf-8")
+    with pytest.raises(RuntimeConfigError) as exc_info:
+        ConfigRegistry.from_file(config_path)
+    assert exc_info.value.code == "invalid_config"
+
+
+def test_freshness_mode_defaults_to_content_hash_and_is_validated(tmp_path: Path) -> None:
+    vault = _make_vault(tmp_path / "vault")
+    config_path = tmp_path / "config.yaml"
+    write_global_config(config_path, vault_name="primary", vault_root=vault)
+    registry = ConfigRegistry.from_file(config_path)
+    resolved = registry.resolve_vault()
+    assert resolved.settings.retrieval.freshness_mode == "content_hash"
+    assert registry.public_status(resolved)["retrieval"]["freshness_mode"] == "content_hash"
+
+    write_global_config(config_path, vault_name="primary", vault_root=vault,
+                        retrieval={"freshness_mode": "metadata_fast"})
+    assert ConfigRegistry.from_file(config_path).resolve_vault().settings.retrieval.freshness_mode == "metadata_fast"
+
+    config_path.write_text(yaml.safe_dump({
+        "schema_version": 1, "default_vault": "primary",
+        "vaults": {"primary": {"root": str(vault), "retrieval": {"freshness_mode": "fast"}}},
     }), encoding="utf-8")
     with pytest.raises(RuntimeConfigError) as exc_info:
         ConfigRegistry.from_file(config_path)

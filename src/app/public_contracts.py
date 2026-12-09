@@ -38,6 +38,7 @@ _ERROR_MESSAGES: dict[str, str] = {
     "validation_error": "the request is invalid",
     "internal_error": "the operation could not be completed",
     "invalid_action": "the requested action is invalid",
+    "invalid_measurement": "the measurement mode is invalid",
     "invalid_archive_reason": "the archive reason is invalid",
     "invalid_expansion_terms": "the expansion terms are invalid",
     "invalid_filters": "the query filters are invalid",
@@ -165,6 +166,7 @@ _ERROR_MESSAGES: dict[str, str] = {
     "merge_self_target": "a source page cannot also be the merge target",
     "invalid_page_path": "the page path is invalid",
     "invalid_path": "the path is invalid",
+    "invalid_output_path": "the lint report path must be outside the Vault",
     "invalid_raw_path": "the raw path is invalid",
     "invalid_import_job": "the import job identifier is invalid",
     "import_staging_not_found": "the import staging file was not found",
@@ -190,6 +192,7 @@ _ERROR_MESSAGES: dict[str, str] = {
     "conflicting_arguments": "the request contains conflicting arguments",
     "invalid_offset": "the result offset is invalid",
     "invalid_operation_fields": "the operation fields are invalid",
+    "invalid_tune_options": "the selected retrieval tuning options are invalid",
     "unknown_arguments": "the request contains unknown arguments",
     "unknown_tool": "the requested tool is not available",
     "absolute_path_forbidden": "absolute paths are not allowed",
@@ -202,6 +205,7 @@ _ERROR_MESSAGES: dict[str, str] = {
     "relevant_path_missing": "a relevant benchmark path is missing",
     "report_inside_vault": "the benchmark report cannot be inside the vault",
     "unexpected_tool_response": "a tool returned an unexpected response",
+    "tune_recall_failed": "retrieval tuning could not complete a recall",
     "vault_root_mismatch": "the configured vault root does not match",
     "write_benchmark_index_failed": "the benchmark index could not be written",
     "unknown_config_field": "the runtime configuration contains an unknown field",
@@ -273,6 +277,9 @@ class PublicError:
         code = _safe_code(payload.get("code"), fallback_code)
         correlation = payload.get("correlation_id")
         correlation_value = str(correlation) if isinstance(correlation, str) and correlation else new_correlation_id()
+        message = payload.get("message")
+        if code == "validation_error" and isinstance(message, str) and _safe_unknown_argument_message(message):
+            return cls(code, message, code in _RETRYABLE_CODES, correlation_value)
         return cls(code, _message_for(code), code in _RETRYABLE_CODES, correlation_value)
 
 
@@ -308,10 +315,12 @@ class PublicResult:
 def _safe_unknown_argument_message(message: str | None) -> bool:
     if not message or not message.startswith("unknown arguments: ") or any(char in message for char in "\\/\r\n"):
         return False
-    names = message.removeprefix("unknown arguments: ").split(", ")
-    return bool(names) and all(
-        name == "..." or _SAFE_ARGUMENT_NAME.fullmatch(name) and redact_sensitive_text(name) == name
-        for name in names
+    names, separator, allowed = message.removeprefix("unknown arguments: ").partition("; allowed: ")
+    safe = lambda name: name == "..." or (
+        bool(_SAFE_ARGUMENT_NAME.fullmatch(name)) and redact_sensitive_text(name) == name
+    )
+    return bool(names) and all(safe(name) for name in names.split(", ")) and (
+        not separator or bool(allowed) and all(safe(name) for name in allowed.split(", "))
     )
 
 
@@ -337,7 +346,9 @@ def public_error(
     return error.to_payload()
 
 
-def unknown_arguments_error(unknown_keys: Iterable[object]) -> dict[str, object]:
+def unknown_arguments_error(
+    unknown_keys: Iterable[object], allowed_keys: Iterable[object] = (),
+) -> dict[str, object]:
     """Build a privacy-safe validation_error payload for unknown top-level argument names."""
 
     safe_names = sorted(
@@ -354,7 +365,12 @@ def unknown_arguments_error(unknown_keys: Iterable[object]) -> dict[str, object]
 
     reported = safe_names[:_MAX_PUBLIC_UNKNOWN_ARGUMENTS]
     suffix = ", ..." if len(safe_names) > _MAX_PUBLIC_UNKNOWN_ARGUMENTS else ""
-    message = f"unknown arguments: {', '.join(reported)}{suffix}"
+    allowed = sorted({
+        key for key in allowed_keys
+        if isinstance(key, str) and _SAFE_ARGUMENT_NAME.fullmatch(key) and redact_sensitive_text(key) == key
+    })
+    hint = f"; allowed: {', '.join(allowed)}" if allowed else ""
+    message = f"unknown arguments: {', '.join(reported)}{suffix}{hint}"
     payload = public_error("validation_error", message=message)
     payload["unknown_arguments"] = reported
     return payload
@@ -377,7 +393,7 @@ def conflicting_arguments_error(names: Iterable[object]) -> dict[str, object]:
             and redact_sensitive_text(key) == key
         }
     )
-    payload = public_error("validation_error")
+    payload = public_error("conflicting_arguments")
     if safe_names:
         payload["conflicting_arguments"] = safe_names[:_MAX_PUBLIC_UNKNOWN_ARGUMENTS]
     return payload

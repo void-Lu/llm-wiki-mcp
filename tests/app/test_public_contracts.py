@@ -223,6 +223,14 @@ def test_unknown_arguments_error_reports_sorted_safe_names_and_drops_malformed_k
         assert forbidden not in serialized
 
 
+def test_unknown_arguments_error_includes_only_safe_allowed_names() -> None:
+    result = unknown_arguments_error(["bad_option", "C:\\private"], ["query", "max_bytes"])
+
+    assert result["message"] == "unknown arguments: bad_option; allowed: max_bytes, query"
+    assert result["error"] == result["message"]
+    assert "private" not in str(result)
+
+
 def test_unknown_arguments_error_falls_back_when_no_key_is_safe() -> None:
     result = unknown_arguments_error(
         ["C:\\secret\\path", "../escape", "line1\nline2", "x" * 100, "api_key_1234567890"]
@@ -252,8 +260,8 @@ def test_conflicting_arguments_error_reports_sorted_safe_names() -> None:
     result = conflicting_arguments_error(["body_cursor", "cursor", "body_cursor", 123, "C:\\Users\\alice"])
 
     assert result["ok"] is False
-    assert result["code"] == "validation_error"
-    assert result["message"] == "the request is invalid"
+    assert result["code"] == "conflicting_arguments"
+    assert result["message"] == "the request contains conflicting arguments"
     assert result["error"] == result["message"]
     assert result["conflicting_arguments"] == ["body_cursor", "cursor"]
     assert "alice" not in str(result)

@@ -1,8 +1,8 @@
-# LLM Wiki MCP 2.1.0
+# LLM Wiki MCP 2.2.0
 
 本地 MCP 知识库服务，以 Markdown 文件为事实源，用 `.llm-wiki/active.sqlite3`、`.llm-wiki/raw.sqlite3` 和 `.llm-wiki/archive.sqlite3` 三个 SQLite 投影库支持活动知识、Raw 来源与归档检索。检索使用本地词法与图索引，无模型依赖。
 
-升级到 2.1 前，请从全局 `config.yaml` 删除 `retrieval.embedding` 和 `retrieval.ranking.rrf_weights.vector`。含旧字段的配置会按未知字段拒绝；索引使用 `PRAGMA user_version=3`，重建时从 Markdown 文件生成投影。2.1 移除全部向量/ML 依赖和配置，并新增只读离线 `lint`；批量 Markdown 导入使用 `bulk-import`。
+升级到 2.1 前，请从全局 `config.yaml` 删除 `retrieval.embedding` 和 `retrieval.ranking.rrf_weights.vector`。含旧字段的配置会按未知字段拒绝；索引使用 `PRAGMA user_version=3`，重建时从 Markdown 文件生成投影。2.1 移除全部向量/ML 依赖和配置，并新增只读离线 `lint`；批量 Markdown 导入使用 `bulk-import`。2.2 增加 `layout.entity_categories`、实体目录确认与跨目录别名去重，并提供只读 `lint --emit-repair-plan`。存量嵌套页面仍可读写，Vault 不会自动生成 `wiki/_index.md`。
 
 2.0.0 是破坏性升级：MCP 默认面收敛为五个工具，旧写入/查询/生命周期工具需迁移到 `wiki_upsert`、`wiki_recall` 与 `wiki_spec`。v2 不迁移或删除 Vault 中的旧 Markdown 路径；旧页面可读，更新时保留原路径。
 
@@ -62,7 +62,7 @@ llm-wiki-mcp status [--vault <name> | --root <absolute-path>]
 llm-wiki-mcp recover [--vault <name> | --root <absolute-path>]
 llm-wiki-mcp index build|update|status [--scope active|raw|archive|all]
 llm-wiki-mcp bulk-import <dir> --mode index-first [--project <slug>] [--no-copy]
-llm-wiki-mcp lint [--contradictions] [--vault <name> | --root <absolute-path>]
+llm-wiki-mcp lint [--contradictions] [--emit-repair-plan] [--out <path>] [--vault <name> | --root <absolute-path>]
 llm-wiki-mcp eval --root <copy> --dataset <cases.jsonl> --manifest <manifest.json> [--output-dir <reports>]
 llm-wiki-mcp archive verify|purge ...
 llm-wiki-mcp config show|validate|rename-vault
@@ -70,11 +70,11 @@ llm-wiki-mcp config show|validate|rename-vault
 
 `eval` 只读已构建索引并输出 Recall、MRR、nDCG、过滤准确率、误命中和 P95；比较基线须保证相同语料、数据集版本与图配置。仓库 fixture 只用于验证运行链路，不代表真实 reviewed 语料质量。真实语料对比当前标记为 **unproven**。
 
-`lint` 直接只读扫描 Markdown，报告事实冲突、未解决矛盾边、近重复页、断裂 wikilink 与悬空替代；`--contradictions` 只输出事实冲突和矛盾边。五段 SimHash 桶无漏检地召回 Hamming 距离不超过 4 的候选，再精确筛选。
+`lint` 直接只读扫描 Markdown，报告事实冲突、未解决矛盾边、近重复页、断裂 wikilink 与悬空替代；`--contradictions` 只输出事实冲突和矛盾边。`--emit-repair-plan` 增加布局警告和可审阅的 `wiki_upsert` 草案；`--out` 只能写到 Vault 之外。事实冲突与矛盾边需要人工裁定。五段 SimHash 桶无漏检地召回 Hamming 距离不超过 4 的候选，再精确筛选。
 
 ## Vault 布局与切换/回滚
 
-新建普通页默认使用 `wiki/global/<slug>.md` 或 `wiki/projects/<project>/<slug>.md`，也支持 `wiki/` 下 3–8 段的普通子目录。`wiki/` 根目录、`wiki/entities/shared-specs/` 与项目 `specs/` 是隔离范围。用 `move_page` 和 `merge_pages` 整理页面时先查看计划，再确认提交；v2 不自动生成导航页或 `wiki/log.md`。
+新建无 project 的普通页默认使用 `wiki/entities/systems/<slug>.md`；`layout.entity_categories` 默认包含 `shared-specs`、`systems`、`tools`、`vendors`、`people`。新的未注册实体目录需要确认，跨分类重复实体会生成冲突计划。`wiki_list(include_status=true)` 与 `config show` 显示允许的分类。存量 `wiki/concepts/<domain>/`、`wiki/projects/<project>/<subdir>/` 与 `wiki/global/` 页面保持原地读写；普通页也支持 `wiki/` 下安全的 3–8 段路径。`wiki/` 根目录、`wiki/entities/shared-specs/` 与项目 `specs/` 是隔离范围。`init` 不自动生成 `wiki/_index.md`。用 `move_page` 和 `merge_pages` 整理页面时先查看计划，再确认提交。
 
 生产切换前先停 v1 写者，排空或明确记录 pending/claimed 操作，再备份 Vault 和配置；先在副本运行 v2 `init`、建索引、核对 active/raw/archive 页面和附件 hash，再验证五工具与写入回读。
 

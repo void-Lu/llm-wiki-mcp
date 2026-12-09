@@ -22,7 +22,9 @@ from engine.lint import lint_vault
 from engine.store import Store
 from runtime.config import EngineConfig
 from runtime.platform_paths import default_vault_root
-from runtime.runtime_config import ConfigRegistry, RuntimeConfigError, rename_global_config_vault, write_global_config
+from runtime.runtime_config import (
+    DEFAULT_ENTITY_CATEGORIES, ConfigRegistry, RuntimeConfigError, rename_global_config_vault, write_global_config,
+)
 from runtime.runtime_provenance import RUNTIME_PROVENANCE
 
 
@@ -35,7 +37,8 @@ def _vault_option(parser: argparse.ArgumentParser) -> None:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="llm-wiki-mcp")
     commands = parser.add_subparsers(dest="command")
-    commands.add_parser("server", help="Serve MCP over stdio")
+    server = commands.add_parser("server", help="Serve MCP over stdio")
+    server.add_argument("--profile", choices=("core", "full"))
     init = commands.add_parser("init", help="Initialize a Vault and register it")
     init.add_argument("--vault", help="Logical name")
     init.add_argument("--root", type=Path)
@@ -44,6 +47,8 @@ def _parser() -> argparse.ArgumentParser:
     _vault_option(commands.add_parser("recover", help="Resume the pending commit"))
     lint = commands.add_parser("lint", help="Run read-only Vault health checks")
     lint.add_argument("--contradictions", action="store_true")
+    lint.add_argument("--emit-repair-plan", action="store_true")
+    lint.add_argument("--out", type=Path)
     _vault_option(lint)
 
     config = commands.add_parser("config").add_subparsers(dest="action", required=True)
@@ -76,6 +81,9 @@ def _parser() -> argparse.ArgumentParser:
     evaluation.add_argument("--baseline-report", type=Path)
     evaluation.add_argument("--output-dir", type=Path)
     evaluation.add_argument("--repeats", type=int, default=3)
+    evaluation.add_argument("--measurement", choices=("cold-first-pass", "stdio-warm-steady-state"),
+                            default="cold-first-pass")
+    evaluation.add_argument("--tune", action="store_true", help="Run a read-only local retrieval parameter grid")
     evaluation.add_argument("--no-graph-expansion", action="store_true")
     evaluation.add_argument("--baseline-pythonpath", type=Path, help="Source directory of an isolated v1 checkout")
     evaluation.add_argument("--baseline-root", type=Path, help="Separately indexed copy of the same corpus")
@@ -108,8 +116,10 @@ def _init(args: argparse.Namespace) -> dict[str, Any]:
     with vault_lock(root, 2):
         if Privacy.path(root, PENDING).exists():
             raise EngineError("recovery_pending")
-        for folder in ("raw/sources", "wiki/global", "wiki/projects", "wiki/memories",
-                       "wiki/entities/shared-specs", "archives/bundles"):
+        categories = configured.layout.entity_categories if configured else DEFAULT_ENTITY_CATEGORIES
+        folders = ("raw/sources", "wiki/global", "wiki/projects", "wiki/memories", "wiki/concepts",
+                   "archives/bundles", *(f"wiki/entities/{category}" for category in categories))
+        for folder in folders:
             Privacy.path(root, folder).mkdir(parents=True, exist_ok=True)
         brief = Privacy.path(root, "wiki/memories/brief.md")
         if not brief.exists():
@@ -188,7 +198,18 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
     if args.command == "recover":
         return Store(root).recover()
     if args.command == "lint":
-        return lint_vault(root, contradictions=args.contradictions)
+        if args.out is not None and not args.emit_repair_plan:
+            raise EngineError("invalid_command")
+        categories = config.vault.settings.layout.entity_categories if config else DEFAULT_ENTITY_CATEGORIES
+        result = lint_vault(root, contradictions=args.contradictions, emit_repair_plan=args.emit_repair_plan,
+                            entity_categories=categories)
+        if args.out is not None:
+            output = args.out.expanduser().resolve()
+            if output == root.resolve() or output.is_relative_to(root.resolve()):
+                raise EngineError("invalid_output_path")
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return result
     if args.command == "index":
         scopes = SCOPES if args.scope == "all" else (cast(Scope, args.scope),)
         if args.action != "status":
@@ -217,7 +238,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command in {None, "server"}:
         from app.server import main as server_main
 
-        server_main()
+        server_main(args.profile, parse_cli=False)
         return 0
     try:
         result = _run(args)

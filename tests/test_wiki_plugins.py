@@ -439,6 +439,16 @@ def test_guidance_covers_autonomous_wiki_policy_and_mcp_digest() -> None:
     assert len(SERVER_INSTRUCTIONS) <= 720
 
 
+def test_all_host_manifests_match_package_version() -> None:
+    package = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    version = tomllib.loads(package)["project"]["version"]
+    assert version == "2.2.0"
+    for host in HOSTS:
+        manifest = json.loads((ROOT / "plugins" / "hosts" / host / MANIFEST_PATHS[host])
+                              .read_text(encoding="utf-8"))
+        assert manifest["version"] == version, host
+
+
 def test_python_hook_has_no_direct_file_or_network_access() -> None:
     tree = ast.parse((ROOT / "plugins" / "session_hook.py").read_text(encoding="utf-8"))
     imported = {
@@ -965,8 +975,8 @@ def test_bundled_stdio_server_handshake_and_concurrent_writes(
             data_b = res_b.structured_content or json.loads(res_b.content[0].text)
             assert data_a["ok"] is True, data_a
             assert data_b["ok"] is True, data_b
-            assert (vault / "wiki/global/proc-a-note.md").is_file()
-            assert (vault / "wiki/global/proc-b-note.md").is_file()
+            assert (vault / "wiki/entities/systems/proc-a-note.md").is_file()
+            assert (vault / "wiki/entities/systems/proc-b-note.md").is_file()
 
     asyncio.run(asyncio.wait_for(_exercise(), timeout=180))
 
@@ -1029,14 +1039,14 @@ def test_check_plugin_drift_detects_matching_and_stale_wheels(tmp_path: Path) ->
     ).stdout.strip()
 
     plugin_dir = tmp_path / "installed-plugin"
-    wheel_path = plugin_dir / "server" / "llm_wiki_mcp-2.1.0-py3-none-any.whl"
+    wheel_path = plugin_dir / "server" / "llm_wiki_mcp-2.2.0-py3-none-any.whl"
     wheel_path.parent.mkdir(parents=True)
 
     with zipfile.ZipFile(wheel_path, "w") as archive:
         archive.writestr("_build_info.py", f'REVISION = "{head}"\nDIRTY = False\nSCHEMA_VERSION = 1\n')
     fresh = BUILDER.check_plugin_drift(repo, plugin_dir)
     assert fresh["ok"] is True
-    assert fresh["wheels"] == [{"wheel": "server/llm_wiki_mcp-2.1.0-py3-none-any.whl",
+    assert fresh["wheels"] == [{"wheel": "server/llm_wiki_mcp-2.2.0-py3-none-any.whl",
                                 "revision": head, "dirty": False, "stale": False}]
 
     with zipfile.ZipFile(wheel_path, "w") as archive:

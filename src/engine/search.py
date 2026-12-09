@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import sqlite3
 import json
+import copy
 import re
 from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Callable
@@ -24,13 +25,16 @@ from engine.index import RAW_TEXT, IndexStore, Scope, install_page_filter
 from engine.markdown import parse
 from retrieval.graph_edges import SOURCE, PageLink, decode_paths, resolve_wikilink
 from retrieval.graph_retrieval import QueryCandidate, apply_graph_expansion, build_graph
-from retrieval.lexical_analyzer import code_tokens, fts_query, normalize, qualified_code_fts_query, relaxed_fts_query, tokens
+from retrieval.lexical_analyzer import (
+    code_tokens, content_tokens, fts_query, normalize, qualified_code_fts_query, relaxed_fts_query, tokens,
+)
 from runtime.runtime_config import RrfWeights
 
-FTS_THRESHOLD = 0.65
+DEFAULT_ADAPTIVE_THRESHOLDS = (0.80, 0.55, 0.35)
+DEFAULT_BM25_WEIGHTS = (10.0, 6.0, 3.0, 2.0)
 _RELATION_QUERY = re.compile(
     r"\b(?:affect\w*|appl\w*|behind|caus\w*|connect\w*|consum\w*|constrain\w*|"
-    r"depend\w*|deriv\w*|downstream|feed\w*|govern\w*|own\w*|rel\w*|upstream)\b"
+    r"depend\w*|deriv\w*|downstream|extend\w*|feed\w*|govern\w*|own\w*|rel\w*|upstream)\b"
 )
 _CODE_SYMBOL = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z][A-Za-z0-9]*(?:[._/-][A-Za-z0-9]+)*(?![A-Za-z0-9_])")
 _CAMEL_BOUNDARY = re.compile(r"[a-z0-9][A-Z]|[A-Z]{2,}[A-Z][a-z]")
@@ -53,14 +57,31 @@ class SearchEngine:
     def __init__(
         self, root: str | Path, *, max_concurrency: int = 4, timeout_seconds: float = 10.0,
         rrf_weights: RrfWeights = RrfWeights(), graph: bool = True,
+        adaptive_thresholds: tuple[float, float, float] = DEFAULT_ADAPTIVE_THRESHOLDS,
+        bm25_weights: tuple[float, float, float, float] = DEFAULT_BM25_WEIGHTS,
+        rrf_k: int = 60, decay_days: int = 365,
+        freshness_mode: Literal["content_hash", "metadata_fast"] = "content_hash",
     ) -> None:
+        if (len(adaptive_thresholds) != 3 or any(not 0 <= value <= 1 for value in adaptive_thresholds)
+                or len(bm25_weights) != 4 or any(not 0 < value <= 100 for value in bm25_weights)
+                or rrf_k <= 0 or decay_days <= 0):
+            raise ValueError("invalid retrieval tuning parameters")
+        if freshness_mode not in {"content_hash", "metadata_fast"}:
+            raise ValueError("invalid freshness mode")
         self.index = IndexStore(root)
+        self.freshness_mode = freshness_mode
         self.capacity = BoundedSemaphore(max_concurrency)
         self.timeout_seconds = timeout_seconds
         self.rrf_weights = rrf_weights
         self.graph = graph
+        self.adaptive_thresholds = adaptive_thresholds
+        self.bm25_weights = bm25_weights
+        self.rrf_k = rrf_k
+        self.decay_days = decay_days
         self._raw_hits_lock = Lock()
         self._raw_hits: OrderedDict[tuple[str, str], int] = OrderedDict()
+        self._recall_cache_lock = Lock()
+        self._recall_cache: OrderedDict[tuple[Any, ...], tuple[list[dict[str, Any]], bool]] = OrderedDict()
 
     def recall(
         self,
@@ -122,6 +143,7 @@ class SearchEngine:
                 # A UTF-8 byte may contribute at most one token in byte-based encodings.
                 item = {key: value for key, value in hit.items() if key != "_seed_score"}
                 item["scope"] = used_scope
+                hint_reserve = ""
                 if used_scope == "raw" and not item.pop("distilled", 0):
                     key = (str(self.index.root), str(item.get("path", "")))
                     with self._raw_hits_lock:
@@ -129,27 +151,32 @@ class SearchEngine:
                         self._raw_hits[key] = count
                         if len(self._raw_hits) > 4096:
                             self._raw_hits.popitem(last=False)
+                    hint_reserve = f"PROMOTE_HINT: {key[1]} hit >=2x; distill key facts via wiki_upsert"
+                    item["_promote_hint_reserve"] = hint_reserve
                     if count >= 2:
-                        item["promote_hint"] = f"PROMOTE_HINT: {key[1]} hit >=2x; distill key facts via wiki_upsert"
+                        item["promote_hint"] = hint_reserve
                         item["text"] = f"{item.get('text', '')}\n\n{item['promote_hint']}"
                 projected = Privacy.project_public_result(item, vault_root=self.index.root)
                 if not isinstance(projected, dict):
                     continue
                 body = str(projected.pop("text", ""))
-                cost = len(json.dumps(projected, ensure_ascii=False).encode()) + 16
+                hint = str(projected.get("promote_hint") or "")
+                budget_item = projected if hint or not hint_reserve else {**projected, "promote_hint": hint_reserve}
+                cost = len(json.dumps(budget_item, ensure_ascii=False).encode()) + 16
                 if cost >= remaining:
                     break
-                hint = str(projected.get("promote_hint") or "")
                 suffix = f"\n\n{hint}" if hint else ""
                 if suffix and body.endswith(suffix):
                     body = body[:-len(suffix)]
                 available = remaining - cost
-                if len(suffix.encode()) > available:
+                reserved_suffix = f"\n\n{hint_reserve}" if hint_reserve else suffix
+                if len(reserved_suffix.encode()) > available:
                     break
-                snippet = body.encode()[:available - len(suffix.encode())].decode("utf-8", errors="ignore")
+                snippet = body.encode()[:available - len(reserved_suffix.encode())].decode("utf-8", errors="ignore")
                 projected["text"] = snippet + suffix
                 output.append(projected)
-                remaining -= cost + len(projected["text"].encode())
+                remaining -= cost + len(projected["text"].encode()) + (
+                    len(reserved_suffix.encode()) if hint_reserve and not hint else 0)
             check()
             code = "low_confidence" if rejected and not hits else "no_match" if not hits else None
             return {"ok": True, "scope": used_scope, "hits": output, "code": code}
@@ -173,16 +200,28 @@ class SearchEngine:
     ) -> tuple[list[dict[str, Any]], bool]:
         with self.index.snapshot(scope) as conn:
             conn.set_progress_handler(sqlite_check, 1000)
-            if not self.index.fresh(scope, conn, check, metadata_only=scope == "raw"):
+            fresh, fingerprint_value = self.index.freshness_fingerprint(
+                scope, conn, check,
+                metadata_only=scope == "raw" or self.freshness_mode == "metadata_fast")
+            if not fresh:
                 raise EngineError("index_stale")
             check()
+            data_version = int(conn.execute("PRAGMA data_version").fetchone()[0])
+            cache_key = (scope, data_version, fingerprint_value, tuple(queries), project, page_type, tags,
+                         path_prefix, limit, self.graph)
+            with self._recall_cache_lock:
+                cached = self._recall_cache.get(cache_key)
+                if cached is not None:
+                    self._recall_cache.move_to_end(cache_key)
+                    return copy.deepcopy(cached)
+            projection = self.index.projection(scope, conn)
             archive = scope == "archive"
             page_key = "p.archive_id" if archive else "''"
             fact_key = "f.archive_id" if archive else "''"
             filters = install_page_filter(conn, scope, project=project, page_type=page_type,
                                           tags=tags, path_prefix=path_prefix)
             filters += " AND p.status NOT IN ('superseded','deprecated')"
-            if scope == "active":
+            if scope == "active" and projection["superseded_page_ids"]:
                 filters += """ AND p.page_path NOT IN (
                     SELECT target.page_path FROM graph_edges e
                     JOIN pages source ON source.page_path=e.page_path
@@ -205,7 +244,8 @@ class SearchEngine:
                     f"WHERE p.page_id=? {filters} LIMIT ?", (query_id, limit),
                 ).fetchall()
                 if exact_page:
-                    return _prepare_hits(conn, list(map(dict, exact_page)), filters, check, scope), False
+                    result = (_prepare_hits(conn, list(map(dict, exact_page)), filters, check, scope, projection), False)
+                    return _cache_recall(self, cache_key, result)
                 exact_fact = conn.execute(
                     f"""SELECT {columns},f.short_id,f.value AS text,0 AS level
                         FROM facts f JOIN pages p ON f.page_path=p.page_path AND {fact_key}={page_key}
@@ -215,8 +255,9 @@ class SearchEngine:
                     (date, query_id, *exact_keys, *exact_keys, limit),
                 ).fetchall()
                 if exact_fact:
-                    return _prepare_hits(conn, list(map(dict, exact_fact)), filters, check, scope), False
-                if flat:
+                    result = (_prepare_hits(conn, list(map(dict, exact_fact)), filters, check, scope, projection), False)
+                    return _cache_recall(self, cache_key, result)
+                if flat in projection["aliases"]:
                     aliases = conn.execute(
                         f"""SELECT {columns},a.body AS text,0 AS level
                             FROM entity_aliases e JOIN pages p ON e.page_path=p.page_path AND e.archive_id={page_key}
@@ -228,8 +269,9 @@ class SearchEngine:
                     if aliases:
                         hits = list(map(dict, aliases))
                         if self.graph and scope == "active":
-                            hits = _expanded(conn, self.index.root, query, hits, limit, filters, check)
-                        return _prepare_hits(conn, hits, filters, check, scope), False
+                            hits = _expanded(conn, self.index.root, query, hits, limit, filters, check, projection)
+                        result = (_prepare_hits(conn, hits, filters, check, scope, projection), False)
+                        return _cache_recall(self, cache_key, result)
                 for symbol in _code_symbols(query):
                     expression = _exact_code_expression(symbol)
                     if not expression:
@@ -247,60 +289,119 @@ class SearchEngine:
                         f"{row['title']}\n{row['heading']}\n{row['text']}"
                     )]
                     if exact_code:
-                        return _prepare_hits(conn, exact_code[:limit], filters, check, scope), False
+                        result = (_prepare_hits(conn, exact_code[:limit], filters, check, scope, projection), False)
+                        return _cache_recall(self, cache_key, result)
 
-            fused: dict[tuple[str, str, int], float] = defaultdict(float)
-            candidates: dict[tuple[str, str, int], dict[str, Any]] = {}
+            fused: dict[tuple[str, str, int, str], float] = defaultdict(float)
+            candidates: dict[tuple[str, str, int, str], dict[str, Any]] = {}
             rejected = False
             expand = self.graph and scope == "active"
+            precise_sufficient = True
+            bm25 = "bm25(passages_fts," + ",".join(str(value) for value in self.bm25_weights) + ")"
             for query in queries:
-                query_tokens = tokens(query)
+                query_tokens = content_tokens(query)
                 terms = set(query_tokens)
+                for token in tuple(terms):
+                    if re.search(r"[-_./]", token):
+                        terms.difference_update(part for part in re.split(r"[-_./]+", token) if len(part) > 1)
                 if not terms:
                     continue
+                query_precise_sufficient = False
                 precise = qualified_code_fts_query(query) or fts_query(query)
-                expressions = list(dict.fromkeys(expr for expr in (precise, relaxed_fts_query(query)) if expr))
-                per_query: dict[tuple[str, str, int], tuple[int, dict[str, Any]]] = {}
-                anchor_width = 2 if _RELATION_QUERY.search(query.casefold()) else 3
-                for level, expression in enumerate(expressions, 1):
+
+                def expressions():
+                    if precise:
+                        yield precise
+                    relaxed = relaxed_fts_query(query)
+                    if relaxed and relaxed != precise:
+                        yield relaxed
+
+                per_query: dict[tuple[str, str, int, str], tuple[int, dict[str, Any]]] = {}
+                threshold = self.adaptive_thresholds[0 if len(terms) <= 2 else 1 if len(terms) <= 5 else 2]
+                minimum_matches = min(len(terms), 2 if len(terms) >= 3 else 1)
+                for level, expression in enumerate(expressions(), 1):
                     check()
+                    high_confidence: set[tuple[str, str]] = set()
                     rows = conn.execute(
-                        f"""SELECT {columns},a.heading,a.ordinal,a.body AS text,p.updated_at,? AS level,
+                        f"""SELECT {columns},a.heading,a.ordinal,a.body AS text,? AS level,
+                                   (SELECT group_concat(e.alias_norm,char(31)) FROM entity_aliases e
+                                    WHERE e.archive_id={page_key} AND e.page_path=p.page_path) AS alias_norms,
+                                   x.code_tokens AS code_terms,
                                    coalesce(x.entity_aliases,'') || ' ' || coalesce(x.title_desc_key,'') || ' ' ||
                                    coalesce(x.code_tokens,'') || ' ' || coalesce(x.cjk_tokens,'') AS indexed_terms,
-                                   bm25(passages_fts,10.0,6.0,3.0,2.0) AS bm25_score
+                                   {bm25} AS bm25_score
                             FROM passages_fts x JOIN passages a USING(archive_id,page_path,ordinal)
                             JOIN pages p ON a.page_path=p.page_path AND a.archive_id={page_key}
                             WHERE passages_fts MATCH ? {filters}
-                            ORDER BY bm25(passages_fts,10.0,6.0,3.0,2.0),p.page_path,a.ordinal LIMIT ?""",
+                            ORDER BY {bm25},p.page_path,a.ordinal LIMIT ?""",
                         (level, expression, limit * 5),
+                    )
+                    fact_rows = conn.execute(
+                        f"""SELECT {columns},f.short_id,f.entity,f.fact_key,f.evidence,f.value AS text,
+                                   -1 AS ordinal,? AS level,bm25(facts_fts) AS bm25_score
+                            FROM facts_fts JOIN facts f ON facts_fts.short_id=f.short_id
+                                AND facts_fts.archive_id={fact_key}
+                            JOIN pages p ON f.page_path=p.page_path AND {fact_key}={page_key}
+                            WHERE facts_fts MATCH ? AND f.status='active'
+                                AND (f.valid_until IS NULL OR f.valid_until>?) {filters}
+                            ORDER BY bm25(facts_fts),p.page_path,f.short_id LIMIT ?""",
+                        (level, expression, date, limit * 5),
                     )
                     for rank, row in enumerate(rows, 1):
                         hit = dict(row)
                         indexed = set(hit.pop("indexed_terms").split())
                         score = hit.pop("bm25_score")
                         coverage = len(terms & indexed) / len(terms)
-                        anchor = _anchor_score(query_tokens, hit, anchor_width) if expand else 0
-                        if (coverage < FTS_THRESHOLD and not anchor) or score >= -1e-9:
+                        anchor = _anchor_score(query, hit)
+                        if ((len(terms & indexed) < minimum_matches or coverage < threshold) and not anchor) or score >= -1e-9:
                             rejected = True
                             continue
                         hit["_seed_score"] = coverage + anchor
-                        key = (str(hit["archive_id"]), str(hit["path"]), int(hit["ordinal"]))
+                        if coverage >= 0.85:
+                            high_confidence.add((str(hit["archive_id"]), str(hit["path"])))
+                        key = (str(hit["archive_id"]), str(hit["path"]), int(hit["ordinal"]), "")
                         if key not in per_query or rank < per_query[key][0]:
                             per_query[key] = (rank, hit)
+                    for rank, row in enumerate(fact_rows, 1):
+                        hit = dict(row)
+                        score = hit.pop("bm25_score")
+                        fact_terms = set(content_tokens(" ".join(
+                            (str(hit.get("entity") or ""), str(hit.get("fact_key") or ""), str(hit.get("text") or ""),
+                             str(hit.get("evidence") or ""))
+                        )))
+                        coverage = len(terms & fact_terms) / len(terms)
+                        if (len(terms & fact_terms) < minimum_matches or coverage < threshold) or score >= -1e-9:
+                            rejected = True
+                            continue
+                        hit["_seed_score"] = coverage
+                        if coverage >= 0.85:
+                            high_confidence.add((str(hit["archive_id"]), str(hit["path"])))
+                        key = (str(hit["archive_id"]), str(hit["path"]), -1, str(hit["short_id"]))
+                        if key not in per_query or rank < per_query[key][0]:
+                            per_query[key] = (rank, hit)
+                    if scope == "active" and precise and level == 1 and len(high_confidence) >= limit:
+                        query_precise_sufficient = True
+                        break
+                precise_sufficient = precise_sufficient and query_precise_sufficient
                 for rank, (key, (_, hit)) in enumerate(sorted(per_query.items(), key=lambda item: item[1][0]), 1):
-                    updated = hit.get("updated_at")
+                    updated = hit.get("updated")
                     try:
                         age_days = max(0.0, (datetime.now(UTC) - datetime.fromisoformat(updated)).total_seconds() / 86400) if isinstance(updated, str) and updated else 0.0
                     except (TypeError, ValueError):
                         age_days = 0.0
-                    decay = 1 / (1 + age_days / 365)
-                    fused[key] += self.rrf_weights.fts * decay / (60 + rank)
+                    decay = 1 / (1 + age_days / self.decay_days)
+                    boost = 1.25 if hit.get("short_id") else 1.0
+                    fused[key] += self.rrf_weights.fts * boost * decay / (self.rrf_k + rank)
                     candidates[key] = hit
             ordered = [candidates[key] for key in sorted(fused, key=lambda key: (-fused[key], key))[:limit]]
-            if ordered and expand:
-                ordered = _expanded(conn, self.index.root, " ".join(queries), ordered, limit, filters, check)
-            return _prepare_hits(conn, ordered, filters, check, scope), rejected and not ordered
+            relation_query = _RELATION_QUERY.search(" ".join(queries).casefold()) is not None
+            has_hit_conflict = any(projection["contradicts"].get((str(hit.get("archive_id") or ""),
+                                                                  str(hit.get("path") or "")))
+                                   for hit in ordered)
+            if ordered and expand and (not precise_sufficient or relation_query or has_hit_conflict):
+                ordered = _expanded(conn, self.index.root, " ".join(queries), ordered, limit, filters, check, projection)
+            result = (_prepare_hits(conn, ordered, filters, check, scope, projection), rejected and not ordered)
+            return _cache_recall(self, cache_key, result)
 
     def get(
         self, target: str, *, scope: Scope = "active", archive_id: str | None = None,
@@ -389,34 +490,75 @@ def _promote_relation_title(
     return [best, *[hit for hit in hits if hit["path"] != best["path"]]][:limit]
 
 
+def _cache_recall(
+    engine: SearchEngine, key: tuple[Any, ...], result: tuple[list[dict[str, Any]], bool],
+) -> tuple[list[dict[str, Any]], bool]:
+    with engine._recall_cache_lock:
+        engine._recall_cache[key] = copy.deepcopy(result)
+        engine._recall_cache.move_to_end(key)
+        while len(engine._recall_cache) > 256:
+            engine._recall_cache.popitem(last=False)
+    return result
+
+
 def _expanded(
     conn: sqlite3.Connection, root: Path, query: str, seeds: list[dict[str, Any]], limit: int,
-    filters: str, check: Callable[[], None],
+    filters: str, check: Callable[[], None], projection: dict[str, Any],
 ) -> list[dict[str, Any]]:
-    return _promote_relation_title(query, seeds, _expand_graph(conn, root, seeds, limit, filters, check), limit)
+    return _promote_relation_title(
+        query, seeds, _expand_graph(conn, root, seeds, limit, filters, check, projection), limit)
 
 
-def _anchor_score(query: list[str], hit: dict[str, Any], width: int) -> float:
-    """Recognize exact topics embedded in a longer question."""
-    title = tokens(hit["title"])
-    phrase = " " + " ".join(query) + " "
-    if len(title) >= 2 and " " + " ".join(title) + " " in phrase:
+def _anchor_score(query: str, hit: dict[str, Any]) -> float:
+    """Allow complete entity aliases, strong code identifiers, or meaningful title phrases."""
+    query_terms = content_tokens(query)
+    aliases = str(hit.get("alias_norms") or "").split(chr(31))
+    for alias in aliases:
+        alias_terms = content_tokens(alias)
+        if len(alias_terms) >= 2 and any(
+            query_terms[index:index + len(alias_terms)] == alias_terms
+            for index in range(len(query_terms) - len(alias_terms) + 1)
+        ):
+            return 1.0
+    indexed_code = set(str(hit.get("code_terms") or "").split())
+    for match in _CODE_SYMBOL.finditer(query):
+        symbol = match.group()
+        if not (_CAMEL_BOUNDARY.search(symbol) or re.search(r"[._/]", symbol) or symbol.count("-") >= 2):
+            continue
+        symbol_terms = set(code_tokens(symbol))
+        if len(symbol_terms) >= 2 and symbol_terms <= indexed_code:
+            return 1.0
+    title = content_tokens(hit["title"])
+    if len(title) >= 2 and any(query_terms[i:i + len(title)] == title for i in range(len(query_terms) - len(title) + 1)):
         return 1.0
-    body = " " + normalize(hit["text"]) + " "
-    if any(" " + " ".join(query[i:i + width]) + " " in body for i in range(len(query) - width + 1)):
-        return 0.5
     return 0.0
 
 
 def _prepare_hits(
     conn: sqlite3.Connection, hits: list[dict[str, Any]], filters: str, check: Callable[[], None], scope: Scope,
+    projection: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     if not hits:
         return []
     if scope == "raw":
         for hit in hits:
             hit["tier"] = "raw_fallback"
+            hit.pop("level", None)
+            hit.pop("ordinal", None)
         return hits
+
+    if projection is None:
+        raise ValueError("projection required for active and archive hits")
+
+    if not any(projection["contradicts"].get((str(hit.get("archive_id") or ""), str(hit.get("path") or "")))
+               for hit in hits):
+        ordered = [hit for _, hit in sorted(
+            enumerate(hits), key=lambda item: (_tier_order(str(item[1].get("tier") or "fact")), item[0]))]
+        for hit in ordered:
+            hit.pop("level", None)
+            hit.pop("ordinal", None)
+            hit.pop("updated_at", None)
+        return ordered
 
     archive_ids = sorted({str(hit.get("archive_id") or "") for hit in hits})
     archive_key = "p.archive_id" if scope == "archive" else "''"
@@ -444,23 +586,22 @@ def _prepare_hits(
         candidates[archive_id].append(QueryCandidate(Path(path), path, page["title"], "", {"id": page["page_id"]}))
     by_rel = {archive_id: {candidate.rel: candidate for candidate in rows} for archive_id, rows in candidates.items()}
     conflicts: dict[tuple[str, str], set[str]] = defaultdict(set)
-    edge_filter = (
-        "archive_id IN (" + ",".join("?" for _ in archive_ids) + ")"
-        if scope == "archive" else "archive_id=''")
-    for archive_id, source, target, paths, stem in conn.execute(
-        f"SELECT archive_id,page_path,target,paths,stem FROM graph_edges WHERE {edge_filter} AND rel_type='contradicts'",
-        archive_ids if scope == "archive" else (),
-    ):
-        check()
-        archive_id = str(archive_id or "")
-        target_path = by_id.get((archive_id, target), "")
-        if not target_path:
-            link = PageLink("contradicts", target, decode_paths(paths), stem)
-            target_path = resolve_wikilink(link, by_rel.get(archive_id, {}), by_stem.get(archive_id, {}))
-        source_key, target_key = (archive_id, source), (archive_id, target_path)
-        if source_key in page_rows and target_key in page_rows and source != target_path:
-            conflicts[source_key].add(target_path)
-            conflicts[target_key].add(source)
+    for (archive_id, source), edges in projection["graph_edges"].items():
+        if scope == "archive" and archive_id not in archive_ids:
+            continue
+        for _, target, paths, stem, relation in edges:
+            if relation != "contradicts":
+                continue
+            check()
+            target_path = by_id.get((archive_id, target), "")
+            if not target_path:
+                target_path = resolve_wikilink(
+                    PageLink("contradicts", target, decode_paths(paths), stem),
+                    by_rel.get(archive_id, {}), by_stem.get(archive_id, {}))
+            source_key, target_key = (archive_id, source), (archive_id, target_path)
+            if source_key in page_rows and target_key in page_rows and source != target_path:
+                conflicts[source_key].add(target_path)
+                conflicts[target_key].add(source)
 
     def identity(hit: dict[str, Any]) -> tuple[str, str, str, str]:
         return (str(hit.get("archive_id") or ""), str(hit.get("path") or ""),
@@ -502,7 +643,12 @@ def _prepare_hits(
         tier = min((_tier_order(str(member.get("tier") or "fact")) for member in members), default=2)
         grouped.append((tier * 1_000_000 + position, members))
     grouped.sort(key=lambda item: item[0])
-    return [member for _, group in grouped for member in group]
+    result = [member for _, group in grouped for member in group]
+    for hit in result:
+        hit.pop("level", None)
+        hit.pop("ordinal", None)
+        hit.pop("updated_at", None)
+    return result
 
 def _tier_order(tier: str) -> int:
     return {"model": 0, "observation": 1, "fact": 2, "raw_fallback": 3}.get(tier, 2)
@@ -510,18 +656,19 @@ def _tier_order(tier: str) -> int:
 
 def _expand_graph(
     conn: sqlite3.Connection, root: Path, hits: list[dict[str, Any]], limit: int,
-    filters: str, check: Callable[[], None],
+    filters: str, check: Callable[[], None], projection: dict[str, Any],
 ) -> list[dict[str, Any]]:
     links: dict[str, list[PageLink]] = defaultdict(list)
     sources: dict[str, list[str]] = defaultdict(list)
-    for path, kind, target, paths, stem in conn.execute(
-        "SELECT page_path,kind,target,paths,stem FROM graph_edges WHERE archive_id=''"
-    ):
-        check()
-        if kind == SOURCE:
-            sources[path].append(target)
-        else:
-            links[path].append(PageLink(kind, target, decode_paths(paths), stem))
+    for (archive_id, path), edges in projection["graph_edges"].items():
+        if archive_id:
+            continue
+        for kind, target, paths, stem, _ in edges:
+            check()
+            if kind == SOURCE:
+                sources[path].append(target)
+            else:
+                links[path].append(PageLink(kind, target, decode_paths(paths), stem))
     if not links and max(Counter(source for paths in sources.values() for source in paths).values(), default=0) < 2:
         return hits[:limit]
     by_path: dict[str, dict[str, Any]] = {}

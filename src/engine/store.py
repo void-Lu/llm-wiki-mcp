@@ -15,6 +15,7 @@ from uuid import uuid4
 import yaml
 
 from app.public_contracts import emit_diagnostic
+from common.entity_layout import DEFAULT_ENTITY_CATEGORIES, is_entity_category_slug
 from common.privacy import Privacy, io_path
 from common.privacy_policy import normalize_vault_relative
 from engine.archive import plan_archive, plan_purge, plan_restore, read_bundle
@@ -111,10 +112,12 @@ def _ignore_fault(_: str) -> None:
 class Store:
     def __init__(
         self, root: str | Path, *, lock_timeout: float = 2.0, fault: Callable[[str], None] | None = None,
+        entity_categories: tuple[str, ...] = DEFAULT_ENTITY_CATEGORIES,
     ) -> None:
         self.root = Path(root).resolve()
         self.lock_timeout = lock_timeout
         self.fault = fault or _ignore_fault
+        self.entity_categories = entity_categories
         self.index = IndexStore(self.root, lock_timeout=lock_timeout)
         self._plans: dict[str, Plan] = {}
 
@@ -280,7 +283,7 @@ class Store:
             if len(ops) != 1:
                 raise EngineError("invalid_operations")
             return plan_move(self.root, op) if kind == "move_page" else plan_merge(self.root, op)
-        return prepare(self.root, ops)
+        return prepare(self.root, ops, self.entity_categories)
 
     def _validate_projection(self, batch: Batch) -> None:
         scopes: tuple[tuple[Scope, str], ...] = (("active", "wiki/"), ("raw", "raw/"))
@@ -511,6 +514,18 @@ class Store:
                     and normalize_vault_relative(detail["candidate_path"]) == detail["candidate_path"]
                     and detail["candidate_path"].startswith("wiki/")
                     and type(detail["jaccard"]) in {int, float} and 0.8 <= detail["jaccard"] <= 1)
+        if detail.get("kind") == "new_entity_category":
+            return (set(detail) == {"kind", "category", "existing_categories"}
+                    and is_entity_category_slug(detail["category"])
+                    and isinstance(detail["existing_categories"], list)
+                    and all(is_entity_category_slug(value) for value in detail["existing_categories"])
+                    and detail["existing_categories"] == sorted(set(detail["existing_categories"])))
+        if detail.get("kind") == "cross_subdir_duplicate":
+            return (set(detail) == {"kind", "candidate_path", "matched_name"}
+                    and isinstance(detail["candidate_path"], str)
+                    and normalize_vault_relative(detail["candidate_path"]) == detail["candidate_path"]
+                    and detail["candidate_path"].startswith("wiki/entities/")
+                    and isinstance(detail["matched_name"], str) and bool(detail["matched_name"].strip()))
         return False
 
     @staticmethod

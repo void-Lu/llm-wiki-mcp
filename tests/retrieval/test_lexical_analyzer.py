@@ -6,6 +6,7 @@ from retrieval.lexical_analyzer import (
     extract_qualified_identifiers,
     code_tokens,
     cjk_tokens,
+    content_tokens,
     fts_query,
     has_qualified_identifier,
     identifier_phrase_fts_query,
@@ -39,6 +40,21 @@ def test_cjk_tokens_fall_back_to_deterministic_bigrams_without_jieba(monkeypatch
     monkeypatch.setattr(lexical_analyzer, "_jieba", None)
 
     assert cjk_tokens("知识库检索") == ["知识", "识库", "库检", "检索"]
+
+
+def test_content_tokens_remove_query_stopwords_and_fall_back_for_empty_content() -> None:
+    terms = content_tokens("这方面是否存在没有记录过的设置呢？ How does MQTT QoS work?")
+    assert {"方面", "记录", "设置", "mqtt", "qos", "work"} <= set(terms)
+    assert "does" not in terms and "how" not in terms
+    assert content_tokens("的了是") == cjk_tokens("的了是")
+
+
+def test_content_tokens_preserve_compounds_and_only_remove_standalone_cjk_stopwords() -> None:
+    for phrase in ("配置中心", "优先级", "对称加密", "有效"):
+        assert set(cjk_tokens(phrase)) <= set(content_tokens(phrase))
+    assert "是" not in content_tokens("配置中心 是 优先级")
+    for phrase in ("那个", "上周", "以后", "一直", "应该", "哪个", "先"):
+        assert content_tokens(phrase) == lexical_analyzer.tokens(phrase)
 
 
 def test_qualified_code_fts_query_keeps_parsed_segments_and_verbatim_phrase() -> None:

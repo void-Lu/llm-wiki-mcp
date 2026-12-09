@@ -40,7 +40,22 @@ _NAMESPACE_WILDCARD = re.compile(
     re.I,
 )
 _MULTIWORD_RUN = re.compile(r"[a-z0-9_]+(?:\s+[a-z0-9_]+)+", re.I)
-_STOPWORDS = frozenset({"a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "in", "is", "of", "on", "or", "the", "to", "with"})
+_STOPWORDS = frozenset({
+    "a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "does", "for", "from",
+    "how", "in", "is", "of", "on", "or", "should", "the", "to", "what", "when", "where",
+    "which", "who", "why", "with",
+})
+_CJK_STOPWORDS = frozenset({
+    "为什么", "怎么", "什么", "哪些", "如何", "总是", "一下", "需要", "注意", "以及", "是否", "可以",
+    "存在", "没有", "关于", "的", "了", "是", "在", "和", "与", "中", "对", "于", "吗", "呢", "有",
+    "这", "那", "为", "什", "么",
+})
+_CJK_STOPWORD_PHRASES = re.compile("|".join(re.escape(word) for word in sorted(
+    (word for word in _CJK_STOPWORDS if len(word) > 1), key=len, reverse=True,
+)))
+_CJK_STOPWORD_SINGLE = re.compile(
+    r"(?<![\u4e00-\u9fff])[" + "".join(word for word in _CJK_STOPWORDS if len(word) == 1) + r"](?![\u4e00-\u9fff])"
+)
 _RAW_PREFIX_MIN_LENGTH = 3
 
 
@@ -306,6 +321,14 @@ def cjk_tokens(text: str) -> list[str]:
 def tokens(text: str) -> list[str]:
     """Return stable code and CJK tokens for SQLite's portable FTS index."""
     return list(dict.fromkeys((*code_tokens(text), *cjk_tokens(text))))
+
+
+def content_tokens(text: str) -> list[str]:
+    """Return tokens used for coverage, excluding common CN/EN query words."""
+    content = _CJK_STOPWORD_PHRASES.sub(" ", text.casefold())
+    content = _CJK_STOPWORD_SINGLE.sub(" ", content)
+    content = re.sub(r"\b(?:" + "|".join(sorted(_STOPWORDS, key=len, reverse=True)) + r")\b", " ", content)
+    return tokens(content) or tokens(text)
 
 
 def normalize(text: str | Iterable[str]) -> str:

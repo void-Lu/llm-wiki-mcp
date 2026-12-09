@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import gc
 import hashlib
+import itertools
 import json
 import os
 import sys
@@ -21,10 +22,11 @@ from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.types import CallToolResult
 
-from app.server import DEFAULT_BUDGET, DEFAULT_LIMIT
+from app.server import DEFAULT_LIMIT, DEFAULT_RECALL_BUDGET
 from common.privacy import Privacy
 from engine.files import EngineError, scan
 from engine.markdown import parse
+from engine.search import DEFAULT_ADAPTIVE_THRESHOLDS, DEFAULT_BM25_WEIGHTS, SearchEngine
 from retrieval.metadata_filters import page_matches_filters
 from retrieval.retrieval_eval_dataset import (
     RetrievalEvalCase, RetrievalEvalDataset, load_retrieval_dataset, normalize_evaluation_filter_contract,
@@ -33,7 +35,10 @@ from retrieval.retrieval_eval_report import calculate_ranking_metrics, percentil
 from runtime.runtime_config import write_global_config
 
 K_VALUES = (1, 3, 5, 10)
-MEASUREMENT = "stdio-sequential-cold-first-pass-v1"
+MEASUREMENTS = {
+    "cold-first-pass": "stdio-sequential-cold-first-pass-v1",
+    "stdio-warm-steady-state": "stdio-warm-steady-state-v1",
+}
 BUDGET_UNIT = "serialized_call_result_utf8_bytes"
 CANDIDATE_SRC = Path(__file__).resolve().parents[1]
 
@@ -56,7 +61,8 @@ def _corpus(root: Path) -> dict[str, str]:
 def _tree(root: Path) -> dict[str, tuple[int, str]]:
     return {
         file.relative_to(root).as_posix(): (file.stat().st_mtime_ns, hashlib.sha256(file.read_bytes()).hexdigest())
-        for file in scan(root, ".", "*")
+        for file in scan(root, ".", "*") if not file.name.endswith("-shm")
+        and not (file.name.endswith("-wal") and file.stat().st_size == 0)
     }
 
 
@@ -128,7 +134,7 @@ def _arguments(case: RetrievalEvalCase, legacy: bool) -> tuple[str, dict[str, An
                               "filters": filters, **({"project": project} if project else {})}
     scope = case.scope if case.scope in {"raw", "archive"} else "active"
     return "wiki_recall", {"query": query, "scope": scope, "limit": DEFAULT_LIMIT,
-                           "budget": DEFAULT_BUDGET, **filters, **({"project": project} if project else {})}
+                           "budget": DEFAULT_RECALL_BUDGET, **filters, **({"project": project} if project else {})}
 
 
 def _superseded_paths(root: Path) -> set[str]:
@@ -207,6 +213,7 @@ def _stats(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
 async def _measure(
     root: Path, src: Path, dataset: RetrievalEvalDataset, repeats: int, graph: bool, *, legacy: bool = False,
+    measurement: str = "cold-first-pass",
 ) -> dict[str, Any]:
     before = _tree(root)
     corp = _corpus(root)
@@ -218,6 +225,12 @@ async def _measure(
     async with stdio_session(root, src, graph=graph, legacy=legacy) as (session, handshake):
         rows: dict[str, dict[str, Any]] = {}
         locators: set[tuple[str, str, str, str]] = set()
+        if measurement == "stdio-warm-steady-state":
+            for case in dataset.cases:
+                tool, arguments = _arguments(case, legacy)
+                response, _ = await _call(session, tool, arguments)
+                if not isinstance(response.structured_content, dict):
+                    raise EngineError("unexpected_tool_response")
         for repeat in range(repeats):
             for case in dataset.cases:
                 tool, arguments = _arguments(case, legacy)
@@ -238,7 +251,7 @@ async def _measure(
                         raise EngineError("non_deterministic_ranking")
                     row["latency_ms"].append(elapsed)
                     row["max_output_bytes"] = max(row["max_output_bytes"], size)
-                    row["budget_ok"] &= legacy or size <= DEFAULT_BUDGET
+                    row["budget_ok"] &= legacy or size <= DEFAULT_RECALL_BUDGET
                     continue
                 ok = payload.get("ok", True) and not response.is_error
                 rows[case.id] = {
@@ -259,7 +272,7 @@ async def _measure(
                     ),
                     "ranking": {str(k): calculate_ranking_metrics(paths, case.relevant, top_k=k) for k in K_VALUES},
                     "latency_ms": [elapsed], "max_output_bytes": size, "output_tokens": _tokens(encoded),
-                    "budget_ok": legacy or size <= DEFAULT_BUDGET,
+                    "budget_ok": legacy or size <= DEFAULT_RECALL_BUDGET,
                 }
         readback_failures = 0
         for target, scope, archive_id, content_hash in sorted(locators):
@@ -273,15 +286,16 @@ async def _measure(
     slices = sorted({tag for case in dataset.cases for tag in case.tags} |
                     {f"scope:{case.scope}" for case in dataset.cases})
     return {
+        "measurement": MEASUREMENTS[measurement],
         "identity": {"dataset": asdict(dataset.manifest), "dataset_sha256": _sha(asdict(dataset)),
                      "vault_fingerprint": _sha(corp), "graph": graph, "repeats": repeats,
-                     "measurement": MEASUREMENT, "limit": DEFAULT_LIMIT},
+                     "measurement": MEASUREMENTS[measurement], "limit": DEFAULT_LIMIT},
         "handshake": handshake, "metrics": _stats(cases), "cases": cases,
         "zero_writes": before == _tree(root),
         "readback": {"distinct_hits": len(locators), "failed": readback_failures} if not legacy else None,
         "scenarios": {tag: _stats([row for row in cases if tag in row["tags"] or tag == f"scope:{row['scope']}"])
                       for tag in slices},
-        "budget": {"limit": None if legacy else DEFAULT_BUDGET, "unit": BUDGET_UNIT},
+        "budget": {"limit": None if legacy else DEFAULT_RECALL_BUDGET, "unit": BUDGET_UNIT},
     }
 
 
@@ -375,11 +389,12 @@ async def _write_samples(src: Path, samples: int, *, legacy: bool = False) -> di
 
 async def _run(args: argparse.Namespace, root: Path, dataset: RetrievalEvalDataset) -> dict[str, Any]:
     graph = not args.no_graph_expansion
-    current = await _measure(root, CANDIDATE_SRC, dataset, args.repeats, graph)
+    measurement = getattr(args, "measurement", "cold-first-pass")
+    current = await _measure(root, CANDIDATE_SRC, dataset, args.repeats, graph, measurement=measurement)
     baseline = None
     if args.baseline_pythonpath:
         baseline = await _measure(args.baseline_root.resolve(), args.baseline_pythonpath.resolve(),
-                                  dataset, args.repeats, graph, legacy=True)
+                                  dataset, args.repeats, graph, legacy=True, measurement=measurement)
     elif args.baseline_report:
         baseline = json.loads(args.baseline_report.read_text(encoding="utf-8"))
         if baseline.get("candidate"):
@@ -404,6 +419,49 @@ async def _run(args: argparse.Namespace, root: Path, dataset: RetrievalEvalDatas
     return result
 
 
+def _tune(root: Path, dataset: RetrievalEvalDataset, *, graph: bool) -> dict[str, Any]:
+    before = _tree(root)
+    thresholds = (DEFAULT_ADAPTIVE_THRESHOLDS, (0.75, 0.50, 0.30))
+    bm25_weights = (DEFAULT_BM25_WEIGHTS, (10.0, 8.0, 3.0, 1.0))
+    grid = []
+    for adaptive, weights, rrf_k, decay_days in itertools.product(thresholds, bm25_weights, (30, 60), (90, 365)):
+        engine = SearchEngine(root, graph=graph, adaptive_thresholds=adaptive, bm25_weights=weights,
+                              rrf_k=rrf_k, decay_days=decay_days)
+        rows = []
+        for case in dataset.cases:
+            filters = dict(normalize_evaluation_filter_contract(case.filters).query)
+            project = filters.pop("project", None)
+            query = list(case.query) if isinstance(case.query, tuple) else case.query
+            result = engine.recall(
+                query, scope=case.scope if case.scope in {"raw", "archive"} else "active", limit=5,
+                project=project, page_type=filters.get("type"), tags=tuple(filters.get("tags", ())),
+                path_prefix=filters.get("path_prefix"), raw_fallback=False,
+            )
+            if not result.get("ok"):
+                raise EngineError("tune_recall_failed")
+            paths = list(dict.fromkeys(hit["path"] for hit in result["hits"] if hit.get("path")))
+            rows.append((case, paths))
+        answerable = [(case, paths) for case, paths in rows if case.answerable]
+        negatives = [(case, paths) for case, paths in rows if not case.answerable]
+        recall = {
+            str(k): sum(calculate_ranking_metrics(paths, case.relevant, top_k=k)["recall"] or 0
+                        for case, paths in answerable) / max(1, len(answerable))
+            for k in (1, 3, 5)
+        }
+        mrr = sum(calculate_ranking_metrics(paths, case.relevant, top_k=5)["mrr"] or 0
+                  for case, paths in answerable) / max(1, len(answerable))
+        false_positive_rate = sum(bool(paths) for _, paths in negatives) / max(1, len(negatives))
+        grid.append({
+            "parameters": {"adaptive_thresholds": adaptive, "bm25_weights": weights,
+                           "rrf_k": rrf_k, "decay_days": decay_days},
+            "recall_at_1_3_5": recall, "mrr": mrr, "false_positive_rate": false_positive_rate,
+            "score": recall["1"] + recall["3"] + recall["5"] + mrr - false_positive_rate,
+        })
+    grid.sort(key=lambda row: (-row["score"], row["false_positive_rate"], row["parameters"]["rrf_k"]))
+    return {"ok": True, "mode": "tune", "zero_writes": before == _tree(root),
+            "best": grid[0] if grid else None, "evaluated": len(grid), "grid": grid}
+
+
 def _markdown(report: dict[str, Any]) -> str:
     gate = report["gate"]
     lines = ["# Retrieval and stdio latency", "", f"Gate **{gate['status']}**", "",
@@ -426,6 +484,14 @@ def _markdown(report: dict[str, Any]) -> str:
 
 
 def run(args: argparse.Namespace, root: Path) -> dict[str, Any]:
+    if args.tune:
+        if (args.baseline_pythonpath or args.baseline_root or args.baseline_report or args.write_samples
+                or args.output_dir):
+            raise EngineError("invalid_tune_options")
+        dataset = load_retrieval_dataset(args.dataset, args.manifest)
+        return _tune(root, dataset, graph=not args.no_graph_expansion)
+    if getattr(args, "measurement", "cold-first-pass") not in MEASUREMENTS:
+        raise EngineError("invalid_measurement")
     if not 2 <= args.repeats <= 100 or not (args.write_samples == 0 or 4 <= args.write_samples <= 100):
         raise EngineError("invalid_repeats")
     if bool(args.baseline_pythonpath) != bool(args.baseline_root) or args.baseline_pythonpath and (

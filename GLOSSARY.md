@@ -1,4 +1,4 @@
-# LLM Wiki 2.1 领域词汇
+# LLM Wiki 2.2 领域词汇
 
 本表描述 v2 的公开 MCP、知识事实、派生索引与生命周期边界。v1 工具名只用于迁移说明；当前接口以五工具 schema 为准。
 
@@ -8,7 +8,7 @@
 
 **Raw snapshot**：一次摄入保存的来源字节及其 hash。更新来源会追加新 snapshot；不会覆盖旧来源树或静默改变已有页面的来源身份。
 
-**正式页面**：以 Markdown 保存的可独立维护知识单元。新普通页面默认位于 `wiki/global/` 或 `wiki/projects/<project>/`，也可显式放在 `wiki/` 下 3–8 段的普通子目录中；`wiki/` 根目录及 `spec_path` 镜像保持隔离。
+**正式页面**：以 Markdown 保存的可独立维护知识单元。新建无 project 的普通页面默认位于 `wiki/entities/systems/`，可用 `layout.entity_categories` 选择允许的实体分类；新建未注册分类需要确认。项目页面默认位于 `wiki/projects/<project>/`。历史 `wiki/global/`、`wiki/concepts/<domain>/` 与嵌套项目页面保持原地读写；`wiki/` 根目录及 `spec_path` 镜像保持隔离，服务不自动生成 `wiki/_index.md`。
 
 **Fact**：正式页面 `## Facts` 下具有持久 `M-<number>` ID 的结构化知识值。更新或归档不复用已分配 ID；页面以持久 `P-<number>` 标识。
 
@@ -43,5 +43,7 @@
 **检索质量证据**：只有与当前 Vault 字节和版本身份匹配的 reviewed 数据集才能证明生产检索质量。仓库合成夹具只证明执行路径；真实 reviewed 语料当前为 **unproven**。
 
 **离线 Lint**：直接扫描 Vault Markdown 的确定性只读诊断；不依赖索引，也不修改来源文件或派生数据库。
+
+**Lint 修复计划**：`lint --emit-repair-plan` 输出确定性诊断对应的可审阅 `wiki_upsert` 草案。近重复合并仍需确认；事实冲突和矛盾边标记为人工裁定。`--out` 报告路径必须位于 Vault 之外。
 
 **SimHash 五段桶**：把 64 位指纹切成五段形成候选桶。Hamming 距离不超过四时至少一段完全相同；候选仍须通过精确距离检查。

@@ -16,6 +16,7 @@ from mcp.types import CallToolResult
 from app import cli as app_cli
 from app.instructions import SERVER_INSTRUCTIONS
 from app import server as app_server
+from common.privacy_policy import LocatorError
 from engine.files import EngineError, digest
 from engine.index import IndexStore
 from engine.store import Store
@@ -173,6 +174,109 @@ def test_server_engine_uses_graph_expansion_from_config(tmp_path: Path, monkeypa
     assert "wiki/global/team.md" in with_graph
 
 
+def test_core_profile_filters_tools_and_rejects_non_core_ops(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(app_server, "_profile", "core")
+
+    async def exercise() -> None:
+        tools = await app_server.mcp.list_tools()
+        assert {tool.name for tool in tools} == {"wiki_recall", "wiki_get", "wiki_upsert"}
+        upsert = next(tool for tool in tools if tool.name == "wiki_upsert")
+        assert upsert.description == app_server._CORE_UPSERT_DESCRIPTION
+        assert all(tool.input_schema["additionalProperties"] is False for tool in tools)
+        hidden = await app_server.mcp.call_tool("wiki_list", {"limit": 1})
+        assert hidden.structured_content["code"] == "unknown_tool"
+        forbidden_op = await app_server.mcp.call_tool("wiki_upsert", {"ops": [{"op": "archive", "paths": [PAGE]}]})
+        assert forbidden_op.structured_content["code"] == "invalid_operation"
+
+    anyio.run(exercise)
+
+
+@pytest.mark.parametrize("response_format", ["compact", "json"])
+def test_recall_budget_trims_all_long_hits_before_dropping_and_projects_hits_once(
+    response_format: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hits = [
+        {
+            "path": f"wiki/global/hit-{index}.md", "scope": "active", "content_hash": f"{index:064x}",
+            "page_id": f"P-{index + 1:03d}", "title": f"Hit {index}", "tier": "fact",
+            "updated": "2026-12-09", "status": "active", "text": f"hit-{index} " * 300,
+        }
+        for index in range(6)
+    ]
+    search = SimpleNamespace(
+        index=SimpleNamespace(root=tmp_path),
+        recall=lambda *_args, **_kwargs: {"ok": True, "scope": "active", "hits": hits},
+    )
+    monkeypatch.setattr(app_server, "_engines", lambda _vault: (search, None))
+    projected = []
+    project = app_server._project
+
+    def count_projection(value: object, root: Path | None = None) -> dict[str, Any]:
+        if isinstance(value, dict) and isinstance(value.get("hits"), list):
+            projected.extend(hit["path"] for hit in value["hits"] if hit.get("path") and "text" in hit)
+        return project(value, root)
+
+    monkeypatch.setattr(app_server, "_project", count_projection)
+    response = app_server.wiki_recall(query="synthetic", format=response_format, budget=1800)
+
+    assert not response.is_error
+    assert len(response.structured_content["hits"]) > 1
+    assert len(response.model_dump_json(by_alias=True, exclude_none=True).encode()) <= 1800
+    assert response.structured_content["path_scope"] == "vault_relative"
+    assert projected == [hit["path"] for hit in hits]
+
+
+def test_recall_brief_checks_io_path_before_reading_metadata(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    brief = tmp_path / "wiki/memories/brief.md"
+    brief.parent.mkdir(parents=True)
+    brief.write_text("short brief", encoding="utf-8")
+    brief_stat = brief.lstat()
+    search = SimpleNamespace(
+        index=SimpleNamespace(root=tmp_path),
+        recall=lambda *_args, **_kwargs: {"ok": True, "scope": "active", "hits": [{"text": "match"}]},
+    )
+    monkeypatch.setattr(app_server, "_engines", lambda _vault: (search, None))
+    monkeypatch.setattr(app_server, "_cached_brief", lambda *_args: "short brief")
+    paths: list[Path] = []
+    original_io_path = app_server.io_path
+    original_check_link = app_server.Privacy.check_link
+    brief_checks = 0
+
+    def track_io_path(path: Path) -> Path:
+        paths.append(Path(path))
+        return original_io_path(path)
+
+    def reject_second_brief_check(info) -> None:
+        nonlocal brief_checks
+        if (info.st_dev, info.st_ino) == (brief_stat.st_dev, brief_stat.st_ino):
+            brief_checks += 1
+            if brief_checks == 2:
+                raise LocatorError("path_escape")
+        original_check_link(info)
+
+    monkeypatch.setattr(app_server, "io_path", track_io_path)
+    monkeypatch.setattr(app_server.Privacy, "check_link", staticmethod(reject_second_brief_check))
+
+    with pytest.raises(LocatorError) as error:
+        app_server.wiki_recall(query="synthetic", include_brief=True)
+    assert error.value.code == "path_escape"
+    assert brief in paths
+
+
+def test_server_profile_precedence_and_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(app_server, "_profile", "full")
+    monkeypatch.setenv("LLM_WIKI_PROFILE", "core")
+    monkeypatch.setattr(app_server, "_initialize_config", lambda: None)
+    monkeypatch.setattr(app_server.mcp, "run", lambda: None)
+    app_server.main("full", parse_cli=False)
+    assert app_server._profile == "full"
+    app_server.main(None, parse_cli=False)
+    assert app_server._profile == "core"
+    monkeypatch.setenv("LLM_WIKI_PROFILE", "invalid")
+    with pytest.raises(SystemExit, match="LLM_WIKI_PROFILE must be core or full"):
+        app_server.main(None, parse_cli=False)
+
+
 def test_call_tool_uses_selected_engine_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     config_path = tmp_path / "config.yaml"
     write_global_config(config_path, vault_name="fixture", vault_root=tmp_path / "vault")
@@ -250,6 +354,8 @@ def test_cli_init_rebuild_and_status_preserve_legacy_vault(
     options = ("--root", str(root))
     assert _cli(cfg, "init", *options, monkeypatch=monkeypatch, capsys=capsys)["ok"]
     assert (root / "wiki/memories/brief.md").is_file()
+    assert all((root / "wiki/entities" / category).is_dir()
+               for category in ("shared-specs", "systems", "tools", "vendors", "people"))
     before = _tree(tmp_path)
     assert not any(path.endswith(("/index.md", "/_index.md", "/overview.md", "/log.md")) for path in before)
     assert _cli(cfg, "init", *options, monkeypatch=monkeypatch, capsys=capsys)["ok"]
@@ -352,19 +458,52 @@ def test_stdio_five_tools_conflicts_readback_and_strict_validation(tmp_path: Pat
             assert catalog["items"][0]["tier"] == "observation"
             assert catalog["items"][0]["updated"] and catalog["items"][0]["status"] == "active"
             assert catalog["status"]["page_count"] == 1
+            assert catalog["status"]["entity_categories"] == ["shared-specs", "systems", "tools", "vendors", "people"]
             assert catalog["status"]["server"]["version"]
             assert catalog["status"]["server"]["revision"]
             archive = await payload("list", scope="archive", include_status=True)
             assert archive["status"]["page_count"] == archive["status"]["bundle_count"] == 0
             recall = await call("recall", query="Receiving", budget=512, tags=["dock"])
             assert len(recall.model_dump_json(by_alias=True, exclude_none=True).encode()) <= 512
+            assert recall.content[0].text.startswith("STATUS: OK (")
             hits = recall.structured_content["hits"]
             assert hits
             variants_res = await call("recall", query=["no matching phrase", "Receiving dispatch"])
             variants = variants_res.structured_content
             assert isinstance(variants, dict) and variants["hits"]
-            assert variants.get("text")
-            assert variants_res.content and variants["text"] == variants_res.content[0].text
+            assert "text" not in variants
+            assert variants_res.content[0].text.startswith("STATUS: OK (")
+            assert len(variants_res.model_dump_json(by_alias=True, exclude_none=True).encode()) <= 1800
+            assert str(root) not in variants_res.model_dump_json(by_alias=True, exclude_none=True)
+            assert set(variants["hits"][0]) <= {
+                "path", "scope", "content_hash", "page_id", "short_id", "archive_id", "conflicts_with", "promote_hint",
+            }
+            json_recall = await call("recall", query="Receiving", format="json")
+            assert isinstance(json_recall.structured_content, dict)
+            assert "text" not in json_recall.structured_content
+            assert json_recall.structured_content["hits"][0]["title"] == "Receiving"
+            assert len(json_recall.model_dump_json(by_alias=True, exclude_none=True).encode()) <= 2600
+            for alias, value in (("queries", ["Receiving"]), ("keyword", "Receiving")):
+                assert (await call("recall", **{alias: value})).structured_content["hits"]
+            assert (await call("recall", query="Receiving", max_results=1)).structured_content["hits"]
+            alias_recall = await call("recall", q="Receiving", top_k=1, scope_project="plant", max_bytes=512)
+            assert alias_recall.structured_content["hits"]
+            conflicting = await call("recall", query="Receiving", q="different", limit=1, top_k=1)
+            assert conflicting.structured_content["code"] == "conflicting_arguments"
+            assert conflicting.structured_content["conflicting_arguments"] == ["q", "query"]
+            assert "Receiving" not in str(conflicting) and "different" not in str(conflicting)
+            unknown = await call("recall", query="Receiving", bad_option="private-value")
+            assert "unknown arguments: bad_option; allowed:" in unknown.structured_content["message"]
+            assert "private-value" not in str(unknown)
+            assert (await call("get", path=PAGE)).structured_content["path"] == PAGE
+            assert (await call("get", id="P-011")).structured_content["page_id"] == "P-011"
+            assert (await call("list", limit=1, prefix="wiki/projects/plant" )).structured_content["items"]
+            assert (await call("upsert", ops={"op": "unsupported"})).structured_content["code"] == "invalid_operation"
+            assert (await call("upsert", plan_id="0" * 32)).structured_content["code"] == "plan_unknown_or_expired"
+            assert (await call("list", limit=1, page_size=2)).structured_content["code"] == "conflicting_arguments"
+            assert (await call("get", path=PAGE, target="wiki/global/other.md")).structured_content[
+                "code"
+            ] == "conflicting_arguments"
             assert (await call("recall", query=["one", "two", "three", "four"])).is_error
             assert (await call("recall", query=["Receiving", "  "])).is_error
             for hit in hits:
@@ -429,6 +568,9 @@ def test_stdio_five_tools_conflicts_readback_and_strict_validation(tmp_path: Pat
             fact = {"op": "upsert_fact", "path": flat.relative_to(root).as_posix(), "entity": "dock",
                     "fact_key": "capacity", "value": "10 pallets"}
             assert (await payload("upsert", ops=[fact]))["ok"]
+            compact_fact = await call("recall", query="10 pallets")
+            assert "dock.capacity: 10 pallets" in compact_fact.content[0].text, compact_fact.content[0].text
+            assert "[M-001|" in compact_fact.content[0].text
             initial_fact = await payload("get", target="M-001")
             before_conflict = _tree(root)
             changed = await payload("upsert", ops=[{"op": "supersede_fact", "short_id": "M-001", "value": "20 pallets"}])
@@ -691,7 +833,7 @@ def test_cli_archive_verify_and_purge_preserve_id_high_water(
     assert _cli(cfg, *args, "--authorize", monkeypatch=monkeypatch, capsys=capsys)["projection_state"] == "fresh"
     assert _cli(cfg, "archive", "verify", "--root", str(root), monkeypatch=monkeypatch, capsys=capsys)["bundle_count"] == 0
     assert store.execute([{"op": "upsert_page", "title": "New record", "content": "# Different content"}])["ok"]
-    assert b"P-100" in (root / "wiki/global/new-record.md").read_bytes()
+    assert b"P-100" in (root / "wiki/entities/systems/new-record.md").read_bytes()
 
 
 def test_mcp_reads_return_recovery_pending_while_pending_commit_exists(tmp_path: Path) -> None:

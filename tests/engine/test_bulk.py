@@ -30,7 +30,9 @@ from retrieval.retrieval_eval_report import percentile_95
 
 
 def _files(root: Path) -> dict[str, bytes]:
-    return {path.relative_to(root).as_posix(): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+    return {path.relative_to(root).as_posix(): path.read_bytes() for path in root.rglob("*")
+            if path.is_file() and not path.name.endswith("-shm")
+            and not (path.name.endswith("-wal") and path.stat().st_size == 0)}
 
 
 def _deep_path(root: Path) -> Path:
@@ -57,6 +59,8 @@ def test_search_fast_paths_skip_hit_preparation_scans():
     assert _prepare_hits(NoScan(), [hit], "", lambda: None, "raw") == [hit]
     assert hit["tier"] == "raw_fallback"
     assert _prepare_hits(NoScan(), [], "", lambda: None, "active") == []
+    active_hit = {"path": "wiki/global/guide.md", "text": "reference", "tier": "fact"}
+    assert _prepare_hits(NoScan(), [active_hit], "", lambda: None, "active", {"contradicts": {}}) == [active_hit]
 
 
 def test_tree_metadata_fingerprint_matches_document_suffix_rules(tmp_path):
@@ -337,6 +341,21 @@ def test_raw_fallback_auto_promote_hint_and_zero_writes(tmp_path):
     assert second["hits"][0]["promote_hint"].startswith("PROMOTE_HINT: raw/sources/guide.md")
     assert "PROMOTE_HINT: raw/sources/guide.md" in second["hits"][0]["text"]
     assert before == after
+
+
+def test_raw_promotion_hint_does_not_change_hit_count_under_budget(tmp_path):
+    content = "# Xenon Note\n\nThe xenon marker is violet. " + "padding word with details. " * 90
+    Store(tmp_path).execute([{
+        "op": "ingest_raw", "path": f"raw/sources/note-{number}.md", "content": content,
+    } for number in range(2)])
+    IndexStore(tmp_path).rebuild("active")
+    search = SearchEngine(tmp_path)
+
+    first = search.recall("xenon marker violet", raw_fallback=True, limit=2, budget=3200)
+    second = search.recall("xenon marker violet", raw_fallback=True, limit=2, budget=3200)
+
+    assert [hit["path"] for hit in first["hits"]] == [hit["path"] for hit in second["hits"]]
+    assert second["hits"][0]["promote_hint"].startswith("PROMOTE_HINT:")
 
 
 def test_raw_fallback_without_raw_index_returns_normal_no_match(tmp_path):

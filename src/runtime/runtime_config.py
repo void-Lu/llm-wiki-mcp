@@ -9,6 +9,7 @@ from typing import Any, Literal, Mapping
 
 import yaml
 
+from common.entity_layout import DEFAULT_ENTITY_CATEGORIES, is_entity_category_slug
 from common.vault_names import safe_logical_vault_name, vault_path_error_message
 from runtime.platform_paths import global_config_path
 CONFIG_SCHEMA_VERSION = 1
@@ -76,6 +77,7 @@ class QualityGateSettings:
 class RetrievalSettings:
     lexical_enabled: bool = True
     graph_expansion: bool = True
+    freshness_mode: Literal["content_hash", "metadata_fast"] = "content_hash"
     query_version: Literal["v2"] = "v2"
     context: ContextSettings = ContextSettings()
     execution: QueryExecutionSettings = QueryExecutionSettings()
@@ -105,6 +107,11 @@ class ArchiveSettings:
 
 
 @dataclass(frozen=True)
+class LayoutSettings:
+    entity_categories: tuple[str, ...] = DEFAULT_ENTITY_CATEGORIES
+
+
+@dataclass(frozen=True)
 class VaultSettings:
     name: str
     root: Path
@@ -113,6 +120,7 @@ class VaultSettings:
     telemetry: TelemetrySettings = TelemetrySettings()
     archive: ArchiveSettings = ArchiveSettings()
     quality_gate: QualityGateSettings = QualityGateSettings()
+    layout: LayoutSettings = LayoutSettings()
 
 
 @dataclass(frozen=True)
@@ -242,17 +250,21 @@ def ranking_public_status(ranking: RankingSettings) -> dict[str, object]:
 
 def _decode_vault(name: str, value: object, path: Path) -> VaultSettings:
     raw = _mapping(value, f"vaults.{name}", path)
-    _unknown_keys(raw, {"root", "retrieval", "privacy", "telemetry", "archive", "quality_gate"}, f"vaults.{name}", path)
+    _unknown_keys(raw, {"root", "retrieval", "privacy", "telemetry", "archive", "quality_gate", "layout"}, f"vaults.{name}", path)
     root = raw.get("root")
     if not isinstance(root, str) or not root:
         raise RuntimeConfigError(f"vaults.{name}.root is required", code="invalid_config", config_path=path)
     retrieval_raw = _mapping(raw.get("retrieval", {}), "retrieval", path)
-    _unknown_keys(retrieval_raw, {"lexical_enabled", "graph_expansion", "query_version", "context", "execution", "ranking"}, "retrieval", path)
+    _unknown_keys(retrieval_raw, {"lexical_enabled", "graph_expansion", "freshness_mode", "query_version", "context", "execution", "ranking"}, "retrieval", path)
     query_version = retrieval_raw.get("query_version", "v2")
     if query_version != "v2":
         raise RuntimeConfigError("retrieval.query_version only supports v2", code="invalid_config", config_path=path)
     lexical_enabled = _bool(retrieval_raw.get("lexical_enabled"), True, "retrieval.lexical_enabled", path)
     graph_expansion = _bool(retrieval_raw.get("graph_expansion"), True, "retrieval.graph_expansion", path)
+    freshness_mode = retrieval_raw.get("freshness_mode", "content_hash")
+    if freshness_mode not in {"content_hash", "metadata_fast"}:
+        raise RuntimeConfigError("retrieval.freshness_mode must be content_hash or metadata_fast",
+                                 code="invalid_config", config_path=path)
     if not lexical_enabled:
         raise RuntimeConfigError("retrieval.lexical_enabled must remain true", code="invalid_config", config_path=path)
     context_raw = _mapping(retrieval_raw.get("context", {}), "retrieval.context", path)
@@ -296,12 +308,23 @@ def _decode_vault(name: str, value: object, path: Path) -> VaultSettings:
     store_query_body = _bool(telemetry_raw.get("store_query_body"), False, "telemetry.store_query_body", path)
     if store_query_body:
         raise RuntimeConfigError("telemetry.store_query_body must remain false", code="invalid_config", config_path=path)
+    layout_raw = _mapping(raw.get("layout", {}), "layout", path)
+    _unknown_keys(layout_raw, {"entity_categories"}, "layout", path)
+    categories_raw = layout_raw.get("entity_categories", DEFAULT_ENTITY_CATEGORIES)
+    if (not isinstance(categories_raw, (list, tuple)) or not categories_raw
+            or any(not is_entity_category_slug(item) for item in categories_raw)
+            or len(categories_raw) != len(set(categories_raw))):
+        raise RuntimeConfigError("layout.entity_categories must be unique safe slugs", code="invalid_config", config_path=path)
+    categories = tuple(categories_raw)
+    if "shared-specs" not in categories:
+        categories = ("shared-specs", *categories)
     return VaultSettings(
         name=name,
         root=_resolve_required_absolute_path(root, description=f"global config {path} value vaults.{name}.root"),
         retrieval=RetrievalSettings(
             lexical_enabled=lexical_enabled,
             graph_expansion=graph_expansion,
+            freshness_mode=freshness_mode,
             query_version=query_version,
             context=ContextSettings(response_mode=response_mode, hard_budget_tokens=_integer(context_raw.get("hard_budget_tokens"), 16_000, 512, 200_000, "retrieval.context.hard_budget_tokens", path)),
             execution=QueryExecutionSettings(
@@ -331,6 +354,7 @@ def _decode_vault(name: str, value: object, path: Path) -> VaultSettings:
             policy_version=quality_gate_policy_version,
             artifact_path=quality_gate_artifact_path,
         ),
+        layout=LayoutSettings(entity_categories=categories),
     )
 
 
@@ -437,6 +461,7 @@ class ConfigRegistry:
             "retrieval": {
                 "lexical_enabled": settings.retrieval.lexical_enabled,
                 "graph_expansion": settings.retrieval.graph_expansion,
+                "freshness_mode": settings.retrieval.freshness_mode,
                 "query_version": settings.retrieval.query_version,
                 "context": {"response_mode": settings.retrieval.context.response_mode, "hard_budget_tokens": settings.retrieval.context.hard_budget_tokens},
                 "ranking": ranking_public_status(settings.retrieval.ranking),
@@ -445,6 +470,7 @@ class ConfigRegistry:
             "telemetry": {"enabled": settings.telemetry.enabled, "retention_days": settings.telemetry.retention_days, "store_query_body": settings.telemetry.store_query_body},
             "archive": {"archive_index_enabled": settings.archive.archive_index_enabled, "index_snapshot_ttl_days": settings.archive.index_snapshot_ttl_days, "automatic_purge": settings.archive.automatic_purge, "purge_configured": settings.archive.purge_after_days is not None},
             "quality_gate": quality_gate_status,
+            "layout": {"entity_categories": list(settings.layout.entity_categories)},
             "restart_required_for_changes": True,
         }
 

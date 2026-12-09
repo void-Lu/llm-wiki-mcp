@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import json
+import argparse
+import os
 import re
 import sqlite3
 from collections.abc import Callable
 from contextvars import ContextVar
 from functools import lru_cache
 from pathlib import Path
+from stat import S_ISREG
 from threading import Event, Lock
 from time import monotonic
 from typing import Annotated, Any, Literal
@@ -19,9 +22,13 @@ from mcp.types import CallToolResult, TextContent, Tool, ToolAnnotations
 from pydantic import Field, ValidationError
 
 from app.instructions import SERVER_INSTRUCTIONS
-from app.public_contracts import PublicError, emit_diagnostic, public_error
+from app.public_contracts import (
+    PublicError, conflicting_arguments_error, emit_diagnostic, project_public_result,
+    public_error, unknown_arguments_error,
+)
 from archive.archive_models import ArchiveError
-from common.privacy import Privacy
+from common.entity_layout import is_entity_category_slug
+from common.privacy import Privacy, io_path
 from common.privacy_policy import LocatorError, normalize_vault_relative
 from engine.files import EngineError
 from engine.index import Scope
@@ -33,6 +40,7 @@ from runtime.runtime_config import ConfigRegistry, RetrievalSettings, RrfWeights
 from runtime.runtime_provenance import RUNTIME_PROVENANCE
 
 DEFAULT_BUDGET = 2600
+DEFAULT_RECALL_BUDGET = 1800
 DEFAULT_LIMIT = 10
 Budget = Annotated[int, Field(ge=512, le=16_000)]
 Offset = Annotated[int, Field(ge=0, le=2**53 - 1)]
@@ -47,6 +55,34 @@ _request: ContextVar[tuple[float, Event, EngineConfig] | None] = ContextVar("wik
 _engine_lock = Lock()
 _config_lock = Lock()
 _config_snapshot: ConfigRegistry | None = None
+_profile = "full"
+_CORE_TOOLS = {"wiki_recall", "wiki_get", "wiki_upsert"}
+_CORE_OPS = {"upsert_fact", "supersede_fact", "deprecate_fact", "upsert_page", "append_bullet", "replace_section"}
+_ALIASES = {
+    "wiki_recall": {"query": ("q", "queries", "keyword"), "limit": ("top_k", "max_results"),
+                    "project": ("scope_project",), "budget": ("max_bytes",)},
+    "wiki_upsert": {"confirm_plan_id": ("plan_id",)},
+    "wiki_get": {"target": ("path", "id")},
+    "wiki_list": {"page_size": ("limit",), "path_prefix": ("prefix",)},
+}
+_CORE_UPSERT_DESCRIPTION = "Atomic core ops: upsert_fact, supersede_fact, deprecate_fact, upsert_page, append_bullet, replace_section."
+
+
+def _normalize_arguments(name: str, arguments: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    normalized = dict(arguments)
+    conflicts = []
+    for canonical, aliases in _ALIASES.get(name, {}).items():
+        supplied = [(key, normalized[key]) for key in (canonical, *aliases) if key in normalized]
+        if len(supplied) > 1 and any(value != supplied[0][1] for _, value in supplied[1:]):
+            conflicts.extend(key for key, _ in supplied)
+            continue
+        if supplied:
+            normalized[canonical] = supplied[0][1]
+        for alias in aliases:
+            normalized.pop(alias, None)
+    if name == "wiki_upsert" and isinstance(normalized.get("ops"), dict):
+        normalized["ops"] = [normalized["ops"]]
+    return normalized, sorted(set(conflicts))
 
 # Routes are persisted by the SDK in the same order as the public tool list.
 _handlers: dict[str, Callable[..., CallToolResult]] = {}
@@ -61,7 +97,7 @@ def _project(value: object, root: Path | None = None) -> dict[str, Any]:
         value = value.to_payload()
     elif isinstance(value, dict) and value.get("ok") is False:
         value = {**value, **PublicError.from_payload(value).to_payload()}
-    projected = Privacy.project_public_result(value, vault_root=root)
+    projected = project_public_result(value, vault_root=root)
     assert isinstance(projected, dict)
     return projected
 
@@ -85,21 +121,29 @@ def _bytes(result: CallToolResult) -> int:
 class StrictMCPServer(MCPServer):  # type: ignore[type-arg]
     async def list_tools(self) -> list[Tool]:
         tools = await super().list_tools()
+        if _profile == "core":
+            tools = [tool for tool in tools if tool.name in _CORE_TOOLS]
         for tool in tools:
             tool.input_schema["additionalProperties"] = False
             for field in tool.input_schema.get("properties", {}).values():
                 field.pop("title", None)
+            if _profile == "core" and tool.name == "wiki_upsert":
+                tool.description = _CORE_UPSERT_DESCRIPTION
         return tools
 
     async def call_tool(self, name: str, arguments: dict[str, Any], context: Any = None) -> CallToolResult:
         tool = self._tool_manager.get_tool(name)
-        if tool is None:
+        if tool is None or _profile == "core" and name not in _CORE_TOOLS:
             return _result(public_error("unknown_tool"))
         started = monotonic()
         try:
+            arguments, conflicts = _normalize_arguments(name, arguments)
+            if conflicts:
+                return _result(conflicting_arguments_error(conflicts))
             model = tool.fn_metadata.arg_model
-            if set(arguments) - model.model_fields.keys():
-                raise EngineError("unknown_arguments")
+            unknown = set(arguments) - model.model_fields.keys()
+            if unknown:
+                return _result(unknown_arguments_error(unknown, model.model_fields.keys()))
             if name == "wiki_spec":
                 action = arguments.get("action")
                 allowed = {"vault", "mode", "action"}
@@ -116,6 +160,9 @@ class StrictMCPServer(MCPServer):  # type: ignore[type-arg]
                     raise EngineError("invalid_spec_request")
             values = model.model_validate(arguments, strict=True)
             kwargs = {field: getattr(values, field) for field in model.model_fields}
+            if (_profile == "core" and name == "wiki_upsert" and kwargs.get("ops") is not None
+                    and any(op.get("op") not in _CORE_OPS for op in kwargs["ops"])):
+                raise EngineError("invalid_operation")
             config = _engine_config(kwargs.get("vault"))
             cancel = Event()
             token = _request.set((started, cancel, config))
@@ -147,12 +194,14 @@ mcp = StrictMCPServer("llm-wiki-mcp", instructions=SERVER_INSTRUCTIONS,
 @lru_cache
 def _engine(
     root: Path, logical_vault: str, retrieval: RetrievalSettings, weights: RrfWeights, timeout: float,
+    entity_categories: tuple[str, ...],
 ) -> tuple[SearchEngine, Store]:
     return (
         SearchEngine(root, timeout_seconds=timeout, max_concurrency=retrieval.execution.max_concurrency,
                      rrf_weights=weights,
-                     graph=retrieval.graph_expansion),
-        Store(root),
+                     graph=retrieval.graph_expansion,
+                     freshness_mode=retrieval.freshness_mode),
+        Store(root, entity_categories=entity_categories),
     )
 
 
@@ -173,7 +222,12 @@ def _engines(vault: str | None) -> tuple[SearchEngine, Store]:
     config = request[2] if request is not None else _engine_config(vault)
     with _engine_lock:
         return _engine(config.vault.root, config.vault.name, config.vault.settings.retrieval,
-                       config.rrf_weights, config.timeout_seconds)
+                       config.rrf_weights, config.timeout_seconds, config.vault.settings.layout.entity_categories)
+
+
+@lru_cache(maxsize=64)
+def _cached_brief(search: SearchEngine, root: Path, inode: int, mtime_ns: int, size: int) -> str:
+    return str(search.get("wiki/memories/brief.md").get("text", ""))
 
 
 def _split_text(value: str, width: int) -> str:
@@ -192,10 +246,12 @@ def wiki_recall(
     tags: Annotated[list[str], Field(max_length=20)] | None = None,
     path_prefix: str | None = None,
     limit: Annotated[int, Field(ge=1, le=50)] = DEFAULT_LIMIT,
-    budget: Budget = DEFAULT_BUDGET,
+    budget: Budget | None = None,
+    format: Literal["compact", "json"] = "compact",
     raw_fallback: bool | Literal["auto"] = "auto",
     include_brief: bool = False,
 ) -> CallToolResult:
+    budget = budget if budget is not None else DEFAULT_BUDGET if format == "json" else DEFAULT_RECALL_BUDGET
     queries = [query] if isinstance(query, str) else query
     if (any(not value.strip() for value in queries)
             or (not isinstance(raw_fallback, bool) and raw_fallback != "auto")
@@ -213,58 +269,170 @@ def wiki_recall(
     root = search.index.root
     if not result.get("ok"):
         return _result(result, root)
-    hits = result["hits"]
+    hits = [dict(hit) for hit in result["hits"]]
     briefs = ""
     if include_brief and hits and scope == "active":
         try:
-            brief = _project(search.get("wiki/memories/brief.md"), root)
-            briefs = _split_text(brief.get("text", ""), 250)
+            brief_path = Privacy.path(root, "wiki/memories/brief.md")
+            brief_stat = io_path(brief_path).lstat()
+            Privacy.check_link(brief_stat)
+            if S_ISREG(brief_stat.st_mode):
+                briefs = _split_text(_cached_brief(
+                    search, root, brief_stat.st_ino, brief_stat.st_mtime_ns, brief_stat.st_size), 250)
+        except FileNotFoundError:
+            pass
         except EngineError as exc:
             if exc.code != "content_not_found":
                 raise
-    body = [hit.pop("text", "") for hit in hits]
     if result.get("code") in {"low_confidence", "no_match"}:
         result["outcome"] = "NO_MEMORY_FOUND"
     elif not hits:
         return _result(public_error("content_budget_too_small"), root)
-    # Budget the serialized public payload, including JSON escaping and metadata.
-    if briefs:
-        result["brief"] = briefs
-    def _recall_response() -> CallToolResult:
-        text = "\n\n".join(f"[{i}] {part}" for i, part in enumerate(body, 1) if part)
-        return _result(result, root, text=text)
+    internal = {"_seed_score", "_promote_hint_reserve", "level", "ordinal", "updated_at"}
+    public_result = {key: value for key, value in result.items() if key != "hits"}
+    public_result["hits"] = hits
+    projected_result = _project(public_result, root)
+    projected_hits = projected_result["hits"]
+    body = [str(hit.get("text") or "") for hit in projected_hits]
+    full_body = body.copy()
+    reserves = [
+        _project({"promote_hint": hit.get("_promote_hint_reserve")}, root).get("promote_hint", "")
+        if hit.get("_promote_hint_reserve") and not hit.get("promote_hint") else ""
+        for hit in hits
+    ]
+    has_reserves = any(reserves)
+    safe_brief = _project({"brief": briefs}, root).get("brief") if briefs else None
+
+    def _public_responses(include_reserves: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
+        json_hits, compact_hits = [], []
+        for hit, reserve in zip(projected_hits, reserves):
+            metadata = {key: value for key, value in hit.items() if key not in internal | {"text"}}
+            if include_reserves and reserve and not hit.get("promote_hint"):
+                metadata["promote_hint"] = reserve
+            json_hits.append(metadata)
+            compact_hits.append({key: metadata[key] for key in (
+                "path", "scope", "content_hash", "page_id", "short_id", "archive_id",
+                "conflicts_with", "promote_hint",
+            ) if metadata.get(key) not in (None, "", [])})
+
+        compact_payload: dict[str, Any] = {"ok": True, "scope": result.get("scope"), "hits": compact_hits}
+        if result.get("outcome"):
+            compact_payload["outcome"] = result["outcome"]
+        compact = _project(compact_payload, root)
+        if safe_brief:
+            compact["brief"] = safe_brief
+
+        json_payload = {key: value for key, value in projected_result.items() if key != "hits"}
+        json_payload["hits"] = json_hits
+        if safe_brief:
+            json_payload["brief"] = safe_brief
+        return compact, json_payload
+
+    public_responses = {False: _public_responses()}
+    if has_reserves:
+        public_responses[True] = _public_responses(include_reserves=True)
+    else:
+        public_responses[True] = public_responses[False]
+
+    def _recall_response(*, include_reserves: bool = False) -> CallToolResult:
+        compact_public, json_public = public_responses[include_reserves]
+        if format == "compact":
+            rows = []
+            for index, (projected, snippet) in enumerate(zip(projected_hits, body)):
+                tier, date = str(projected.get("tier") or ""), str(projected.get("updated") or "")[:10]
+                short_id, page_id = str(projected.get("short_id") or ""), str(projected.get("page_id") or "")
+                hint = projected.get("promote_hint") or (reserves[index] if include_reserves else "")
+                if short_id:
+                    labels = [short_id, page_id, tier, date]
+                    label = "|".join(value for value in labels if value)
+                    subject = "/".join(value for value in (projected.get("project"), projected.get("entity")) if value)
+                    key = str(projected.get("fact_key") or "")
+                    subject = f"{subject}.{key}" if subject and key else subject or key
+                    row = f"[{label}] {subject}: {projected.get('value') or snippet}"
+                    evidence = projected.get("evidence")
+                    if evidence:
+                        row += f" (src: {evidence})"
+                else:
+                    label = "|".join(value for value in (page_id, tier, date) if value)
+                    snippet = re.sub(r"^\[CONFLICT with [^\]]+\]\s*", "", snippet)
+                    row = f"[{label}] {projected.get('path') or ''}: {snippet}" if label else f"{projected.get('path') or ''}: {snippet}"
+                if hint:
+                    row = row.removesuffix(f"\n\n{hint}")
+                rows.append(row)
+                conflicts = projected.get("conflicts_with")
+                if conflicts:
+                    rows.append(f"[CONFLICT: {', '.join(conflicts)}]")
+                if hint:
+                    rows.append(str(hint) if str(hint).startswith("PROMOTE_HINT:") else f"PROMOTE_HINT: {hint}")
+            body_text = "\n".join(rows)
+            byte_count = len(body_text.encode("utf-8"))
+            header = f"STATUS: {'NO_MEMORY_FOUND' if result.get('outcome') else f'OK ({len(hits)} hits, {byte_count}B)'}"
+            text = f"{header}\n{body_text}" if body_text else header
+        else:
+            text_parts = [
+                f"{part}\n\n{reserve}" if include_reserves and reserve and not hit.get("promote_hint")
+                else part
+                for hit, part, reserve in zip(projected_hits, body, reserves)
+            ]
+            text = "\n\n".join(f"[{i}] {part}" for i, part in enumerate(text_parts, 1) if part)
+        public = compact_public if format == "compact" else json_public
+        return CallToolResult(
+            content=[TextContent(type="text", text=text)] if text else [],
+            structured_content=public,
+            is_error=False,
+        )
+
+    def _reserved_response_size() -> int:
+        return _bytes(_recall_response(include_reserves=True))
 
     while True:
         response = _recall_response()
-        if _bytes(response) <= budget:
+        size = _reserved_response_size() if has_reserves else _bytes(response)
+        if size <= budget:
             return response
-        for i in range(len(body) - 1, -1, -1):
-            if body[i]:
-                original = body[i]
-                body[i] = ""
-                without = _recall_response()
-                if _bytes(without) <= budget:
-                    lo, hi = 0, len(original.encode())
-                    best = without
-                    while lo <= hi:
-                        mid = (lo + hi) // 2
-                        body[i] = _split_text(original, mid)
-                        candidate = _recall_response()
-                        if _bytes(candidate) <= budget:
-                            best = candidate
-                            lo = mid + 1
-                        else:
-                            hi = mid - 1
-                    return best
-                break
+        if briefs:
+            briefs = ""
+            for payload in public_responses[False]:
+                payload.pop("brief", None)
+            if public_responses[True] is not public_responses[False]:
+                for payload in public_responses[True]:
+                    payload.pop("brief", None)
+            continue
+        original = body.copy()
+        if any(original):
+            body[:] = [""] * len(body)
+            empty = _recall_response()
+            empty_size = _reserved_response_size() if has_reserves else _bytes(empty)
+            if empty_size <= budget:
+                lo, hi = 0, max(map(lambda item: len(item.encode()), original), default=0)
+                best_body, best = body.copy(), empty
+                while lo <= hi:
+                    mid = (lo + hi) // 2
+                    body[:] = [_split_text(part, mid) for part in original]
+                    candidate = _recall_response()
+                    candidate_size = _reserved_response_size() if has_reserves else _bytes(candidate)
+                    if candidate_size <= budget:
+                        best_body, best = body.copy(), candidate
+                        lo = mid + 1
+                    else:
+                        hi = mid - 1
+                body[:] = best_body
+                return best
+        if len(hits) > 1:
+            hits.pop()
+            projected_hits.pop()
+            body.pop()
+            full_body.pop()
+            reserves.pop()
+            for payload in public_responses[False]:
+                payload["hits"].pop()
+            if public_responses[True] is not public_responses[False]:
+                for payload in public_responses[True]:
+                    payload["hits"].pop()
+            body[:] = full_body
+            has_reserves = any(reserves)
         else:
-            if result.pop("brief", None) is not None:
-                continue
-            if len(hits) > 1:
-                hits.pop()
-                body.pop()
-            else:
-                return _result(public_error("content_budget_too_small"), root)
+            return _result(public_error("content_budget_too_small"), root)
 
 
 @mcp.tool(description="Read a vault path or persistent P-/M- ID. Resume at next_offset with content_hash.", annotations=_READ)
@@ -337,7 +505,7 @@ def wiki_get(
 
 
 _TARGET = {"path", "page_id"}
-_NEW = {"title", "slug", "project", "type"}
+_NEW = {"title", "slug", "project", "type", "entity_category"}
 _CAS = {"expected_hash", "expected_absent"}
 _FACT = {"entity", "fact_key", "value", "evidence", "valid_until", "project"}
 _OPS = {
@@ -423,6 +591,8 @@ def _validate_ops(ops: list[dict[str, Any]]) -> None:
                 valid = isinstance(value, list) and len(value) <= 50 and all(
                     isinstance(item, str) and item.strip() and len(item) <= 200 for item in value
                 )
+            elif key == "entity_category":
+                valid = is_entity_category_slug(value)
             elif key == "attachments":
                 valid = isinstance(value, dict) and all(isinstance(item, str) for item in value.values())
             elif key == "expected_absent":
@@ -446,7 +616,7 @@ def _valid_cognitive_field(name: str, value: Any) -> bool:
     if name == "status":
         return isinstance(value, str) and value in {"active", "superseded", "deprecated"}
     if name in {"description", "superseded_by"}:
-        return isinstance(value, str) and (name == "description" or bool(value.strip()))
+        return value is None or isinstance(value, str) and (name == "description" or bool(value.strip()))
     if name in {"updated", "updated_at"}:
         if not isinstance(value, str):
             return False
@@ -524,6 +694,7 @@ def wiki_list(
                                      include_status=include_status)
     if include_status and isinstance(payload.get("status"), dict):
         payload["status"]["server"] = _server_provenance()
+        payload["status"]["entity_categories"] = list(store.entity_categories)
     return _result(payload, store.root)
 
 
@@ -570,7 +741,16 @@ def wiki_spec(
 _handlers.update((tool.__name__, tool) for tool in (wiki_recall, wiki_get, wiki_upsert, wiki_list, wiki_spec))
 
 
-def main() -> None:
+def main(profile: str | None = None, *, parse_cli: bool = True) -> None:
+    global _profile
+    if parse_cli:
+        parser = argparse.ArgumentParser(prog="llm-wiki-mcp-server")
+        parser.add_argument("--profile", choices=("core", "full"))
+        profile = parser.parse_args().profile if profile is None else profile
+    selected = profile if profile is not None else os.environ.get("LLM_WIKI_PROFILE", "full")
+    if selected not in {"core", "full"}:
+        raise SystemExit("LLM_WIKI_PROFILE must be core or full")
+    _profile = selected
     _initialize_config()
     mcp.run()
 

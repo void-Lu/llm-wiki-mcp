@@ -5,6 +5,9 @@ import json
 import os
 import sqlite3
 import stat
+import threading
+import weakref
+from types import SimpleNamespace
 from hashlib import sha256
 from stat import S_ISDIR
 from collections.abc import Callable, Iterable, Iterator
@@ -22,7 +25,10 @@ from common.redaction import REDACTION_PATTERNS
 from engine.archive import Bundle, bundles
 from engine.files import PENDING, STATE, EngineError, digest, read, scan, vault_lock
 from engine.markdown import Page, parse
-from retrieval.graph_edges import PAGE_TARGET_RELATION_KINDS, SOURCE, WIKILINK, encode_paths, extract_page_links
+from retrieval.graph_edges import (
+    PAGE_TARGET_RELATION_KINDS, SOURCE, WIKILINK, PageLink, decode_paths, encode_paths, extract_page_links,
+    resolve_wikilink,
+)
 from retrieval.lexical_analyzer import code_tokens, cjk_tokens, normalize
 from retrieval.metadata_filters import page_matches_filters
 Scope = Literal["active", "raw", "archive"]
@@ -31,6 +37,15 @@ INDEX_SCHEMA_VERSION = 3
 RAW_TEXT = {".md", ".txt", ".json", ".yaml", ".yml", ".csv"}
 _RAW_SUFFIXES = tuple(RAW_TEXT)
 _RAW_NOISE = {".git", ".obsidian", "node_modules", "__pycache__", ".venv"}
+
+
+def _close_snapshot_connections(
+    connections: dict[tuple[int, Scope], tuple[sqlite3.Connection, int]], lock: threading.RLock,
+) -> None:
+    with lock:
+        for conn, _ in connections.values():
+            conn.close()
+        connections.clear()
 _PAGE = """
 page_path TEXT NOT NULL, page_id TEXT, title TEXT NOT NULL, page_type TEXT NOT NULL,
 asset_kind TEXT NOT NULL DEFAULT 'doc', project TEXT NOT NULL DEFAULT '', entity TEXT NOT NULL DEFAULT '',
@@ -346,6 +361,12 @@ class IndexStore:
     def __init__(self, root: str | Path, *, lock_timeout: float = 2.0) -> None:
         self.root = Path(root).resolve()
         self.lock_timeout = lock_timeout
+        self._snapshot_lock = threading.RLock()
+        self._snapshot_connections: dict[tuple[int, Scope], tuple[sqlite3.Connection, int]] = {}
+        self._schema_cache: set[tuple[str, int, int]] = set()
+        self._projection_cache: dict[Scope, tuple[tuple[str, int, int], dict[str, Any]]] = {}
+        self._finalizer = weakref.finalize(self, _close_snapshot_connections, self._snapshot_connections,
+                                           self._snapshot_lock)
 
     def path(self, scope: Scope) -> Path:
         if scope not in SCOPES:
@@ -365,27 +386,149 @@ class IndexStore:
 
     @contextmanager
     def snapshot(self, scope: Scope) -> Iterator[sqlite3.Connection]:
-        self._check_pending(scope)
         path = self.path(scope)
+        pending_path = Privacy.path(self.root, PENDING)
+        if io_path(pending_path).exists():
+            self._discard_snapshot(scope)
+        self._check_pending(scope)
         if not io_path(path).is_file():
             raise EngineError("index_missing")
         wal = path.with_name(path.name + "-wal")
         shm = path.with_name(path.name + "-shm")
         if io_path(wal).exists() and not io_path(shm).exists():
             raise EngineError("index_unavailable")
-        query = "?mode=ro" if io_path(wal).exists() else "?mode=ro&immutable=1"
-        uri_path = quote(os.fspath(io_path(path)), safe="")
-        conn = sqlite3.connect(f"file:{uri_path}{query}", uri=True, timeout=0)
-        conn.row_factory = sqlite3.Row
+        stat_result = io_path(path).stat()
+        inode = stat_result.st_ino
+        key = (threading.get_ident(), scope)
+        db_path = os.fspath(io_path(path))
+
+        def open_snapshot() -> sqlite3.Connection:
+            uri_path = quote(db_path, safe="")
+            connection = sqlite3.connect(f"file:{uri_path}?mode=ro", uri=True, timeout=0,
+                                         check_same_thread=False)
+            connection.row_factory = sqlite3.Row
+            return connection
+
+        with self._snapshot_lock:
+            current = self._snapshot_connections.get(key)
+            if current is not None and current[1] != inode:
+                current[0].close()
+                del self._snapshot_connections[key]
+                current = None
+            reused = current is not None
+            conn = current[0] if reused else open_snapshot()
+        persistent = reused
         try:
             conn.execute("BEGIN")
+            journal_mode = str(conn.execute("PRAGMA journal_mode").fetchone()[0]).casefold()
+            if journal_mode != "wal" and persistent:
+                conn.rollback()
+                with self._snapshot_lock:
+                    if self._snapshot_connections.get(key, (None, 0))[0] is conn:
+                        del self._snapshot_connections[key]
+                persistent = False
+                conn.close()
+                conn = open_snapshot()
+                conn.execute("BEGIN")
+                journal_mode = str(conn.execute("PRAGMA journal_mode").fetchone()[0]).casefold()
+            if journal_mode == "wal" and not persistent:
+                with self._snapshot_lock:
+                    self._snapshot_connections[key] = (conn, inode)
+                persistent = True
+            elif journal_mode != "wal":
+                with self._snapshot_lock:
+                    self._schema_cache = {item for item in self._schema_cache if item[0] != db_path}
+                    self._projection_cache.pop(scope, None)
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version != INDEX_SCHEMA_VERSION or not _schema_complete(conn, scope):
+            data_version = int(conn.execute("PRAGMA data_version").fetchone()[0])
+            schema_key = (db_path, inode, data_version)
+            if version != INDEX_SCHEMA_VERSION:
                 raise EngineError("index_incompatible")
+            with self._snapshot_lock:
+                valid_schema = schema_key in self._schema_cache
+            if not valid_schema:
+                if not _schema_complete(conn, scope):
+                    raise EngineError("index_incompatible")
+                if journal_mode == "wal":
+                    with self._snapshot_lock:
+                        self._schema_cache = {item for item in self._schema_cache if item[0] != db_path}
+                        self._schema_cache.add(schema_key)
             yield conn
             self._check_pending(scope)
         finally:
-            conn.close()
+            try:
+                conn.set_progress_handler(None, 0)
+                if conn.in_transaction:
+                    conn.rollback()
+            finally:
+                if not persistent:
+                    conn.close()
+
+    def close(self) -> None:
+        """Release idle read handles before index replacement or object teardown."""
+        with self._snapshot_lock:
+            for conn, _ in self._snapshot_connections.values():
+                conn.close()
+            self._snapshot_connections.clear()
+            self._schema_cache.clear()
+            self._projection_cache.clear()
+
+    def _discard_snapshot(self, scope: Scope) -> None:
+        with self._snapshot_lock:
+            for key, (conn, _) in list(self._snapshot_connections.items()):
+                if key[1] == scope:
+                    conn.close()
+                    del self._snapshot_connections[key]
+            self._schema_cache.clear()
+            self._projection_cache.pop(scope, None)
+
+    def projection(self, scope: Scope, conn: sqlite3.Connection) -> dict[str, Any]:
+        path = self.path(scope)
+        inode = io_path(path).stat().st_ino
+        key = (os.fspath(io_path(path)), inode, int(conn.execute("PRAGMA data_version").fetchone()[0]))
+        with self._snapshot_lock:
+            cached = self._projection_cache.get(scope)
+            if cached is not None and cached[0] == key:
+                return cached[1]
+
+        aliases: dict[str, list[tuple[str, str, str, str]]] = {}
+        for row in conn.execute("SELECT archive_id,alias_norm,page_path,project,page_id FROM entity_aliases"):
+            aliases.setdefault(row[1], []).append((row[0], row[2], row[3], row[4]))
+        pages: dict[str, dict[str, dict[str, Any]]] = {}
+        stems: dict[str, dict[str, list[str]]] = {}
+        candidates: dict[str, dict[str, Any]] = {}
+        page_archive = "archive_id" if scope == "archive" else "''"
+        for row in conn.execute(f"SELECT {page_archive} AS archive_id,page_path,page_id,title,tier FROM pages"):
+            archive_id, page_path = str(row[0] or ""), row[1]
+            pages.setdefault(archive_id, {})[page_path] = dict(row)
+            stems.setdefault(archive_id, {}).setdefault(Path(page_path).stem.casefold(), []).append(page_path)
+            candidates.setdefault(archive_id, {})[page_path] = SimpleNamespace(
+                rel=page_path, frontmatter={"id": row[2]})
+        graph_edges: dict[tuple[str, str], list[tuple[str, str, str, str, str]]] = {}
+        superseded_page_ids: set[str] = set()
+        contradicts: dict[tuple[str, str], set[str]] = {}
+        for row in conn.execute("SELECT archive_id,page_path,kind,target,paths,stem,rel_type FROM graph_edges"):
+            archive_id, source = str(row[0] or ""), row[1]
+            edge = (row[2], row[3], row[4], row[5], row[6])
+            graph_edges.setdefault((archive_id, source), []).append(edge)
+            if row[6] == "supersedes":
+                superseded_page_ids.add(str(row[3]))
+            if row[6] == "contradicts":
+                link = PageLink("contradicts", row[3], decode_paths(row[4]), row[5])
+                target_path = resolve_wikilink(link, candidates.get(archive_id, {}), stems.get(archive_id, {}))
+                if target_path and target_path != source:
+                    contradicts.setdefault((archive_id, source), set()).add(target_path)
+                    contradicts.setdefault((archive_id, target_path), set()).add(source)
+        projection = {
+            "aliases": {name: tuple(rows) for name, rows in aliases.items()},
+            "pages": pages,
+            "graph_edges": {name: tuple(rows) for name, rows in graph_edges.items()},
+            "superseded_page_ids": frozenset(superseded_page_ids),
+            "contradicts": {name: frozenset(paths) for name, paths in contradicts.items()},
+        }
+        with self._snapshot_lock:
+            self._projection_cache[scope] = (key, projection)
+        return projection
 
     def status(self, scope: Scope) -> dict[str, Any]:
         with self.snapshot(scope) as conn:
@@ -463,6 +606,11 @@ class IndexStore:
     def fresh(
         self, scope: Scope, conn: sqlite3.Connection, check: Callable[[], None], *, metadata_only: bool = False,
     ) -> bool:
+        return self.freshness_fingerprint(scope, conn, check, metadata_only=metadata_only)[0]
+
+    def freshness_fingerprint(
+        self, scope: Scope, conn: sqlite3.Connection, check: Callable[[], None], *, metadata_only: bool = False,
+    ) -> tuple[bool, str]:
         key = "meta_fingerprint" if metadata_only else "fingerprint"
         stored = conn.execute("SELECT val FROM meta_state WHERE key=?", (key,)).fetchone()
         if scope == "archive":
@@ -472,7 +620,7 @@ class IndexStore:
             current = tree_meta_fingerprint(self.root, scope, check)
         else:
             current = tree_fingerprint(self.root, scope, check)
-        return stored is not None and stored[0] == current
+        return stored is not None and stored[0] == current, current
 
     def publish(
         self,
@@ -485,6 +633,7 @@ class IndexStore:
         raw_documents: list[Document] | None = None,
     ) -> None:
         """Project files while the caller holds the shared Vault writer lock."""
+        self.close()
         now = datetime.now(UTC)
         active_sources: set[str] | None = None
         for scope in scopes:

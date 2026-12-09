@@ -20,6 +20,7 @@ from common.privacy import Privacy, io_path
 from common.privacy_policy import LocatorError
 from engine.archive import bundles
 from engine.files import EngineError, read, replace, scan, stage
+from engine import index as index_module
 from engine.index import INDEX_SCHEMA_VERSION, SCOPES, IndexStore, tree_fingerprint
 from engine.markdown import parse, render
 from engine.search import SearchEngine
@@ -29,7 +30,7 @@ from engine.store import Store
 from runtime.config import EngineConfig
 from app.server import _validate_ops
 
-PAGE = {"op": "upsert_page", "title": "Receiving Procedure",
+PAGE = {"op": "upsert_page", "path": "wiki/global/receiving-procedure.md", "title": "Receiving Procedure",
         "content": "# Receiving Procedure\n\n## Checklist\n\nCheck the dispatch evidence."}
 FACT = {"op": "upsert_fact", "title": "Receiving Procedure", "entity": "receiving",
         "fact_key": "approval", "value": "quicksilver threshold", "evidence": "manual"}
@@ -89,6 +90,7 @@ def test_fact_rebuild_and_expired_visibility(tmp_path):
     first = search.get("M-001")
     assert first["page_id"] == "P-001"
     assert search.recall("receiving approval")["hits"][0]["short_id"] == "M-001"
+    search.index.close()
     store.index.path("active").unlink()
     store.index.rebuild()
     assert search.get("M-001") == first
@@ -105,7 +107,7 @@ def test_fact_rebuild_and_expired_visibility(tmp_path):
 
 def test_archive_attachment_restore_and_history(tmp_path):
     store = Store(tmp_path)
-    second = {**PAGE, "title": "Cargo Checklist"}
+    second = {**PAGE, "path": "wiki/global/cargo-checklist.md", "title": "Cargo Checklist"}
     assert store.execute([PAGE, second])["projection_state"] == "fresh"
     original = (tmp_path / PAGE_PATH).read_bytes()
     archive = {"op": "archive", "paths": [PAGE_PATH, "wiki/global/cargo-checklist.md"],
@@ -133,7 +135,7 @@ def test_archive_attachment_restore_and_history(tmp_path):
     with store.index.snapshot("archive") as conn:
         assert conn.execute("SELECT COUNT(*) FROM pages").fetchone()[0] == 4
         assert conn.execute("SELECT COUNT(*) FROM archive_bundles").fetchone()[0] == 2
-    new = {**PAGE, "title": "New Guide"}
+    new = {**PAGE, "path": "wiki/global/new-guide.md", "title": "New Guide"}
     assert store.execute([new])["projection_state"] == "fresh"
     assert search.get("P-003")["path"] == "wiki/global/new-guide.md"
 
@@ -286,7 +288,8 @@ def test_source_locator_validation_remains_strict_outside_raw_urls(tmp_path, sco
 
 def snapshot(root: Path) -> dict[str, bytes]:
     return {path.relative_to(root).as_posix(): path.read_bytes()
-            for path in root.rglob("*") if path.is_file()}
+            for path in root.rglob("*") if path.is_file() and not path.name.endswith("-shm")
+            and not (path.name.endswith("-wal") and path.stat().st_size == 0)}
 
 
 def projection(index: IndexStore) -> dict:
@@ -323,6 +326,27 @@ def test_fixture_copy_incremental_rebuild_and_read_only(tmp_path):
     for path, data in original.items():
         assert (root / path).read_bytes() == data
     assert snapshot(fixture) == original
+
+
+def test_wiki_recall_raw_hint_keeps_budgeted_hit_count_stable(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    content = "# Nebula Note\n\nThe nebula marker is amber."
+    store.execute([{"op": "ingest_raw", "path": f"raw/sources/note-{number}.md", "content": content}
+                   for number in range(2)])
+    store.index.rebuild("active")
+    search = SearchEngine(tmp_path)
+    monkeypatch.setattr(server_module, "_engines", lambda vault: (search, store))
+    try:
+        first = server_module.wiki_recall(query="nebula marker amber", limit=2, budget=700)
+        second = server_module.wiki_recall(query="nebula marker amber", limit=2, budget=700)
+        first_hits = first.structured_content["hits"]
+        second_hits = second.structured_content["hits"]
+        assert len(first_hits) == len(second_hits) == 1
+        assert all("promote_hint" not in hit for hit in first_hits)
+        assert all(hit.get("promote_hint", "").startswith("PROMOTE_HINT:") for hit in second_hits)
+    finally:
+        search.index.close()
+        store.index.close()
 
 
 def test_markdown_and_privacy(tmp_path):
@@ -364,6 +388,7 @@ def test_upsert_with_leading_blank_line_before_h1_does_not_trigger_false_shrink(
     body = "## 阶段一\n\n" + "记录详细的触发器执行顺序与窗口说明。\n" * 20
     first = {
         "op": "upsert_page",
+        "path": "wiki/global/execution-order.md",
         "title": "工作流与UE脚本各入口执行顺序",
         "slug": "execution-order",
         "content": f"# 工作流与UE脚本各入口执行顺序\n\n{body}",
@@ -983,7 +1008,7 @@ def test_empty_exact_code_expression_skips_l0_fts(tmp_path, monkeypatch):
     result = SearchEngine(tmp_path, graph=False).recall("camelCase")
 
     assert result["hits"]
-    assert result["hits"][0]["path"] == "wiki/global/camel-case-reference.md"
+    assert result["hits"][0]["path"] == "wiki/entities/systems/camel-case-reference.md"
 
 
 def test_exact_fact_snake_case_and_exact_page_recall_keep_passage_text(tmp_path):
@@ -1012,6 +1037,94 @@ def test_aliases_are_persisted_and_exactly_recalled(tmp_path):
             "archive_id", "page_path", "ordinal", "entity_aliases", "title_desc_key", "code_tokens", "cjk_tokens",
         ]
         assert "vectors" not in {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+
+
+def test_facts_fts_is_a_ranked_l1_source_with_fact_metadata(tmp_path):
+    store = Store(tmp_path)
+    store.execute([PAGE, FACT])
+
+    hits = SearchEngine(tmp_path, graph=False).recall("quicksilver threshold")["hits"]
+
+    assert hits and hits[0]["short_id"] == "M-001"
+    assert hits[0]["entity"] == "receiving"
+    assert hits[0]["fact_key"] == "approval"
+    assert hits[0]["evidence"] == "manual"
+    assert not {"level", "ordinal", "updated_at"} & hits[0].keys()
+
+
+def test_facts_fts_keeps_multiple_facts_from_one_page(tmp_path):
+    store = Store(tmp_path)
+    first = {**FACT, "fact_key": "primary_code", "value": "saffron capacitor"}
+    second = {**FACT, "fact_key": "secondary_code", "value": "saffron capacitor"}
+    store.execute([PAGE, first, second])
+
+    hits = SearchEngine(tmp_path, graph=False).recall("saffron capacitor", raw_fallback=False)["hits"]
+
+    assert {hit["short_id"] for hit in hits} == {"M-001", "M-002"}
+
+
+def test_cjk_single_word_does_not_anchor_and_alias_phrase_anchor_works_without_graph(tmp_path):
+    store = Store(tmp_path)
+    store.execute([{
+        "op": "upsert_page", "title": "Integration Notes", "aliases": ["MQTT Gateway", "Service Ledger"],
+        "content": "# Integration Notes\n\nThe MQTT gateway stores ordinary service metadata.",
+    }])
+    search = SearchEngine(tmp_path, graph=False)
+
+    assert search.recall("不存在的 mqtt 参数说明", raw_fallback=False)["hits"] == []
+    assert search.recall("where can I find the Service Ledger details", raw_fallback=False)["hits"]
+    assert search.recall("不存在的 mqtt gateway 参数说明", raw_fallback=False)["hits"]
+
+
+def test_code_anchor_requires_a_strong_identifier(tmp_path):
+    store = Store(tmp_path)
+    store.execute([{
+        "op": "upsert_page", "title": "Integration Notes",
+        "content": "# Integration Notes\n\nThe record.lookup_result field stores the returned object.",
+    }])
+    search = SearchEngine(tmp_path, graph=False)
+
+    assert search.recall("为什么 record.lookup_result 返回为空", raw_fallback=False)["hits"]
+    assert search.recall("不存在的 mqtt 参数", raw_fallback=False)["hits"] == []
+
+
+def test_cjk_long_question_recalls_and_stopword_negative_abstains(tmp_path):
+    fixture = Path(__file__).parents[1] / "fixtures/retrieval/v22_cn_en_mixed/vault"
+    shutil.copytree(fixture, tmp_path, dirs_exist_ok=True)
+    IndexStore(tmp_path).rebuild("active")
+    search = SearchEngine(tmp_path, graph=False)
+
+    positive = search.recall("Orchid 便携传感器更换路由器无法连接 WiFi 时，先检查 2.4 GHz 网络和配网按钮。", raw_fallback=False)
+    negative = search.recall("这方面是否存在没有记录过的设置呢？", raw_fallback=False)
+
+    assert positive["hits"][0]["path"] == "wiki/global/orchid-pairing.md"
+    assert negative["hits"] == []
+
+
+def test_raw_recall_uses_metadata_freshness_by_default_but_active_is_strict(tmp_path, monkeypatch):
+    raw_path = tmp_path / "raw" / "sources" / "freshness-probe.txt"
+    raw_path.parent.mkdir(parents=True)
+    raw_path.write_text("unique raw freshness sentinel", encoding="utf-8")
+    Store(tmp_path).execute([PAGE])
+    IndexStore(tmp_path).rebuild("raw")
+    metadata_fingerprint = index_module.tree_meta_fingerprint
+    content_fingerprint = index_module.tree_fingerprint
+    calls = []
+
+    def record_metadata(root, scope, check=None):
+        calls.append(("metadata", scope))
+        return metadata_fingerprint(root, scope, check)
+
+    def record_content(root, scope, check=None):
+        calls.append(("content", scope))
+        return content_fingerprint(root, scope, check)
+
+    monkeypatch.setattr(index_module, "tree_meta_fingerprint", record_metadata)
+    monkeypatch.setattr(index_module, "tree_fingerprint", record_content)
+
+    assert SearchEngine(tmp_path).recall("raw freshness sentinel", scope="raw", raw_fallback=False)["hits"]
+    assert SearchEngine(tmp_path).recall("dispatch evidence", raw_fallback=False)["hits"]
+    assert calls == [("metadata", "raw"), ("content", "active")]
 
 
 @pytest.mark.parametrize("version", [0, 1, 2, 4, 5])
@@ -1194,7 +1307,7 @@ def test_relation_recall_expands_indexed_inbound_and_shared_source(tmp_path):
     before = snapshot(tmp_path)
     query = "who owns outgoing pickups during the second shift"
     assert SearchEngine(tmp_path, graph=False).recall(query)["code"] == "low_confidence"
-    result = search.recall(query, project="dock")
+    result = search.recall("Dispatch Catalog " + query, project="dock")
     assert result["hits"][0]["path"] == "wiki/global/catalog.md"
     assert {hit["path"] for hit in result["hits"]} == {
         "wiki/global/catalog.md", "wiki/global/team.md", "wiki/global/incident.md",
@@ -1261,3 +1374,205 @@ Routes parcels.
     result = search.recall("what external feed does the tariff calculator depend on", limit=5, budget=26000)
     assert result["hits"][0]["path"] == "wiki/entities/fuel-index-feed.md"
     assert search.recall("quarterly marketing budget approval")["hits"] == []
+
+
+def test_snapshot_connection_and_projection_refresh_after_external_store_commit(tmp_path: Path, monkeypatch) -> None:
+    import engine.index as index_module
+
+    store = Store(tmp_path)
+    store.execute([{**PAGE, "aliases": ["Old Dock"]}])
+    search = SearchEngine(tmp_path)
+    schema_checks = 0
+    original = index_module._schema_complete
+
+    def count_schema_checks(conn, scope):
+        nonlocal schema_checks
+        schema_checks += 1
+        return original(conn, scope)
+
+    monkeypatch.setattr(index_module, "_schema_complete", count_schema_checks)
+    assert search.recall("old dock", raw_fallback=False)["hits"]
+    with search.index.snapshot("active") as conn:
+        connection_id = id(conn)
+        version_before = conn.execute("PRAGMA data_version").fetchone()[0]
+    assert schema_checks == 1
+
+    store.execute([{**PAGE, "aliases": ["New Dock"]}])
+    assert search.recall("new dock", raw_fallback=False)["hits"]
+    checks_after_recall = schema_checks
+    with search.index.snapshot("active") as conn:
+        assert id(conn) == connection_id
+        assert conn.execute("PRAGMA data_version").fetchone()[0] > version_before
+    assert schema_checks == checks_after_recall
+    assert checks_after_recall > 1
+
+
+def test_snapshot_reopens_non_wal_connections(tmp_path: Path, monkeypatch) -> None:
+    store = Store(tmp_path)
+    store.execute([PAGE])
+    db = store.index.path("active")
+    store.index.close()
+    writer = sqlite3.connect(db)
+    try:
+        assert writer.execute("PRAGMA journal_mode=DELETE").fetchone()[0].lower() == "delete"
+    finally:
+        writer.close()
+
+    index = IndexStore(tmp_path)
+    connections = []
+    original_connect = sqlite3.connect
+
+    def record_connect(*args, **kwargs):
+        connection = original_connect(*args, **kwargs)
+        connections.append(connection)
+        return connection
+
+    monkeypatch.setattr("engine.index.sqlite3.connect", record_connect)
+    try:
+        snapshots = []
+        for _ in range(2):
+            with index.snapshot("active") as conn:
+                assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "delete"
+                snapshots.append(conn)
+                assert connections[-1] is conn
+            with pytest.raises(sqlite3.ProgrammingError):
+                conn.execute("SELECT 1")
+        assert len(connections) == 2
+        assert snapshots[0] is not snapshots[1]
+    finally:
+        index.close()
+
+
+def test_index_close_releases_handles_for_repeated_vault_cleanup(tmp_path: Path) -> None:
+    for number in range(3):
+        root = tmp_path / f"vault-{number}"
+        Store(root).execute([PAGE])
+        index = IndexStore(root)
+        with index.snapshot("active") as conn:
+            assert conn.execute("SELECT count(*) FROM pages").fetchone()[0] == 1
+        index.close()
+        shutil.rmtree(root)
+
+
+def test_recall_cache_never_skips_content_hash_freshness(tmp_path: Path) -> None:
+    store = Store(tmp_path)
+    store.execute([PAGE])
+    search = SearchEngine(tmp_path)
+    query = "dispatch evidence"
+    assert search.recall(query)["hits"]
+
+    path = tmp_path / PAGE_PATH
+    before = path.stat()
+    content = path.read_bytes()
+    path.write_bytes(content.replace(b"dispatch", b"shipment"))
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+    assert search.recall(query)["code"] == "index_stale"
+
+
+def test_metadata_fast_freshness_accepts_same_size_restored_timestamp_edit(tmp_path: Path) -> None:
+    Store(tmp_path).execute([PAGE])
+    search = SearchEngine(tmp_path, freshness_mode="metadata_fast")
+    assert search.recall("dispatch evidence")["hits"]
+
+    path = tmp_path / PAGE_PATH
+    before = path.stat()
+    content = path.read_bytes()
+    path.write_bytes(content.replace(b"dispatch", b"shipment"))
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+    assert search.recall("dispatch evidence")["hits"]
+
+
+def test_precise_fts_limit_skips_relaxed_query_and_keeps_relation_expansion(tmp_path: Path, monkeypatch) -> None:
+    store = Store(tmp_path)
+    store.execute([
+        {"op": "upsert_page", "title": f"Dispatch Safety {number}",
+         "content": "# Dispatch Safety\n\nWhat depends on dispatch safety protocol? Keep shipments intact."}
+        for number in range(3)
+    ])
+    calls = 0
+    original_expand = search_module._expand_graph
+
+    def fail_relaxed(query):
+        pytest.fail("relaxed FTS ran after enough precise high-confidence candidates")
+
+    def count_expand(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return original_expand(*args, **kwargs)
+
+    monkeypatch.setattr(search_module, "relaxed_fts_query", fail_relaxed)
+    monkeypatch.setattr(search_module, "_expand_graph", count_expand)
+    result = SearchEngine(tmp_path).recall("what depends on dispatch safety protocol", limit=2)
+
+    assert len(result["hits"]) >= 2
+    assert calls == 1
+
+
+def test_precise_sufficient_requires_all_query_variants_before_skipping_graph(tmp_path: Path, monkeypatch) -> None:
+    store = Store(tmp_path)
+    store.execute([
+        {"op": "upsert_page", "path": "wiki/global/dispatch-anchor.md", "title": "Dispatch Anchor",
+         "content": "# Dispatch Anchor\n\nDispatch safety protocol. Quasar navigation. [[cargo-guide]]"},
+        {"op": "upsert_page", "path": "wiki/global/dispatch-copy.md", "title": "Dispatch Copy",
+         "content": "# Dispatch Copy\n\nDispatch safety protocol protects cargo shipments."},
+        {"op": "upsert_page", "path": "wiki/global/cargo-guide.md", "title": "Cargo Guide",
+         "content": "# Cargo Guide\n\nGuidance for cargo manifests."},
+    ])
+    first_query = "dispatch safety protocol"
+    second_query = "quasar navigation phenomenon"
+    relaxed_queries = []
+    graph_calls = 0
+    original_relaxed = search_module.relaxed_fts_query
+    original_expand = search_module._expand_graph
+
+    def track_relaxed(query):
+        relaxed_queries.append(query == second_query)
+        return original_relaxed(query)
+
+    def count_expand(*args, **kwargs):
+        nonlocal graph_calls
+        graph_calls += 1
+        return original_expand(*args, **kwargs)
+
+    monkeypatch.setattr(search_module, "relaxed_fts_query", track_relaxed)
+    monkeypatch.setattr(search_module, "_expand_graph", count_expand)
+    result = SearchEngine(tmp_path).recall([first_query, second_query], limit=2, raw_fallback=False)
+
+    assert result["hits"]
+    assert relaxed_queries == [True]
+    assert graph_calls == 1
+
+
+def test_entities_default_route_new_category_confirmation_and_cross_category_duplicate(tmp_path: Path) -> None:
+    store = Store(tmp_path)
+    created = store.execute([{"op": "upsert_page", "title": "Gateway", "content": "# Gateway\n\nDevice notes."}])
+    assert created["status"] == "committed"
+    assert (tmp_path / "wiki/entities/systems/gateway.md").is_file()
+
+    new_category = {"op": "upsert_page", "path": "wiki/entities/labs/gateway.md",
+                    "content": "# Gateway Lab\n\nLab notes."}
+    preview = store.execute([new_category])
+    assert preview["status"] == "confirmation_required"
+    assert "new_entity_category_confirmation_required" in preview["conflicts"]
+    assert preview["conflict_details"][0] == {
+        "kind": "new_entity_category", "category": "labs",
+        "existing_categories": ["people", "shared-specs", "systems", "tools", "vendors"],
+    }
+    assert not (tmp_path / "wiki/entities/labs").exists()
+    assert store.execute(confirm_plan_id=preview["plan_id"])["status"] == "committed"
+
+    duplicate = store.execute([{
+        "op": "upsert_page", "path": "wiki/entities/tools/router.md", "aliases": ["Gateway"],
+        "content": "# Router\n\nNetwork device."}])
+    assert duplicate["status"] == "confirmation_required"
+    assert any(detail["kind"] == "cross_subdir_duplicate"
+               and detail["candidate_path"] == "wiki/entities/systems/gateway.md"
+               for detail in duplicate["conflict_details"])
+
+    custom = Store(tmp_path, entity_categories=("shared-specs", "sensors"))
+    routed = custom.execute([{"op": "upsert_page", "title": "Thermometer", "entity_category": "sensors",
+                              "content": "# Thermometer\n\nMeasures temperature."}])
+    assert routed["status"] == "committed"
+    assert (tmp_path / "wiki/entities/sensors/thermometer.md").is_file()

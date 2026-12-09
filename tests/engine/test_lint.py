@@ -76,3 +76,20 @@ def test_lint_ignores_fact_only_simhash_and_keeps_accepted_history(tmp_path: Pat
     report = lint_vault(tmp_path)
 
     assert report["near_duplicates"] == [{"pages": ["wiki/global/accepted.md", "wiki/global/resolved.md"]}]
+
+
+def test_lint_repair_plan_is_deterministic_and_read_only(tmp_path: Path) -> None:
+    _page(tmp_path, "source", "id: P-201\nsuperseded_by: P-999", "[[MISSING]]\n\nDistinct source.")
+    _page(tmp_path, "one", "id: P-202", "Shared stable text for duplicate detection.")
+    _page(tmp_path, "two", "id: P-203", "Shared stable text for duplicate detection.")
+    nested = tmp_path / "wiki/concepts/domain"
+    nested.mkdir(parents=True)
+    (nested / "missing-target.md").write_text("---\ntitle: Missing\n---\n\n# Missing\n\nTarget page.", encoding="utf-8")
+
+    report = lint_vault(tmp_path, emit_repair_plan=True)
+
+    assert {item["kind"] for item in report["repair_plan"]} >= {
+        "broken_wikilink", "near_duplicate", "orphaned_superseded_by", "layout_convergence",
+    }
+    assert any(item["kind"] == "nested_concept_page" for item in report["layout_warnings"])
+    assert not (tmp_path / ".llm-wiki").exists()

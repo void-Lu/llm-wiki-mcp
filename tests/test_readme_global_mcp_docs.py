@@ -18,6 +18,19 @@ def test_readme_documents_v2_tools_migration_and_rollback():
     assert "unproven" in text
 
 
+def test_v22_layout_and_repair_plan_contracts_are_documented():
+    readme = Path("README.md").read_text(encoding="utf-8")
+    glossary = Path("GLOSSARY.md").read_text(encoding="utf-8")
+    adr = Path("docs/adr/0021-v22-retrieval-compact-protocol-and-layout-guardrails.md")
+
+    assert "2.2.0" in readme
+    assert "wiki/entities/systems/" in readme
+    assert "layout.entity_categories" in readme
+    assert "--emit-repair-plan" in readme and "Vault 之外" in readme
+    assert "wiki/_index.md" in readme and "wiki/entities/systems/" in glossary
+    assert adr.is_file()
+
+
 def test_repository_mcp_config_has_no_absolute_paths():
     mcp_json = Path(".vscode/mcp.json")
     if not mcp_json.exists():
