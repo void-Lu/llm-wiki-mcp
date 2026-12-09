@@ -469,7 +469,12 @@ def _write_result(result: dict[str, Any], root: Path) -> CallToolResult:
     "supersede_fact(short_id,value); deprecate_fact(short_id); ingest_raw(path,content); "
     "archive(paths); restore(archive_id). Existing pages use path or page_id. "
     "New pages use title/slug and optional project/type. Use expected_hash for replacements. "
-    "Lifecycle ops run alone. Confirm authorized plans by ID."
+    'Example move_page: {"op":"move_page","path":"wiki/global/old.md",'
+    '"target_path":"wiki/concepts/old.md","update_links":true}. '
+    'Example merge_pages: {"op":"merge_pages","path":"wiki/concepts/canonical.md",'
+    '"from_pages":["wiki/global/source.md"],"content":"# Canonical with merged details."}. '
+    "merge_pages content is the complete keeper page; from_pages accepts 1–10 paths or P-IDs. "
+    "Lifecycle ops run alone and return plans requiring confirmation."
 ))
 def wiki_upsert(
     ops: Annotated[list[dict[str, Any]], Field(min_length=1, max_length=20)] | None = None,
