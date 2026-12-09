@@ -710,8 +710,9 @@ def _insert(
         data = redact_storage_value(fact.data)
         assert isinstance(data, dict)
         until = data.get("valid_until")
+        fact_project = data.get("project", project)
         values = (
-            *prefix, fact.short_id, doc.path, str(data.get("project") or project).casefold(),
+            *prefix, fact.short_id, doc.path, str(fact_project or "").casefold(),
             str(data["entity"]).casefold(), str(data["fact_key"]).casefold(), data["value"],
             data.get("evidence", ""), fact.status, data.get("superseded_by"),
             timestamp(until).astimezone(UTC).isoformat() if isinstance(until, str) else None,

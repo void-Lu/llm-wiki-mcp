@@ -53,8 +53,9 @@ def references(page: Page) -> set[str]:
 
 
 def fact_key(page: Page, data: dict[str, str]) -> tuple[str, str, str]:
+    scope = data.get("project", page.metadata.get("project", ""))
     return (
-        str(data.get("project") or page.metadata.get("project") or "").strip().casefold(),
+        str(scope or "").strip().casefold(),
         data["entity"].strip().casefold(), data["fact_key"].strip().casefold(),
     )
 
@@ -68,6 +69,7 @@ class Batch:
     link_suggestions: list[str] = field(default_factory=list)
     conflict_details: list[dict[str, Any]] = field(default_factory=list)
     skipped_placeholders: list[str] = field(default_factory=list)
+    unresolved_spec_references: list[dict[str, str]] = field(default_factory=list)
 
 
 def prepare(root: Path, ops: list[dict[str, Any]]) -> Batch:
@@ -197,28 +199,38 @@ def _target(root: Path, op: dict[str, Any], pages: dict[str, Page]) -> str:
         directory = f"wiki/projects/{component(project)}" if project else "wiki/global"
         value = f"{directory}/{component(slug)}.md"
     path = Privacy.path(root, value).relative_to(root).as_posix()
-    if not path.startswith("wiki/") or not path.endswith(".md") or spec_path(path):
-        raise EngineError("invalid_page_path")
-    if any(other.casefold() == path.casefold() and other != path for other in pages):
-        raise EngineError("target_already_exists")
+    validate_ordinary_page_path(root, path, pages, must_be_absent=path not in pages)
     if path in pages and "path" not in op and "page_id" not in op and op.get("type"):
         if pages[path].metadata.get("type") not in {None, op["type"]}:
             raise EngineError("target_already_exists")
-    if path not in pages:
-        components = path.split("/")
-        if not (len(components) == 3 and components[1] == "global"
-                or len(components) == 4 and components[1] == "projects"):
-            raise EngineError("invalid_page_path")
-        if io_path(root / path).exists():
+    return path
+
+
+def validate_ordinary_page_path(
+    root: Path, value: str, pages: dict[str, Page], *, must_be_absent: bool = False,
+) -> str:
+    path = Privacy.path(root, value).relative_to(root).as_posix()
+    components = path.split("/")
+    if not path.startswith("wiki/") or not path.endswith(".md") or spec_path(path):
+        raise EngineError("invalid_page_path")
+    if (path not in pages or must_be_absent) and (
+        not 3 <= len(components) <= 8 or any(part.startswith(".") for part in components)
+    ):
+        raise EngineError("invalid_page_path")
+    if any(other.casefold() == path.casefold() and other != path for other in pages):
+        raise EngineError("target_already_exists")
+    if must_be_absent and (path in pages or io_path(root / path).exists()):
+        raise EngineError("target_already_exists")
+    parent = root
+    for component_name in components:
+        if io_path(parent).is_dir() and any(
+            sibling.name.casefold() == component_name.casefold() and sibling.name != component_name
+            for sibling in io_path(parent).iterdir()
+        ):
             raise EngineError("target_already_exists")
-        parent = root
-        for component_name in components:
-            if io_path(parent).is_dir() and any(
-                sibling.name.casefold() == component_name.casefold() and sibling.name != component_name
-                for sibling in io_path(parent).iterdir()
-            ):
-                raise EngineError("target_already_exists")
-            parent /= component_name
+        parent /= component_name
+        if parent != root / path and io_path(parent).exists() and not io_path(parent).is_dir():
+            raise EngineError("target_already_exists")
     return path
 
 

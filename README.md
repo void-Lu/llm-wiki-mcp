@@ -21,7 +21,7 @@ uv run llm-wiki-mcp-server
 | --- | --- |
 | `wiki_recall` | 有界检索、过滤、拒答与可定位命中；`raw_fallback` 默认 `auto`。 |
 | `wiki_get` | 按 Vault 相对路径或持久页面 ID 精确读取，并支持绑定内容 hash 的 UTF-8 续读。 |
-| `wiki_upsert` | 统一创建、更新、摄入、归档、恢复等变更；CAS、幂等和硬冲突检查由服务端执行。 |
+| `wiki_upsert` | 统一创建、更新、摄入、归档、恢复、页面迁移与合并；迁移/合并先预览，再用 `confirm_plan_id` 提交。 |
 | `wiki_list` | 按 active、raw、archive 物理范围列举并分页；`include_status=true` 查看现有索引状态。 |
 | `wiki_spec` | 预览、应用或丢弃项目规范镜像和共享规范变更；preview 可选 `skip_placeholders=true`（默认 false），以 `skip_placeholder` 标注并双向跳过空白或纯占位 Markdown；shared 模式始终豁免 `scripts/`。 |
 
@@ -74,7 +74,7 @@ llm-wiki-mcp config show|validate|rename-vault
 
 ## Vault 布局与切换/回滚
 
-新建普通页使用 `wiki/global/<slug>.md` 或 `wiki/projects/<project>/<slug>.md`。既有深层路径保持可读并原位更新；`wiki/entities/shared-specs/` 与项目 `specs/` 是隔离范围。v2 不自动生成导航页或 `wiki/log.md`。
+新建普通页默认使用 `wiki/global/<slug>.md` 或 `wiki/projects/<project>/<slug>.md`，也支持 `wiki/` 下 3–8 段的普通子目录。`wiki/` 根目录、`wiki/entities/shared-specs/` 与项目 `specs/` 是隔离范围。用 `move_page` 和 `merge_pages` 整理页面时先查看计划，再确认提交；v2 不自动生成导航页或 `wiki/log.md`。
 
 生产切换前先停 v1 写者，排空或明确记录 pending/claimed 操作，再备份 Vault 和配置；先在副本运行 v2 `init`、建索引、核对 active/raw/archive 页面和附件 hash，再验证五工具与写入回读。
 

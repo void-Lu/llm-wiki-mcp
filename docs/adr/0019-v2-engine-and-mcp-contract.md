@@ -5,6 +5,10 @@ date: 2026-12-08
 
 # v2 unified engine, five MCP tools, and flat destinations for new pages
 
+## Revision (2026-12-09)
+
+The ordinary-page destination rule below is superseded by [ADR-0020](./0020-flexible-wiki-subdirectories-and-page-reorganization.md). The five-tool MCP surface, Vault ownership, confirmation, recovery, archive, and provenance contracts remain active.
+
 ## Context
 
 The v1 server exposed eleven tools backed by overlapping page mutation, repair, archive, and retrieval owners. Their state and projection rules were duplicated across SQLite stores and filesystem helpers. New pages also accumulated under nested legacy directories, which made routing and enumeration harder to reason about. The v2 migration builds one engine over the existing Markdown and archive formats.

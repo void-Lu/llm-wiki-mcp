@@ -28,6 +28,72 @@ RAW = "raw/sources/reference.md"
 BODY = "## Checklist\n" + "Inspect receiving manifests and dispatch receipts. 中文配送\n" * 30
 
 
+def test_reorganization_operations_have_strict_boundary_validation():
+    app_server._validate_ops([{"op": "move_page", "page_id": "P-001",
+                               "target_path": "wiki/concepts/topic/page.md", "project": ""}])
+    app_server._validate_ops([{"op": "merge_pages", "path": "wiki/global/target.md",
+                               "from_pages": ["P-002"],
+                               "content": "---\nsuperseded_by: P-001\nrelated_objects:\n- P-002\n---\n# Merged",
+                               "update_links": True,
+                               "related_objects": ["wiki/global/other"],
+                               "frontmatter_patch": {"superseded_by": "P-001"}}])
+    app_server._validate_ops([{"op": "upsert_page", "path": "wiki/global/page.md",
+                               "content": "---\nsuperseded_by: P-001\n---\n# Page"}])
+    with pytest.raises(EngineError, match="invalid_operation_fields"):
+        app_server._validate_ops([{"op": "move_page", "path": "wiki/global/a.md",
+                                   "target_path": "wiki/global/b.md", "update_links": "yes"}])
+    with pytest.raises(EngineError, match="invalid_operation_fields"):
+        app_server._validate_ops([{"op": "merge_pages", "path": "wiki/global/a.md",
+                                   "from_pages": [f"wiki/global/{index}.md" for index in range(11)],
+                                   "content": "# Merged"}])
+    with pytest.raises(EngineError, match="invalid_operation_fields"):
+        app_server._validate_ops([{"op": "merge_pages", "path": "wiki/global/a.md",
+                                   "from_pages": ["P-002"], "content": "# Merged",
+                                   "expected_source_hashes": {"P-invalid": "a" * 64}}])
+
+
+def test_wiki_upsert_tool_reorganizes_with_spec_and_privacy_projection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config_dir = tmp_path / "config"
+    root = tmp_path / "vault"
+    target, source = "wiki/global/target.md", "wiki/global/source.md"
+    spec = "wiki/projects/demo/specs/reference.md"
+    _seed(root, target, "---\nid: P-001\ntitle: Target\n---\n# Target\n\nExisting target.")
+    _seed(root, source, "---\nid: P-002\ntitle: Source\n---\n# Source\n\nSource body.")
+    spec_content = "---\nid: P-003\ntitle: Reference\n---\n# Reference\n\n[[P-002]]"
+    _seed(root, spec, spec_content)
+    write_global_config(config_dir / "config.yaml", vault_name="fixture", vault_root=root)
+    monkeypatch.setenv("LLM_WIKI_CONFIG_DIR", str(config_dir))
+    monkeypatch.setattr(app_server, "_config_snapshot", None)
+
+    async def call(arguments: dict[str, Any]) -> dict[str, Any]:
+        response = await app_server.mcp.call_tool("wiki_upsert", arguments)
+        assert not response.is_error
+        assert isinstance(response.structured_content, dict)
+        return response.structured_content
+
+    secret = "api_key=secretValue123456"
+    preview = anyio.run(call, {"ops": [{
+        "op": "merge_pages", "path": target, "from_pages": [source],
+        "content": f"---\ntitle: Target\ndescription: '{secret}'\n---\n# Target\n\n{secret}",
+        "related_objects": ["wiki/global/target"],
+        "frontmatter_patch": {"superseded_by": "P-001"},
+    }]})
+    assert preview["status"] == "needs_confirmation"
+    expected_reference = [{"path": spec, "target": "P-002"}]
+    assert preview["unresolved_spec_references"] == expected_reference, preview
+    assert str(root) not in json.dumps(preview)
+
+    committed = anyio.run(call, {"confirm_plan_id": preview["plan_id"]})
+    assert committed["status"] == "committed"
+    assert committed["unresolved_spec_references"] == expected_reference
+    saved = (root / target).read_text(encoding="utf-8")
+    assert secret not in saved
+    assert "[REDACTED_SECRET]" in saved
+    assert (root / spec).read_text(encoding="utf-8") == spec_content
+
+
 def _cli(
     config: Path,
     *args: str,

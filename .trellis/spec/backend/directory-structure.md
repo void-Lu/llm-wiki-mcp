@@ -7,7 +7,7 @@ src/
 ├── app/          # five-tool MCP server and CLI, including bulk-import and lint
 ├── archive/      # v1 archive manifest/model readers retained by the engine
 ├── common/       # public privacy projection and shared runtime helpers
-├── engine/       # filesystem, Markdown, mutation, indexing, search, bulk, lint and archive owners
+├── engine/       # filesystem, Markdown, mutation, reorganization, indexing, search, bulk, lint and archive owners
 ├── eval/         # read-only stdio evaluation runner
 ├── retrieval/    # shared graph, lexical, filter, and evaluation-schema primitives
 ├── runtime/      # configuration, platform paths and build provenance
@@ -23,6 +23,7 @@ Every importable directory has an `__init__.py`. `pyproject.toml` discovers pack
 - `app/server.py` owns the MCP schema, strict request validation, timeout boundary and public error projection.
 - `app/cli.py` owns init, config, index administration, `bulk-import`, `lint`, eval, archive administration and pending-commit recovery.
 - `engine/store.py` owns write preflight, locking, commit, recovery, operation receipts and projection scheduling.
+- `engine/reorganize.py` owns deterministic page moves, merges and full-vault link rewriting.
 - `engine/markdown.py` owns page and Fact parsing/rendering. `engine/files.py` owns safe paths, atomic staging and vault locking.
 - `engine/index.py` owns the schema version 3 SQLite projections; `engine/search.py` owns recall and exact reads.
 - `engine/bulk.py` owns raw Markdown index-first import and offline distillation; `engine/lint.py` owns read-only Vault health checks.

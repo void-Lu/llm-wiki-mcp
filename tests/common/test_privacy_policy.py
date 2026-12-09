@@ -18,6 +18,7 @@ from common.privacy import io_path
 def test_field_taxonomy_keeps_locator_and_integrity_identity() -> None:
     assert field_class("title") == "display"
     assert field_class("sources") == "locator"
+    assert field_class("unresolved_spec_references") == "locator"
     assert field_class("source_hash") == "integrity"
     assert field_class("absolute_path") == "internal"
 
@@ -112,6 +113,17 @@ def test_public_projection_removes_internal_fields_and_preserves_integrity(tmp_p
 
     leaked_vault = project_public_result({"ok": True, "vault": str(root)})
     assert str(root) not in str(leaked_vault)
+
+
+def test_public_projection_preserves_structured_spec_reference_locators() -> None:
+    payload = {"ok": True, "unresolved_spec_references": [
+        {"path": "wiki/projects/demo/specs/ref.md", "target": "P-001"},
+        {"path": "wiki/entities/shared-specs/ref.md", "target": "[[wiki/global/page|alias]]"},
+        {"path": "wiki/projects/demo/specs/ref.md", "target": "../../../global/page.md"},
+    ]}
+    projected = project_public_result(payload)
+    assert projected["unresolved_spec_references"] == payload["unresolved_spec_references"]
+    assert projected["path_scope"] == "vault_relative"
 
 
 def test_io_path_preserves_native_short_absolute_path(tmp_path: Path) -> None:

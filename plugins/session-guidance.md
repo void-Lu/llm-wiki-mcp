@@ -4,6 +4,8 @@ Use the five public tools: `wiki_recall`, `wiki_get`, `wiki_upsert`, `wiki_list`
 
 For vague or cross-language recall, pass 2–3 English, Chinese, or synonym variants to `wiki_recall(query=[...])`. Add 2–4 `aliases` and a `tier` to `wiki_upsert`; keep each fact on one authoritative page, refresh `updated`, link repeated facts with `[[wikilinks]]`, never edit `raw/` snapshots, and cite only retrieved `P-`/`M-` IDs. Import more than 10 Markdown files with `llm-wiki-mcp bulk-import <dir> --mode index-first`. The main agent handles routine single-point reads and writes in one MCP call and owns conflict analysis and authorization; delegate only work spanning more than three pages.
 
+Ordinary pages can use `wiki/` subdirectories up to eight path components; do not write to the Wiki root or either `spec_path` mirror. Use `wiki_upsert` `move_page` or `merge_pages` for reorganization. Both operations require a preview followed by `confirm_plan_id`; inspect affected files and `unresolved_spec_references` before confirming.
+
 ## Reading and writing
 
 - Read progressively. Start with a focused `wiki_recall`; use `wiki_list` with `scope`, `path_prefix`, `project`, `type`, and `page_size` to inspect a narrow set of pages. Read selected pages with `wiki_get(target=..., budget=...)`. For a continued read, pass the returned `content_hash` and next byte `offset`.

@@ -349,6 +349,10 @@ _OPS = {
     "upsert_fact": ({"entity", "fact_key", "value"}, _TARGET | _NEW | _FACT | {"replaces_id", "aliases"}),
     "supersede_fact": ({"short_id", "value"}, _TARGET | {"evidence", "valid_until"}),
     "deprecate_fact": ({"short_id"}, _TARGET),
+    "move_page": ({"target_path"}, _TARGET | {"expected_hash", "project", "update_links"}),
+    "merge_pages": ({"from_pages", "content"}, _TARGET | {"expected_hash", "expected_source_hashes",
+                        "update_links", "absorb_aliases", "frontmatter_patch", "aliases", "description", "tier",
+                        "supersedes", "superseded_by", "contradicts", "extends", "related_objects"}),
     "ingest_raw": ({"path", "content"}, set()),
     "archive": ({"paths"}, {"reason", "attachments"}),
     "restore": ({"archive_id"}, set()),
@@ -372,8 +376,10 @@ def _validate_ops(ops: list[dict[str, Any]]) -> None:
             raise EngineError("invalid_operation_fields")
         if _TARGET <= fields or ("expected_absent" in fields and "expected_hash" in fields):
             raise EngineError("conflicting_arguments")
-        if kind in {"archive", "restore"} and len(ops) != 1:
+        if kind in {"archive", "restore", "move_page", "merge_pages"} and len(ops) != 1:
             raise EngineError("invalid_operations")
+        if kind in {"move_page", "merge_pages"} and not (_TARGET & fields):
+            raise EngineError("invalid_operation_fields")
         if kind in {"append_bullet", "replace_section"} and not (_TARGET & fields):
             raise EngineError("invalid_operation_fields")
         for key in fields:
@@ -383,13 +389,29 @@ def _validate_ops(ops: list[dict[str, Any]]) -> None:
             elif key == "frontmatter_patch":
                 valid = isinstance(value, dict) and all(_valid_cognitive_field(name, item)
                                                         for name, item in value.items())
-            elif key == "content" and kind == "upsert_page":
+            elif key == "content" and kind in {"upsert_page", "merge_pages"}:
                 try:
                     metadata = parse(value).metadata
                     valid = all(_valid_cognitive_field(name, item) for name, item in metadata.items())
                 except (ValueError, yaml.YAMLError):
                     valid = False
-            elif key in {"supersedes", "contradicts", "extends"}:
+            elif key == "from_pages":
+                valid = (isinstance(value, list) and 1 <= len(value) <= 10
+                         and all(isinstance(item, str) and item.strip()
+                                 and (not item.startswith("P-") or bool(re.fullmatch(r"P-[0-9]+", item)))
+                                 for item in value))
+            elif key == "expected_source_hashes":
+                valid = (isinstance(value, dict) and all(isinstance(name, str) and name.strip()
+                         and (not name.startswith("P-") or bool(re.fullmatch(r"P-[0-9]+", name)))
+                         and isinstance(item, str) and bool(re.fullmatch(r"[a-f0-9]{64}", item))
+                         for name, item in value.items()))
+            elif key in {"update_links", "absorb_aliases"}:
+                valid = type(value) is bool
+            elif key == "target_path":
+                valid = isinstance(value, str) and bool(value.strip())
+            elif key == "project" and kind == "move_page":
+                valid = isinstance(value, str)
+            elif key in {"supersedes", "contradicts", "extends", "related_objects"}:
                 valid = _string_list(value)
             elif key == "tier":
                 valid = isinstance(value, str) and value in {"model", "observation", "fact"}
@@ -417,7 +439,7 @@ def _validate_ops(ops: list[dict[str, Any]]) -> None:
 
 
 def _valid_cognitive_field(name: str, value: Any) -> bool:
-    if name in {"supersedes", "contradicts", "extends"}:
+    if name in {"supersedes", "contradicts", "extends", "related_objects"}:
         return _string_list(value)
     if name == "tier":
         return isinstance(value, str) and value in {"model", "observation", "fact"}
@@ -443,7 +465,7 @@ def _write_result(result: dict[str, Any], root: Path) -> CallToolResult:
 
 @mcp.tool(description=(
     "Atomic ops. upsert_page(content); append_bullet/replace_section(section,content); "
-    "upsert_fact(entity,fact_key,value); "
+    "upsert_fact(entity,fact_key,value); move_page(target_path); merge_pages(from_pages,content); "
     "supersede_fact(short_id,value); deprecate_fact(short_id); ingest_raw(path,content); "
     "archive(paths); restore(archive_id). Existing pages use path or page_id. "
     "New pages use title/slug and optional project/type. Use expected_hash for replacements. "

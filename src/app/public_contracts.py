@@ -162,6 +162,7 @@ _ERROR_MESSAGES: dict[str, str] = {
     "invalid_entry": "the operation entry is invalid",
     "invalid_fact": "the fact fields are invalid",
     "invalid_operations": "the operation list is invalid",
+    "merge_self_target": "a source page cannot also be the merge target",
     "invalid_page_path": "the page path is invalid",
     "invalid_path": "the path is invalid",
     "invalid_raw_path": "the raw path is invalid",

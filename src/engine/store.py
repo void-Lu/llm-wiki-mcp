@@ -21,7 +21,8 @@ from engine.archive import plan_archive, plan_purge, plan_restore, read_bundle
 from engine.files import PENDING, STAGED, STATE, EngineError, check_directory, digest, read, replace, scan, stage, vault_lock
 from engine.index import SCOPES, IndexStore, Scope, documents, is_shared_script
 from engine.markdown import parse, render
-from engine.mutations import Batch, fact_key, prepare, source_list
+from engine.mutations import Batch, fact_key, prepare, source_list, spec_path
+from engine.reorganize import plan_merge, plan_move
 from engine.specs import plan_specs
 
 PLAN_TTL = 900
@@ -31,6 +32,7 @@ ENTRIES = SPEC_ENTRIES | {"wiki_upsert", "archive_purge"}
 _LIMIT = 128
 _ID = re.compile(r"[0-9a-f]{32}")
 _HASH = re.compile(r"[0-9a-f]{64}")
+_PAGE_ID = re.compile(r"P-[0-9]+")
 
 
 def _encode(value: Any) -> bytes:
@@ -66,11 +68,30 @@ def _normalized_ops(ops: list[dict[str, Any]] | None) -> list[dict[str, Any]] | 
         item = op.copy()
         if isinstance(item.get("path"), str):
             item["path"] = normalize_vault_relative(item["path"])
+        if item.get("op") == "move_page" and isinstance(item.get("target_path"), str):
+            item["target_path"] = normalize_vault_relative(item["target_path"])
+        if item.get("op") == "merge_pages":
+            if isinstance(item.get("from_pages"), list):
+                item["from_pages"] = [value if isinstance(value, str) and _PAGE_ID.fullmatch(value)
+                                      else normalize_vault_relative(value) for value in item["from_pages"]]
+            if isinstance(item.get("expected_source_hashes"), dict):
+                expected: dict[str, str] = {}
+                for key, value in item["expected_source_hashes"].items():
+                    normalized = key if _PAGE_ID.fullmatch(key) else normalize_vault_relative(key)
+                    if normalized in expected and expected[normalized] != value:
+                        raise EngineError("invalid_operation_fields")
+                    expected[normalized] = value
+                item["expected_source_hashes"] = expected
         for key in ("paths", "exclude_paths"):
             if isinstance(item.get(key), list):
                 item[key] = [normalize_vault_relative(value) for value in item[key]]
         result.append(item)
     return result
+
+
+def _unresolved_spec_references(batch: Batch) -> list[dict[str, str]]:
+    unique = {(item["path"], item["target"]) for item in batch.unresolved_spec_references}
+    return [{"path": path, "target": target} for path, target in sorted(unique)]
 
 
 @dataclass
@@ -191,6 +212,8 @@ class Store:
                                                self._inputs(batch, frozen_ops), batch)
                 return {"ok": True, "status": "confirmation_required", "plan_id": identifier,
                         "conflicts": sorted(batch.conflicts), "results": batch.results,
+                        **({"unresolved_spec_references": _unresolved_spec_references(batch)}
+                           if batch.unresolved_spec_references else {}),
                         **({"conflict_details": batch.conflict_details} if batch.conflict_details else {}),
                         "changes": sorted([
                             *({"path": path, "action": "delete" if data is None else
@@ -206,6 +229,7 @@ class Store:
             "results": batch.results, "affected_scopes": _scopes(batch.changes), "files": [],
             "link_suggestions": batch.link_suggestions,
             "conflict_details": batch.conflict_details,
+            "unresolved_spec_references": _unresolved_spec_references(batch),
         }
         if not batch.changes:
             if key is not None:
@@ -252,6 +276,10 @@ class Store:
             return Batch({path: data for path, data in changes.items() if data != read_set[path]},
                          {path: digest(data) for path, data in read_set.items()},
                          ["committed"], {"lifecycle_confirmation_required"})
+        if kind in {"move_page", "merge_pages"}:
+            if len(ops) != 1:
+                raise EngineError("invalid_operations")
+            return plan_move(self.root, op) if kind == "move_page" else plan_merge(self.root, op)
         return prepare(self.root, ops)
 
     def _validate_projection(self, batch: Batch) -> None:
@@ -431,6 +459,9 @@ class Store:
                    or not path.startswith("wiki/") for path in record.get("link_suggestions", []))
             or not isinstance(record.get("conflict_details", []), list)
             or any(not self._valid_conflict_detail(detail) for detail in record.get("conflict_details", []))
+            or not isinstance(record.get("unresolved_spec_references", []), list)
+            or any(not self._valid_spec_reference(item)
+                   for item in record.get("unresolved_spec_references", []))
         ):
             raise EngineError("invalid_commit_manifest")
         seen = set()
@@ -483,13 +514,28 @@ class Store:
         return False
 
     @staticmethod
+    def _valid_spec_reference(item: Any) -> bool:
+        if isinstance(item, str):
+            path = item
+        elif isinstance(item, dict) and set(item) == {"path", "target"}:
+            path = item["path"]
+            if not isinstance(item["target"], str) or not item["target"].strip() or len(item["target"]) > 2048:
+                return False
+        else:
+            return False
+        return (isinstance(path, str) and normalize_vault_relative(path) == path
+                and path.startswith("wiki/") and spec_path(path))
+
+    @staticmethod
     def _receipt(record: dict[str, Any]) -> dict[str, Any]:
         scopes = record["affected_scopes"]
         return {"ok": True, "status": "committed" if scopes else "noop",
                 "operation_id": record["operation_id"], "projection_state": "fresh",
                 "affected_scopes": scopes, "results": record["results"],
                 **({"conflict_details": record["conflict_details"]} if record.get("conflict_details") else {}),
-                **({"link_suggestions": record["link_suggestions"]} if record.get("link_suggestions") else {})}
+                **({"link_suggestions": record["link_suggestions"]} if record.get("link_suggestions") else {}),
+                **({"unresolved_spec_references": record["unresolved_spec_references"]}
+                   if record.get("unresolved_spec_references") else {})}
 
     def _audit_rows(self):
         content = read(Privacy.path(self.root, f"{STATE}/ops.jsonl")) or b""
@@ -514,6 +560,8 @@ class Store:
             safe["link_suggestions"] = record["link_suggestions"]
         if record.get("conflict_details"):
             safe["conflict_details"] = record["conflict_details"]
+        if record.get("unresolved_spec_references"):
+            safe["unresolved_spec_references"] = record["unresolved_spec_references"]
         path = Privacy.path(self.root, f"{STATE}/ops.jsonl")
         io_path(path).touch(exist_ok=True)
         with io_path(path).open("r+b") as handle:

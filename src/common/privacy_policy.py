@@ -57,6 +57,7 @@ _LOCATOR_FIELDS = frozenset(
         "target",
         "identity",
         "link_suggestions",
+        "unresolved_spec_references",
     }
 )
 _INTEGRITY_FIELDS = frozenset(
@@ -253,12 +254,33 @@ def project_public_value(
             return [project_public_value(item, policy=active_policy, field="hash", vault_root=vault_root) for item in value]
         return value
     if category == "locator":
+        if field == "unresolved_spec_references" and isinstance(value, (list, tuple)):
+            references = []
+            for item in value:
+                if not isinstance(item, Mapping) or set(item) != {"path", "target"}:
+                    continue
+                path = project_public_value(item["path"], policy=active_policy, field="path", vault_root=vault_root)
+                target = project_public_value(
+                    item["target"], policy=active_policy, field="target", vault_root=vault_root,
+                )
+                if (target is None and isinstance(item["target"], str)
+                        and not _is_sensitive_path_text(item["target"])):
+                    target = active_policy.redact_display_text(item["target"])
+                if isinstance(path, str) and isinstance(target, str):
+                    references.append({"path": path, "target": target})
+            return references
         if isinstance(value, (list, tuple)):
             return [
                 normalized
                 for item in value
                 if (normalized := _relative_to_vault(item, vault_root)) is not None
             ]
+        if field == "target" and isinstance(value, str) and value.startswith("[[") and value.endswith("]]" ):
+            inner = value[2:-2]
+            target, separator, alias = inner.partition("|")
+            if normalized := _relative_to_vault(target, vault_root):
+                return f"[[{normalized}{separator + alias if separator else ''}]]"
+            return None
         return _relative_to_vault(value, vault_root)
     if isinstance(value, Mapping):
         projected: dict[str, object] = {}
