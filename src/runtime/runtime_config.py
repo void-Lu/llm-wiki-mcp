@@ -77,7 +77,8 @@ class QualityGateSettings:
 class RetrievalSettings:
     lexical_enabled: bool = True
     graph_expansion: bool = True
-    freshness_mode: Literal["content_hash", "metadata_fast"] = "content_hash"
+    freshness_mode: Literal["content_hash", "metadata_fast", "data_version"] = "content_hash"
+    freshness_mode_explicit: bool = False
     query_version: Literal["v2"] = "v2"
     context: ContextSettings = ContextSettings()
     execution: QueryExecutionSettings = QueryExecutionSettings()
@@ -262,8 +263,8 @@ def _decode_vault(name: str, value: object, path: Path) -> VaultSettings:
     lexical_enabled = _bool(retrieval_raw.get("lexical_enabled"), True, "retrieval.lexical_enabled", path)
     graph_expansion = _bool(retrieval_raw.get("graph_expansion"), True, "retrieval.graph_expansion", path)
     freshness_mode = retrieval_raw.get("freshness_mode", "content_hash")
-    if freshness_mode not in {"content_hash", "metadata_fast"}:
-        raise RuntimeConfigError("retrieval.freshness_mode must be content_hash or metadata_fast",
+    if freshness_mode not in {"content_hash", "metadata_fast", "data_version"}:
+        raise RuntimeConfigError("retrieval.freshness_mode must be content_hash, metadata_fast, or data_version",
                                  code="invalid_config", config_path=path)
     if not lexical_enabled:
         raise RuntimeConfigError("retrieval.lexical_enabled must remain true", code="invalid_config", config_path=path)
@@ -325,6 +326,7 @@ def _decode_vault(name: str, value: object, path: Path) -> VaultSettings:
             lexical_enabled=lexical_enabled,
             graph_expansion=graph_expansion,
             freshness_mode=freshness_mode,
+            freshness_mode_explicit="freshness_mode" in retrieval_raw,
             query_version=query_version,
             context=ContextSettings(response_mode=response_mode, hard_budget_tokens=_integer(context_raw.get("hard_budget_tokens"), 16_000, 512, 200_000, "retrieval.context.hard_budget_tokens", path)),
             execution=QueryExecutionSettings(

@@ -22,10 +22,11 @@ from engine.index import IndexStore
 from engine.store import Store
 from eval.bench import _tree, stdio_session
 from runtime.config import EngineConfig
-from runtime.runtime_config import write_global_config
+from runtime.runtime_config import RetrievalSettings, RrfWeights, write_global_config
 
 PAGE = "wiki/projects/plant/reference/receiving.md"
 RAW = "raw/sources/reference.md"
+RAW_HINT = "raw/sources/undistilled.md"
 BODY = "## Checklist\n" + "Inspect receiving manifests and dispatch receipts. 中文配送\n" * 30
 
 
@@ -157,7 +158,9 @@ def test_server_engine_uses_graph_expansion_from_config(tmp_path: Path, monkeypa
     monkeypatch.setattr(app_server, "_config_snapshot", None)
 
     async def recall_paths() -> set[str]:
-        response = await app_server.mcp.call_tool("wiki_recall", {"query": "outgoing pickups", "limit": 10})
+        response = await app_server.mcp.call_tool("wiki_recall", {
+            "query": "outgoing pickups", "limit": 10, "format": "json",
+        })
         assert not response.is_error
         assert isinstance(response.structured_content, dict)
         assert response.structured_content["ok"] is True
@@ -220,9 +223,13 @@ def test_recall_budget_trims_all_long_hits_before_dropping_and_projects_hits_onc
     response = app_server.wiki_recall(query="synthetic", format=response_format, budget=1800)
 
     assert not response.is_error
-    assert len(response.structured_content["hits"]) > 1
+    if response_format == "json":
+        assert len(response.structured_content["hits"]) > 1
+        assert response.structured_content["path_scope"] == "vault_relative"
+    else:
+        assert response.structured_content is None
+        assert not response.content[0].text.startswith("{")
     assert len(response.model_dump_json(by_alias=True, exclude_none=True).encode()) <= 1800
-    assert response.structured_content["path_scope"] == "vault_relative"
     assert projected == [hit["path"] for hit in hits]
 
 
@@ -261,6 +268,89 @@ def test_recall_brief_checks_io_path_before_reading_metadata(tmp_path: Path, mon
         app_server.wiki_recall(query="synthetic", include_brief=True)
     assert error.value.code == "path_escape"
     assert brief in paths
+
+
+def test_compact_recall_inlines_brief_without_structured_payload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    brief = tmp_path / "wiki/memories/brief.md"
+    brief.parent.mkdir(parents=True)
+    brief.write_text("daily priorities", encoding="utf-8")
+    search = SimpleNamespace(
+        index=SimpleNamespace(root=tmp_path),
+        recall=lambda *_args, **_kwargs: {
+            "ok": True, "scope": "active", "hits": [{"path": "wiki/global/note.md", "text": "useful note"}],
+        },
+    )
+    monkeypatch.setattr(app_server, "_engines", lambda _vault: (search, None))
+    monkeypatch.setattr(app_server, "_cached_brief", lambda *_args: "daily priorities")
+
+    response = app_server.wiki_recall(query="synthetic", include_brief=True)
+
+    assert response.structured_content is None
+    assert response.content[0].text.startswith("STATUS: OK (")
+    assert "BRIEF: daily priorities" in response.content[0].text
+
+
+def test_result_always_has_serialized_content(tmp_path: Path) -> None:
+    response = app_server._result({"ok": True, "value": "ready"}, tmp_path)
+    assert len(response.content) == 1
+    assert json.loads(response.content[0].text) == response.structured_content
+
+
+def test_server_engine_defaults_to_data_version_and_honors_explicit_modes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app_server._engine.cache_clear()
+    store = Store(tmp_path)
+    store.execute([{"op": "upsert_page", "path": "wiki/global/engine-default.md",
+                    "title": "Engine Default", "content": "# Engine Default\n\nDefault mode marker."}])
+    retrieval = RetrievalSettings()
+    search, _ = app_server._engine(tmp_path.resolve(), "fixture", retrieval, RrfWeights(), 10.0, ())
+    assert search.freshness_mode == "data_version"
+    monkeypatch.setattr(app_server, "_engines", lambda _vault: (search, store))
+    response = app_server.wiki_recall(query="Default mode marker", format="json", raw_fallback=False)
+    assert response.structured_content["hits"]
+
+    for mode in ("content_hash", "metadata_fast", "data_version"):
+        explicit = RetrievalSettings(freshness_mode=mode, freshness_mode_explicit=True)
+        configured, _ = app_server._engine(
+            tmp_path / mode, f"fixture-{mode}", explicit, RrfWeights(), 10.0, (),
+        )
+        assert configured.freshness_mode == mode
+    app_server._engine.cache_clear()
+
+
+def test_stdio_tool_results_keep_json_text_for_empty_binary_and_errors(tmp_path: Path) -> None:
+    root = tmp_path / "vault"
+    specs = tmp_path / "specs"
+    _seed(root, "wiki/global/empty.md", "")
+    _seed(root, "raw/sources/binary.png", b"\x89PNG\x00")
+    _seed(specs, "document.md", "# Spec")
+    IndexStore(root).rebuild()
+
+    async def exercise() -> None:
+        async with stdio_session(root) as (session, _details):
+            async def assert_json_result(name: str, arguments: dict[str, Any]) -> CallToolResult:
+                result = await session.call_tool(name, arguments)
+                assert isinstance(result, CallToolResult)
+                assert result.content and result.content[0].text
+                assert isinstance(result.structured_content, dict)
+                assert json.loads(result.content[0].text) == result.structured_content
+                return result
+
+            await assert_json_result("wiki_list", {"scope": "active"})
+            await assert_json_result("wiki_upsert", {
+                "ops": [{"op": "upsert_page", "path": "wiki/global/preview.md",
+                         "title": "Preview", "content": "# Preview"}],
+            })
+            await assert_json_result("wiki_spec", {
+                "mode": "shared", "action": "preview", "source_root": str(specs),
+            })
+            await assert_json_result("wiki_get", {"target": "wiki/global/empty.md"})
+            await assert_json_result("wiki_get", {"target": "raw/sources/binary.png"})
+            error = await assert_json_result("wiki_get", {"target": "wiki/global/missing.md"})
+            assert error.is_error
+
+    anyio.run(exercise)
 
 
 def test_server_profile_precedence_and_validation(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -392,6 +482,7 @@ def test_stdio_five_tools_conflicts_readback_and_strict_validation(tmp_path: Pat
                       f"description: Receiving workflow\ntier: observation\nupdated: '2024-01-02T03:04:05Z'\n"
                       f"locked_fields: [title]\nsources: [{RAW}]\n---\n{BODY}")
     _seed(root, RAW, "# Raw receiving reference")
+    _seed(root, RAW_HINT, "# Raw fallback hint marker")
     _seed(root, "raw/sources/binary.png", b"\x89PNG\x00")
     _seed(specs, "document.md", "# Mirrored")
     _seed(specs, "specs/standard.md", "---\napplies_to: {area: plant}\nconditions: dry\n---\n# Standard")
@@ -424,6 +515,8 @@ def test_stdio_five_tools_conflicts_readback_and_strict_validation(tmp_path: Pat
                 return result
 
             async def payload(name: str, **kwargs: Any) -> dict[str, Any]:
+                if name == "recall" and "format" not in kwargs:
+                    kwargs["format"] = "json"
                 result = await call(name, **kwargs)
                 assert isinstance(result.structured_content, dict), result
                 return result.structured_content
@@ -463,30 +556,29 @@ def test_stdio_five_tools_conflicts_readback_and_strict_validation(tmp_path: Pat
             assert catalog["status"]["server"]["revision"]
             archive = await payload("list", scope="archive", include_status=True)
             assert archive["status"]["page_count"] == archive["status"]["bundle_count"] == 0
-            recall = await call("recall", query="Receiving", budget=512, tags=["dock"])
+            recall = await call("recall", query="Receiving", budget=512, tags=["dock"], format="compact")
             assert len(recall.model_dump_json(by_alias=True, exclude_none=True).encode()) <= 512
             assert recall.content[0].text.startswith("STATUS: OK (")
-            hits = recall.structured_content["hits"]
-            assert hits
-            variants_res = await call("recall", query=["no matching phrase", "Receiving dispatch"])
+            assert recall.structured_content is None
+            variants_res = await call("recall", query=["no matching phrase", "Receiving dispatch"], format="json")
             variants = variants_res.structured_content
             assert isinstance(variants, dict) and variants["hits"]
             assert "text" not in variants
-            assert variants_res.content[0].text.startswith("STATUS: OK (")
-            assert len(variants_res.model_dump_json(by_alias=True, exclude_none=True).encode()) <= 1800
+            assert variants_res.content[0].text.startswith("{")
+            assert json.loads(variants_res.content[0].text)["hits"]
+            assert len(variants_res.model_dump_json(by_alias=True, exclude_none=True).encode()) <= 2600
             assert str(root) not in variants_res.model_dump_json(by_alias=True, exclude_none=True)
-            assert set(variants["hits"][0]) <= {
-                "path", "scope", "content_hash", "page_id", "short_id", "archive_id", "conflicts_with", "promote_hint",
-            }
+            assert "text" not in variants["hits"][0]
             json_recall = await call("recall", query="Receiving", format="json")
             assert isinstance(json_recall.structured_content, dict)
             assert "text" not in json_recall.structured_content
             assert json_recall.structured_content["hits"][0]["title"] == "Receiving"
             assert len(json_recall.model_dump_json(by_alias=True, exclude_none=True).encode()) <= 2600
+            hits = json_recall.structured_content["hits"]
             for alias, value in (("queries", ["Receiving"]), ("keyword", "Receiving")):
-                assert (await call("recall", **{alias: value})).structured_content["hits"]
-            assert (await call("recall", query="Receiving", max_results=1)).structured_content["hits"]
-            alias_recall = await call("recall", q="Receiving", top_k=1, scope_project="plant", max_bytes=512)
+                assert (await call("recall", **{alias: value}, format="json")).structured_content["hits"]
+            assert (await call("recall", query="Receiving", max_results=1, format="json")).structured_content["hits"]
+            alias_recall = await call("recall", q="Receiving", top_k=1, scope_project="plant", max_bytes=2600, format="json")
             assert alias_recall.structured_content["hits"]
             conflicting = await call("recall", query="Receiving", q="different", limit=1, top_k=1)
             assert conflicting.structured_content["code"] == "conflicting_arguments"
@@ -511,7 +603,17 @@ def test_stdio_five_tools_conflicts_readback_and_strict_validation(tmp_path: Pat
                                       content_hash=hit["content_hash"])
                 assert exact["content_hash"] == digest((root / hit["path"]).read_bytes())
                 assert exact.get("text")
-            assert (await payload("recall", query="unanswerable quasar fern"))["outcome"] == "NO_MEMORY_FOUND"
+            no_match = await call("recall", query="unanswerable quasar fern", format="json")
+            assert no_match.structured_content["outcome"] == "NO_MEMORY_FOUND"
+            assert json.loads(no_match.content[0].text) == no_match.structured_content
+            await call("recall", query="Raw fallback hint marker", format="json")
+            raw_repeat = await call("recall", query="Raw fallback hint marker", format="json")
+            assert isinstance(raw_repeat.structured_content, dict)
+            raw_content = json.loads(raw_repeat.content[0].text)
+            hint = raw_repeat.structured_content["hits"][0]["promote_hint"]
+            assert hint.startswith("PROMOTE_HINT:")
+            assert not raw_content["hits"][0]["text"].endswith(f"\n\n{hint}")
+            assert raw_repeat.content[0].text.count(hint) == 1
             assert (await payload("get", target="raw/sources/binary.png"))["code"] == "content_binary_body_unsupported"
             assert (await payload("get", target="P-011", content_hash="0" * 64))["code"] == "content_hash_mismatch"
             text = ""
@@ -752,6 +854,8 @@ def test_shared_spec_scope_mirror_preview_apply_and_readback(tmp_path: Path) -> 
     async def exercise() -> None:
         async with stdio_session(root) as (session, _details):
             async def payload(name: str, **kwargs: Any) -> dict[str, Any]:
+                if name == "recall" and "format" not in kwargs:
+                    kwargs["format"] = "json"
                 result = await session.call_tool("wiki_" + name, kwargs)
                 assert isinstance(result.structured_content, dict), result
                 return result.structured_content

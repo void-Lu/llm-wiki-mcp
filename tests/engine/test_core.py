@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+from concurrent.futures import ThreadPoolExecutor
 import errno
 import json
 import os
@@ -9,6 +10,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from threading import Event, get_ident
 from pathlib import Path
 
 import pytest
@@ -337,11 +339,11 @@ def test_wiki_recall_raw_hint_keeps_budgeted_hit_count_stable(tmp_path, monkeypa
     search = SearchEngine(tmp_path)
     monkeypatch.setattr(server_module, "_engines", lambda vault: (search, store))
     try:
-        first = server_module.wiki_recall(query="nebula marker amber", limit=2, budget=700)
-        second = server_module.wiki_recall(query="nebula marker amber", limit=2, budget=700)
+        first = server_module.wiki_recall(query="nebula marker amber", limit=2, budget=1800, format="json")
+        second = server_module.wiki_recall(query="nebula marker amber", limit=2, budget=1800, format="json")
         first_hits = first.structured_content["hits"]
         second_hits = second.structured_content["hits"]
-        assert len(first_hits) == len(second_hits) == 1
+        assert len(first_hits) == len(second_hits) == 2
         assert all("promote_hint" not in hit for hit in first_hits)
         assert all(hit.get("promote_hint", "").startswith("PROMOTE_HINT:") for hit in second_hits)
     finally:
@@ -992,7 +994,7 @@ def test_hyphenated_prose_negative_returns_no_memory_found(tmp_path, monkeypatch
     search = SearchEngine(tmp_path, graph=False)
     monkeypatch.setattr(server_module, "_engines", lambda vault: (search, store))
 
-    result = server_module.wiki_recall(query="read-only lint contradictions", raw_fallback=False)
+    result = server_module.wiki_recall(query="read-only lint contradictions", raw_fallback=False, format="json")
 
     assert result.structured_content["outcome"] == "NO_MEMORY_FOUND"
 
@@ -1482,6 +1484,278 @@ def test_metadata_fast_freshness_accepts_same_size_restored_timestamp_edit(tmp_p
     os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
 
     assert search.recall("dispatch evidence")["hits"]
+
+
+def test_data_version_freshness_skips_hot_scan_and_invalidates_after_store_write(tmp_path: Path, monkeypatch) -> None:
+    store = Store(tmp_path)
+    store.execute([PAGE])
+    search = SearchEngine(tmp_path, freshness_mode="data_version")
+    original = index_module.tree_meta_fingerprint
+    scans = 0
+
+    def count_scan(*args, **kwargs):
+        nonlocal scans
+        scans += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(index_module, "tree_meta_fingerprint", count_scan)
+    assert search.recall("dispatch evidence", raw_fallback=False)["hits"]
+    assert search.recall("dispatch evidence", raw_fallback=False)["hits"]
+    assert scans == 1
+    updated = "# Fresh Publication\n\nFreshly published inventory marker."
+    assert store.execute([{
+        "op": "upsert_page", "path": "wiki/global/fresh-publication.md",
+        "title": "Fresh Publication", "content": updated,
+    }])["ok"]
+    hits = search.recall("P-002", raw_fallback=False)["hits"]
+    assert hits and "Freshly published inventory marker" in hits[0]["text"]
+    assert scans == 2
+
+
+def test_data_version_freshness_invalidates_across_threads_after_store_write(tmp_path: Path) -> None:
+    store = Store(tmp_path)
+    store.execute([PAGE])
+    search = SearchEngine(tmp_path, freshness_mode="data_version")
+    first_done, release_first = Event(), Event()
+    first_thread: list[int] = []
+
+    def first_recall() -> dict:
+        first_thread.append(get_ident())
+        result = search.recall("dispatch evidence", raw_fallback=False)
+        first_done.set()
+        assert release_first.wait(5)
+        return result
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(first_recall)
+        assert first_done.wait(5)
+        updated = PAGE["content"].replace("dispatch evidence", "replacement evidence")
+        assert store.execute([{**PAGE, "content": updated}])["ok"]
+
+        def second_recall() -> tuple[int, dict]:
+            return get_ident(), search.recall("dispatch evidence", raw_fallback=False)
+
+        second_thread, stale = pool.submit(second_recall).result(timeout=5)
+        release_first.set()
+        assert first.result(timeout=5)["hits"]
+
+    assert second_thread != first_thread[0]
+    assert stale["hits"] == []
+    assert search.recall("replacement evidence", raw_fallback=False)["hits"]
+
+
+def test_data_version_non_wal_update_clears_cache_and_does_not_return_stale_hits(tmp_path: Path) -> None:
+    store = Store(tmp_path)
+    store.execute([PAGE])
+    db_path = store.index.path("active")
+    with sqlite3.connect(db_path) as writer:
+        assert writer.execute("PRAGMA journal_mode=DELETE").fetchone()[0].casefold() == "delete"
+
+    search = SearchEngine(tmp_path, freshness_mode="data_version")
+    assert search.recall("dispatch evidence", raw_fallback=False)["hits"]
+    before_inode = db_path.stat().st_ino
+    assert search.index._freshness_cache
+
+    updated = PAGE["content"].replace("dispatch evidence", "replacement evidence")
+    assert store.execute([{**PAGE, "content": updated}])["ok"]
+    with sqlite3.connect(db_path) as writer:
+        assert writer.execute("PRAGMA journal_mode=DELETE").fetchone()[0].casefold() == "delete"
+    assert db_path.stat().st_ino == before_inode
+
+    assert search.recall("dispatch evidence", raw_fallback=False)["hits"] == []
+    assert search.recall("replacement evidence", raw_fallback=False)["hits"]
+
+
+def test_active_recall_does_not_scan_raw_until_fallback_is_used(tmp_path: Path, monkeypatch) -> None:
+    (tmp_path / "wiki/global").mkdir(parents=True)
+    (tmp_path / "wiki/global/active.md").write_text(
+        "# Active note\n\nThe active marker is here.", encoding="utf-8")
+    (tmp_path / "raw/sources").mkdir(parents=True)
+    (tmp_path / "raw/sources/raw.md").write_text(
+        "# Raw note\n\nThe raw marker is here.", encoding="utf-8")
+    IndexStore(tmp_path).rebuild("active", "raw")
+    search = SearchEngine(tmp_path, freshness_mode="data_version")
+    original_meta = index_module.tree_meta_fingerprint
+    original_content = index_module.tree_fingerprint
+    raw_scans = 0
+
+    def count_meta(root, scope, check=None):
+        nonlocal raw_scans
+        raw_scans += scope == "raw"
+        return original_meta(root, scope, check)
+
+    def count_content(root, scope, check=None):
+        nonlocal raw_scans
+        raw_scans += scope == "raw"
+        return original_content(root, scope, check)
+
+    monkeypatch.setattr(index_module, "tree_meta_fingerprint", count_meta)
+    monkeypatch.setattr(index_module, "tree_fingerprint", count_content)
+
+    assert search.recall("active marker")["hits"]
+    assert raw_scans == 0
+    assert search.recall("absent marker", raw_fallback=False)["hits"] == []
+    assert raw_scans == 0
+    assert search.recall("raw marker")["scope"] == "raw"
+    assert raw_scans == 1
+
+
+def test_metadata_fast_cache_expires_and_detects_external_change(tmp_path: Path, monkeypatch) -> None:
+    Store(tmp_path).execute([PAGE])
+    search = SearchEngine(tmp_path, freshness_mode="metadata_fast")
+    now = [10.0]
+    monkeypatch.setattr(index_module, "monotonic", lambda: now[0])
+    original = index_module.tree_meta_fingerprint
+    scans = 0
+
+    def count_scan(*args, **kwargs):
+        nonlocal scans
+        scans += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(index_module, "tree_meta_fingerprint", count_scan)
+    assert search.recall("dispatch evidence", raw_fallback=False)["hits"]
+    assert search.recall("dispatch evidence", raw_fallback=False)["hits"]
+    assert scans == 1
+    (tmp_path / PAGE["path"]).write_text(PAGE["content"] + "\nExternal edit.\n", encoding="utf-8")
+    now[0] += 5.1
+    assert search.recall("dispatch evidence", raw_fallback=False)["code"] == "index_stale"
+    assert scans == 2
+
+
+def test_native_page_filters_match_metadata_semantics_and_use_path_primary_key(tmp_path: Path) -> None:
+    pages = {
+        "wiki/projects/plant/a_%/match.md": "---\nproject: plant\ntype: active\ntags: [dock, urgent]\nstatus: active\ntier: observation\n---\n# Match",
+        "wiki/projects/plant/aX/match.md": "---\nproject: plant\ntype: active\ntags: [dock]\nstatus: active\ntier: observation\n---\n# Wildcard sibling",
+        "wiki/projects/plant/ab/match.md": "---\nproject: plant\ntype: active\ntags: [dock]\nstatus: active\ntier: observation\n---\n# Prefix sibling",
+        "wiki/projects/plant/a_%/general.md": "---\ntags: [dock]\nstatus: active\ntier: observation\n---\n# General project-visible page",
+        "wiki/global/general.md": "---\ntags: [dock]\nstatus: active\ntier: observation\n---\n# General",
+        "wiki/projects/unicode/note.md": "---\nproject: Ümlaut\ntags: [dock]\nstatus: active\ntier: observation\n---\n# Unicode",
+        "wiki/projects/plant/non-array.md": "---\nproject: plant\ntags: [dock]\nstatus: active\ntier: observation\n---\n# Non-array tags",
+        "wiki/projects/plant/invalid-json.md": "---\nproject: plant\ntags: [dock]\nstatus: active\ntier: observation\n---\n# Invalid JSON tags",
+    }
+    for relative, content in pages.items():
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+    index = IndexStore(tmp_path)
+    index.rebuild("active")
+    with sqlite3.connect(index.path("active")) as writer:
+        writer.execute("UPDATE pages SET page_type='' WHERE page_path='wiki/global/general.md'")
+        writer.execute("UPDATE pages SET tags_json=? WHERE page_path='wiki/projects/plant/non-array.md'",
+                       ('{"tag":"dock"}',))
+        writer.execute("UPDATE pages SET tags_json=? WHERE page_path='wiki/projects/plant/invalid-json.md'",
+                       ("{invalid",))
+
+    from retrieval.metadata_filters import page_matches_filters
+
+    with index.snapshot("active") as conn:
+        default_clause, default_params = index_module.install_page_filter(conn, "active")
+        assert default_clause == "" and default_params == ()
+        clause, params = index_module.install_page_filter(
+            conn, "active", project="PLANT", page_type="active", status="active", tier="observation",
+            tags=("dock",), path_prefix="wiki/projects/plant/a_%/",
+        )
+        actual = {row[0] for row in conn.execute(f"SELECT p.page_path FROM pages p WHERE 1 {clause}", params)}
+        all_rows = conn.execute("SELECT page_path,project,page_type,tags_json,status,tier FROM pages").fetchall()
+
+        def parsed_tags(value: str) -> object:
+            try:
+                return json.loads(value)
+            except ValueError:
+                return None
+
+        expected = {
+            row[0] for row in all_rows
+            if row[4] == "active" and row[5] == "observation" and page_matches_filters(
+                {"project": row[1], "type": row[2], "tags": parsed_tags(row[3])}, "active",
+                project="PLANT", page_type="active", tags=("dock",),
+                path_prefix="wiki/projects/plant/a_%/", page_path=row[0],
+            )
+        }
+        assert actual == expected == {
+            "wiki/projects/plant/a_%/match.md", "wiki/projects/plant/a_%/general.md",
+        }
+        fallback_clause, fallback_params = index_module.install_page_filter(
+            conn, "active", project=None, page_type="active", tags=(), path_prefix=None,
+        )
+        assert conn.execute(
+            f"SELECT 1 FROM pages p WHERE p.page_path=? {fallback_clause}",
+            ("wiki/global/general.md", *fallback_params),
+        ).fetchone()
+        exact_clause, exact_params = index_module.install_page_filter(
+            conn, "active", path_prefix="wiki/projects/plant/a_%/match.md",
+        )
+        assert {row[0] for row in conn.execute(
+            f"SELECT p.page_path FROM pages p WHERE 1 {exact_clause}", exact_params,
+        )} == {"wiki/projects/plant/a_%/match.md"}
+        inactive_clause, inactive_params = index_module.install_page_filter(
+            conn, "active", path_prefix="wiki/projects/plant/a_%/match.md", status="deprecated",
+        )
+        assert conn.execute(
+            f"SELECT 1 FROM pages p WHERE 1 {inactive_clause}", inactive_params,
+        ).fetchone() is None
+        wrong_tier_clause, wrong_tier_params = index_module.install_page_filter(
+            conn, "active", path_prefix="wiki/projects/plant/a_%/match.md", tier="critical",
+        )
+        assert conn.execute(
+            f"SELECT 1 FROM pages p WHERE 1 {wrong_tier_clause}", wrong_tier_params,
+        ).fetchone() is None
+        ascii_project_clause, ascii_project_params = index_module.install_page_filter(
+            conn, "active", project="PLANT",
+        )
+        assert "casefold_project" not in ascii_project_clause
+        assert conn.execute(
+            f"SELECT 1 FROM pages p WHERE p.page_path='wiki/projects/plant/a_%/match.md' {ascii_project_clause}",
+            ascii_project_params,
+        ).fetchone()
+        functions = {row[0].casefold() for row in conn.execute("PRAGMA function_list")}
+        assert "casefold_project" not in functions
+        unicode_clause, unicode_params = index_module.install_page_filter(conn, "active", project="ümlaut")
+        unicode_result = conn.execute(
+            f"SELECT 1 FROM pages p WHERE p.page_path='wiki/projects/unicode/note.md' {unicode_clause}",
+            unicode_params,
+        ).fetchone()
+        unicode_page = conn.execute(
+            "SELECT page_path,project FROM pages WHERE page_path='wiki/projects/unicode/note.md'",
+        ).fetchone()
+        expected_unicode = page_matches_filters(
+            {"project": unicode_page[1]}, "active", project="ümlaut", page_path=unicode_page[0],
+        )
+        assert bool(unicode_result) == expected_unicode
+        assert expected_unicode
+        assert "casefold_project" in {row[0].casefold() for row in conn.execute("PRAGMA function_list")}
+        multi_tag_clause, multi_tag_params = index_module.install_page_filter(
+            conn, "active", project="plant", page_type=None, tags=("dock", "urgent"),
+            path_prefix="wiki/projects/plant/a_%",
+        )
+        assert {row[0] for row in conn.execute(
+            f"SELECT p.page_path FROM pages p WHERE 1 {multi_tag_clause}", multi_tag_params,
+        )} == {"wiki/projects/plant/a_%/match.md"}
+        tag_clause, tag_params = index_module.install_page_filter(conn, "active", tags=("dock",))
+        for malformed in ("wiki/projects/plant/non-array.md", "wiki/projects/plant/invalid-json.md"):
+            assert conn.execute(
+                f"SELECT 1 FROM pages p WHERE p.page_path=? {tag_clause}",
+                (malformed, *tag_params),
+            ).fetchone() is None
+        path_filter, path_params = index_module.install_page_filter(
+            conn, "active", project=None, page_type=None, tags=(), path_prefix="wiki/projects/plant/a_%",
+        )
+        untagged = sqlite3.connect(":memory:")
+        untagged.execute("CREATE TABLE pages (page_path TEXT PRIMARY KEY)")
+        untagged.executemany("INSERT INTO pages VALUES(?)", (
+            (f"wiki/projects/plant/project-{number:05}/page.md",) for number in range(10_000)
+        ))
+        untagged.execute("ANALYZE")
+        index_module.install_page_filter(
+            untagged, "active", project=None, page_type=None, tags=(), path_prefix=None,
+        )
+        assert "matches_page" not in {row[0] for row in untagged.execute("PRAGMA function_list")}
+        plan = untagged.execute(
+            f"EXPLAIN QUERY PLAN SELECT p.page_path FROM pages p WHERE 1 {path_filter}", path_params,
+        ).fetchall()
+        assert sum("SEARCH p USING" in str(row) and "page_path" in str(row) for row in plan) == 2, plan
+        untagged.close()
 
 
 def test_precise_fts_limit_skips_relaxed_query_and_keeps_relation_expansion(tmp_path: Path, monkeypatch) -> None:

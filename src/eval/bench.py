@@ -22,9 +22,10 @@ from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.types import CallToolResult
 
-from app.server import DEFAULT_LIMIT, DEFAULT_RECALL_BUDGET
+from app.server import DEFAULT_BUDGET, DEFAULT_LIMIT
 from common.privacy import Privacy
 from engine.files import EngineError, scan
+from engine.index import Scope
 from engine.markdown import parse
 from engine.search import DEFAULT_ADAPTIVE_THRESHOLDS, DEFAULT_BM25_WEIGHTS, SearchEngine
 from retrieval.metadata_filters import page_matches_filters
@@ -134,7 +135,8 @@ def _arguments(case: RetrievalEvalCase, legacy: bool) -> tuple[str, dict[str, An
                               "filters": filters, **({"project": project} if project else {})}
     scope = case.scope if case.scope in {"raw", "archive"} else "active"
     return "wiki_recall", {"query": query, "scope": scope, "limit": DEFAULT_LIMIT,
-                           "budget": DEFAULT_RECALL_BUDGET, **filters, **({"project": project} if project else {})}
+                           "budget": DEFAULT_BUDGET, "format": "json", **filters,
+                           **({"project": project} if project else {})}
 
 
 def _superseded_paths(root: Path) -> set[str]:
@@ -251,7 +253,7 @@ async def _measure(
                         raise EngineError("non_deterministic_ranking")
                     row["latency_ms"].append(elapsed)
                     row["max_output_bytes"] = max(row["max_output_bytes"], size)
-                    row["budget_ok"] &= legacy or size <= DEFAULT_RECALL_BUDGET
+                    row["budget_ok"] &= legacy or size <= DEFAULT_BUDGET
                     continue
                 ok = payload.get("ok", True) and not response.is_error
                 rows[case.id] = {
@@ -272,7 +274,7 @@ async def _measure(
                     ),
                     "ranking": {str(k): calculate_ranking_metrics(paths, case.relevant, top_k=k) for k in K_VALUES},
                     "latency_ms": [elapsed], "max_output_bytes": size, "output_tokens": _tokens(encoded),
-                    "budget_ok": legacy or size <= DEFAULT_RECALL_BUDGET,
+                    "budget_ok": legacy or size <= DEFAULT_BUDGET,
                 }
         readback_failures = 0
         for target, scope, archive_id, content_hash in sorted(locators):
@@ -295,7 +297,7 @@ async def _measure(
         "readback": {"distinct_hits": len(locators), "failed": readback_failures} if not legacy else None,
         "scenarios": {tag: _stats([row for row in cases if tag in row["tags"] or tag == f"scope:{row['scope']}"])
                       for tag in slices},
-        "budget": {"limit": None if legacy else DEFAULT_RECALL_BUDGET, "unit": BUDGET_UNIT},
+        "budget": {"limit": None if legacy else DEFAULT_BUDGET, "unit": BUDGET_UNIT},
     }
 
 
@@ -423,7 +425,7 @@ def _tune(root: Path, dataset: RetrievalEvalDataset, *, graph: bool) -> dict[str
     before = _tree(root)
     thresholds = (DEFAULT_ADAPTIVE_THRESHOLDS, (0.75, 0.50, 0.30))
     bm25_weights = (DEFAULT_BM25_WEIGHTS, (10.0, 8.0, 3.0, 1.0))
-    grid = []
+    grid: list[dict[str, Any]] = []
     for adaptive, weights, rrf_k, decay_days in itertools.product(thresholds, bm25_weights, (30, 60), (90, 365)):
         engine = SearchEngine(root, graph=graph, adaptive_thresholds=adaptive, bm25_weights=weights,
                               rrf_k=rrf_k, decay_days=decay_days)
@@ -432,8 +434,13 @@ def _tune(root: Path, dataset: RetrievalEvalDataset, *, graph: bool) -> dict[str
             filters = dict(normalize_evaluation_filter_contract(case.filters).query)
             project = filters.pop("project", None)
             query = list(case.query) if isinstance(case.query, tuple) else case.query
+            scope: Scope = "active"
+            if case.scope == "raw":
+                scope = "raw"
+            elif case.scope == "archive":
+                scope = "archive"
             result = engine.recall(
-                query, scope=case.scope if case.scope in {"raw", "archive"} else "active", limit=5,
+                query, scope=scope, limit=5,
                 project=project, page_type=filters.get("type"), tags=tuple(filters.get("tags", ())),
                 path_prefix=filters.get("path_prefix"), raw_fallback=False,
             )

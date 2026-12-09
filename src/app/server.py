@@ -58,7 +58,7 @@ _config_snapshot: ConfigRegistry | None = None
 _profile = "full"
 _CORE_TOOLS = {"wiki_recall", "wiki_get", "wiki_upsert"}
 _CORE_OPS = {"upsert_fact", "supersede_fact", "deprecate_fact", "upsert_page", "append_bullet", "replace_section"}
-_ALIASES = {
+_ALIASES: dict[str, dict[str, tuple[str, ...]]] = {
     "wiki_recall": {"query": ("q", "queries", "keyword"), "limit": ("top_k", "max_results"),
                     "project": ("scope_project",), "budget": ("max_bytes",)},
     "wiki_upsert": {"confirm_plan_id": ("plan_id",)},
@@ -70,7 +70,7 @@ _CORE_UPSERT_DESCRIPTION = "Atomic core ops: upsert_fact, supersede_fact, deprec
 
 def _normalize_arguments(name: str, arguments: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
     normalized = dict(arguments)
-    conflicts = []
+    conflicts: list[str] = []
     for canonical, aliases in _ALIASES.get(name, {}).items():
         supplied = [(key, normalized[key]) for key in (canonical, *aliases) if key in normalized]
         if len(supplied) > 1 and any(value != supplied[0][1] for _, value in supplied[1:]):
@@ -97,6 +97,8 @@ def _project(value: object, root: Path | None = None) -> dict[str, Any]:
         value = value.to_payload()
     elif isinstance(value, dict) and value.get("ok") is False:
         value = {**value, **PublicError.from_payload(value).to_payload()}
+    if not isinstance(value, dict):
+        raise TypeError("public result must be an object")
     projected = project_public_result(value, vault_root=root)
     assert isinstance(projected, dict)
     return projected
@@ -107,8 +109,9 @@ def _result(value: object, root: Path | None = None, *, text: str = "") -> CallT
         value = {**value, "text": text}
     payload = _project(value, root)
     rendered = payload["text"] if text and isinstance(payload.get("text"), str) else text
+    rendered = rendered or _json(payload)
     return CallToolResult(
-        content=[TextContent(type="text", text=rendered)] if rendered else [],
+        content=[TextContent(type="text", text=rendered)],
         structured_content=payload,
         is_error=payload.get("ok") is False,
     )
@@ -200,7 +203,8 @@ def _engine(
         SearchEngine(root, timeout_seconds=timeout, max_concurrency=retrieval.execution.max_concurrency,
                      rrf_weights=weights,
                      graph=retrieval.graph_expansion,
-                     freshness_mode=retrieval.freshness_mode),
+                     freshness_mode=(retrieval.freshness_mode if retrieval.freshness_mode_explicit
+                                     else "data_version")),
         Store(root, entity_categories=entity_categories),
     )
 
@@ -367,18 +371,23 @@ def wiki_recall(
             body_text = "\n".join(rows)
             byte_count = len(body_text.encode("utf-8"))
             header = f"STATUS: {'NO_MEMORY_FOUND' if result.get('outcome') else f'OK ({len(hits)} hits, {byte_count}B)'}"
-            text = f"{header}\n{body_text}" if body_text else header
+            brief = compact_public.get("brief")
+            text = "\n".join(part for part in (header, f"BRIEF: {brief}" if brief else "", body_text) if part)
         else:
-            text_parts = [
-                f"{part}\n\n{reserve}" if include_reserves and reserve and not hit.get("promote_hint")
-                else part
-                for hit, part, reserve in zip(projected_hits, body, reserves)
-            ]
-            text = "\n\n".join(f"[{i}] {part}" for i, part in enumerate(text_parts, 1) if part)
+            if not json_public["hits"]:
+                text = _json(json_public)
+            else:
+                content_payload = {key: value for key, value in compact_public.items() if key != "hits"}
+                content_payload["hits"] = []
+                for metadata, part in zip(compact_public["hits"], body):
+                    hint = metadata.get("promote_hint")
+                    snippet = part.removesuffix(f"\n\n{hint}") if isinstance(hint, str) and hint else part
+                    content_payload["hits"].append({**metadata, **({"text": snippet} if snippet else {})})
+                text = _json(content_payload)
         public = compact_public if format == "compact" else json_public
         return CallToolResult(
-            content=[TextContent(type="text", text=text)] if text else [],
-            structured_content=public,
+            content=[TextContent(type="text", text=text)],
+            structured_content=public if format == "json" else None,
             is_error=False,
         )
 

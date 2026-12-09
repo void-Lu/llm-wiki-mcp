@@ -11,6 +11,7 @@ import anyio
 import pytest
 
 import engine.bulk as bulk
+import engine.index as index_module
 from common.privacy import io_path
 from engine.bulk import (
     _read_markdown,
@@ -56,11 +57,11 @@ def test_search_fast_paths_skip_hit_preparation_scans():
             raise AssertionError("hit preparation must skip this query")
 
     hit = {"path": "raw/sources/guide.md", "text": "reference", "tier": "fact"}
-    assert _prepare_hits(NoScan(), [hit], "", lambda: None, "raw") == [hit]
+    assert _prepare_hits(NoScan(), [hit], "", (), lambda: None, "raw") == [hit]
     assert hit["tier"] == "raw_fallback"
-    assert _prepare_hits(NoScan(), [], "", lambda: None, "active") == []
+    assert _prepare_hits(NoScan(), [], "", (), lambda: None, "active") == []
     active_hit = {"path": "wiki/global/guide.md", "text": "reference", "tier": "fact"}
-    assert _prepare_hits(NoScan(), [active_hit], "", lambda: None, "active", {"contradicts": {}}) == [active_hit]
+    assert _prepare_hits(NoScan(), [active_hit], "", (), lambda: None, "active", {"contradicts": {}}) == [active_hit]
 
 
 def test_tree_metadata_fingerprint_matches_document_suffix_rules(tmp_path):
@@ -492,7 +493,7 @@ def test_10k_raw_recall_and_upsert_p95_engine_and_stdio(tmp_path, record_propert
             for _ in range(50):
                 started = time.perf_counter()
                 result = await session.call_tool("wiki_recall", {
-                    "query": "quasartoken", "limit": 1,
+                    "query": "quasartoken", "limit": 1, "format": "json",
                 }, read_timeout_seconds=45)
                 recalls.append((time.perf_counter() - started) * 1000)
                 assert not result.is_error and result.structured_content["hits"]
@@ -520,3 +521,45 @@ def test_10k_raw_recall_and_upsert_p95_engine_and_stdio(tmp_path, record_propert
         record_property(key, value)
     print("10k raw P95 n=50: " + "; ".join(f"{key}={value:.3f}ms" for key, value in metrics.items()))
     assert all(value > 0 for value in metrics.values())
+
+
+@pytest.mark.slow
+@pytest.mark.benchmark
+def test_10k_active_data_version_hot_recall_has_zero_scans_under_15ms(tmp_path, monkeypatch, record_property):
+    vault = tmp_path / "active-10k"
+    pages = vault / "wiki/global"
+    pages.mkdir(parents=True)
+    for number in range(10_000):
+        (pages / f"doc-{number:05}.md").write_text(
+            f"# Document {number}\n\nHotmarker indexed page {number}.", encoding="utf-8")
+    raw = vault / "raw/sources/source.md"
+    raw.parent.mkdir(parents=True)
+    raw.write_text("# Raw source\n\nRawmarker content.", encoding="utf-8")
+    IndexStore(vault).rebuild("active", "raw")
+    search = SearchEngine(vault, freshness_mode="data_version")
+    assert search.recall("hotmarker", limit=1, raw_fallback=False)["hits"]
+    assert search.recall("rawmarker", scope="raw", raw_fallback=False)["hits"]
+
+    scandir_calls = 0
+    original_scandir = os.scandir
+
+    def count_scandir(path):
+        nonlocal scandir_calls
+        scandir_calls += 1
+        return original_scandir(path)
+
+    monkeypatch.setattr(index_module.os, "scandir", count_scandir)
+    monkeypatch.setattr(index_module, "tree_meta_fingerprint", lambda *_a, **_k: pytest.fail("hot metadata scan"))
+    monkeypatch.setattr(index_module, "tree_fingerprint", lambda *_a, **_k: pytest.fail("hot content scan"))
+    samples = []
+    for _ in range(50):
+        started = time.perf_counter()
+        assert search.recall("hotmarker", limit=1, raw_fallback=False)["hits"]
+        samples.append((time.perf_counter() - started) * 1000)
+        assert search.recall("rawmarker", scope="raw", raw_fallback=False)["hits"]
+    p50, p95 = sorted(samples)[24], percentile_95(samples)
+    record_property("active_10k_recall_p95_ms", p95)
+    record_property("active_10k_recall_p50_ms", p50)
+    print(f"10k active hot recall n=50: p50={p50:.3f}ms p95={p95:.3f}ms os.scandir={scandir_calls}")
+    assert scandir_calls == 0
+    assert p95 < 15.0

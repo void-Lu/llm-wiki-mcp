@@ -182,10 +182,10 @@ def lint_vault(
             title = page.metadata.get("title")
             aliases = page.metadata.get("aliases", [])
             for name in ([title] if isinstance(title, str) else []) + (aliases if isinstance(aliases, list) else []):
-                if isinstance(name, str) and (key := normalize(name)):
-                    candidate_by_name[key].append(path)
+                if isinstance(name, str) and (alias_key := normalize(name)):
+                    candidate_by_name[alias_key].append(path)
         contents = {doc.path: doc.data.decode("utf-8") for doc in docs}
-        hashes = {doc.path: sha256(doc.data).hexdigest() for doc in docs}
+        doc_hashes = {doc.path: sha256(doc.data).hexdigest() for doc in docs}
         for broken_link in result.get("broken_wikilinks", []):
             target = broken_link["target"]
             candidates = sorted(set(candidate_by_stem.get(Path(target).stem.casefold(), [])
@@ -202,22 +202,22 @@ def lint_vault(
                                 "target_path": candidates[0], "tool": "wiki_upsert", "ops": [{
                                     "op": "upsert_page", "path": path,
                                     "content": updated,
-                                    "expected_hash": hashes[path],
+                                    "expected_hash": doc_hashes[path],
                                 }]})
         for duplicate in result.get("near_duplicates", []):
             keeper, source = duplicate["pages"]
             repair_plan.append({"kind": "near_duplicate", "confidence": "high", "source_paths": [keeper, source],
                                 "tool": "wiki_upsert", "ops": [{
                                     "op": "merge_pages", "path": keeper, "from_pages": [source],
-                                    "content": contents[keeper], "expected_hash": hashes[keeper],
-                                    "expected_source_hashes": {source: hashes[source]},
+                                    "content": contents[keeper], "expected_hash": doc_hashes[keeper],
+                                    "expected_source_hashes": {source: doc_hashes[source]},
                                 }]})
         for orphan in result.get("orphaned_superseded_by", []):
             path = orphan["path"]
             repair_plan.append({"kind": "orphaned_superseded_by", "confidence": "high", "source_path": path,
                                 "tool": "wiki_upsert", "ops": [{
                                     "op": "upsert_page", "path": path,
-                                    "content": contents[path], "expected_hash": hashes[path],
+                                    "content": contents[path], "expected_hash": doc_hashes[path],
                                     "frontmatter_patch": {"superseded_by": None},
                                 }]})
         for conflict in result.get("fact_conflicts", []):

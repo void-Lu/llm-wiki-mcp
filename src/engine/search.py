@@ -60,13 +60,13 @@ class SearchEngine:
         adaptive_thresholds: tuple[float, float, float] = DEFAULT_ADAPTIVE_THRESHOLDS,
         bm25_weights: tuple[float, float, float, float] = DEFAULT_BM25_WEIGHTS,
         rrf_k: int = 60, decay_days: int = 365,
-        freshness_mode: Literal["content_hash", "metadata_fast"] = "content_hash",
+        freshness_mode: Literal["content_hash", "metadata_fast", "data_version"] = "content_hash",
     ) -> None:
         if (len(adaptive_thresholds) != 3 or any(not 0 <= value <= 1 for value in adaptive_thresholds)
                 or len(bm25_weights) != 4 or any(not 0 < value <= 100 for value in bm25_weights)
                 or rrf_k <= 0 or decay_days <= 0):
             raise ValueError("invalid retrieval tuning parameters")
-        if freshness_mode not in {"content_hash", "metadata_fast"}:
+        if freshness_mode not in {"content_hash", "metadata_fast", "data_version"}:
             raise ValueError("invalid freshness mode")
         self.index = IndexStore(root)
         self.freshness_mode = freshness_mode
@@ -202,7 +202,8 @@ class SearchEngine:
             conn.set_progress_handler(sqlite_check, 1000)
             fresh, fingerprint_value = self.index.freshness_fingerprint(
                 scope, conn, check,
-                metadata_only=scope == "raw" or self.freshness_mode == "metadata_fast")
+                freshness_mode="metadata_fast" if scope == "raw" and self.freshness_mode == "content_hash"
+                else self.freshness_mode)
             if not fresh:
                 raise EngineError("index_stale")
             check()
@@ -218,8 +219,8 @@ class SearchEngine:
             archive = scope == "archive"
             page_key = "p.archive_id" if archive else "''"
             fact_key = "f.archive_id" if archive else "''"
-            filters = install_page_filter(conn, scope, project=project, page_type=page_type,
-                                          tags=tags, path_prefix=path_prefix)
+            filters, filter_params = install_page_filter(
+                conn, scope, project=project, page_type=page_type, tags=tags, path_prefix=path_prefix)
             filters += " AND p.status NOT IN ('superseded','deprecated')"
             if scope == "active" and projection["superseded_page_ids"]:
                 filters += """ AND p.page_path NOT IN (
@@ -241,10 +242,10 @@ class SearchEngine:
                 exact_page = conn.execute(
                     f"SELECT {columns},NULL AS short_id,coalesce(a.body,'') AS text,0 AS level FROM pages p "
                     f"LEFT JOIN passages a ON a.archive_id={archive_join} AND a.page_path=p.page_path AND a.ordinal=0 "
-                    f"WHERE p.page_id=? {filters} LIMIT ?", (query_id, limit),
+                    f"WHERE p.page_id=? {filters} LIMIT ?", (query_id, *filter_params, limit),
                 ).fetchall()
                 if exact_page:
-                    result = (_prepare_hits(conn, list(map(dict, exact_page)), filters, check, scope, projection), False)
+                    result = (_prepare_hits(conn, list(map(dict, exact_page)), filters, filter_params, check, scope, projection), False)
                     return _cache_recall(self, cache_key, result)
                 exact_fact = conn.execute(
                     f"""SELECT {columns},f.short_id,f.value AS text,0 AS level
@@ -252,10 +253,10 @@ class SearchEngine:
                         WHERE f.status='active' AND (f.valid_until IS NULL OR f.valid_until>?)
                         AND (f.short_id=? OR f.fact_key IN (?,?) OR f.entity || ' ' || f.fact_key IN (?,?))
                         {filters} ORDER BY f.short_id LIMIT ?""",
-                    (date, query_id, *exact_keys, *exact_keys, limit),
+                    (date, query_id, *exact_keys, *exact_keys, *filter_params, limit),
                 ).fetchall()
                 if exact_fact:
-                    result = (_prepare_hits(conn, list(map(dict, exact_fact)), filters, check, scope, projection), False)
+                    result = (_prepare_hits(conn, list(map(dict, exact_fact)), filters, filter_params, check, scope, projection), False)
                     return _cache_recall(self, cache_key, result)
                 if flat in projection["aliases"]:
                     aliases = conn.execute(
@@ -264,13 +265,13 @@ class SearchEngine:
                             JOIN passages a ON e.page_path=a.page_path AND a.archive_id=e.archive_id AND a.ordinal=0
                             WHERE e.alias_norm=? {filters}
                             ORDER BY CASE WHEN e.project=? THEN 0 ELSE 1 END,p.page_path LIMIT ?""",
-                        (flat, (project or "").casefold(), limit),
+                        (flat, *filter_params, (project or "").casefold(), limit),
                     ).fetchall()
                     if aliases:
                         hits = list(map(dict, aliases))
                         if self.graph and scope == "active":
-                            hits = _expanded(conn, self.index.root, query, hits, limit, filters, check, projection)
-                        result = (_prepare_hits(conn, hits, filters, check, scope, projection), False)
+                            hits = _expanded(conn, self.index.root, query, hits, limit, filters, filter_params, check, projection)
+                        result = (_prepare_hits(conn, hits, filters, filter_params, check, scope, projection), False)
                         return _cache_recall(self, cache_key, result)
                 for symbol in _code_symbols(query):
                     expression = _exact_code_expression(symbol)
@@ -282,14 +283,14 @@ class SearchEngine:
                             JOIN pages p ON a.page_path=p.page_path AND a.archive_id={page_key}
                             WHERE passages_fts MATCH ? {filters}
                             ORDER BY bm25(passages_fts,10.0,6.0,3.0,2.0),p.page_path,a.ordinal LIMIT ?""",
-                        (expression, limit * 3),
+                        (expression, *filter_params, limit * 3),
                     )
                     pattern = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(symbol)}(?![A-Za-z0-9_])", re.IGNORECASE)
                     exact_code = [dict(row) for row in rows if pattern.search(
                         f"{row['title']}\n{row['heading']}\n{row['text']}"
                     )]
                     if exact_code:
-                        result = (_prepare_hits(conn, exact_code[:limit], filters, check, scope, projection), False)
+                        result = (_prepare_hits(conn, exact_code[:limit], filters, filter_params, check, scope, projection), False)
                         return _cache_recall(self, cache_key, result)
 
             fused: dict[tuple[str, str, int, str], float] = defaultdict(float)
@@ -334,7 +335,7 @@ class SearchEngine:
                             JOIN pages p ON a.page_path=p.page_path AND a.archive_id={page_key}
                             WHERE passages_fts MATCH ? {filters}
                             ORDER BY {bm25},p.page_path,a.ordinal LIMIT ?""",
-                        (level, expression, limit * 5),
+                        (level, expression, *filter_params, limit * 5),
                     )
                     fact_rows = conn.execute(
                         f"""SELECT {columns},f.short_id,f.entity,f.fact_key,f.evidence,f.value AS text,
@@ -345,7 +346,7 @@ class SearchEngine:
                             WHERE facts_fts MATCH ? AND f.status='active'
                                 AND (f.valid_until IS NULL OR f.valid_until>?) {filters}
                             ORDER BY bm25(facts_fts),p.page_path,f.short_id LIMIT ?""",
-                        (level, expression, date, limit * 5),
+                        (level, expression, date, *filter_params, limit * 5),
                     )
                     for rank, row in enumerate(rows, 1):
                         hit = dict(row)
@@ -399,8 +400,9 @@ class SearchEngine:
                                                                   str(hit.get("path") or "")))
                                    for hit in ordered)
             if ordered and expand and (not precise_sufficient or relation_query or has_hit_conflict):
-                ordered = _expanded(conn, self.index.root, " ".join(queries), ordered, limit, filters, check, projection)
-            result = (_prepare_hits(conn, ordered, filters, check, scope, projection), rejected and not ordered)
+                ordered = _expanded(conn, self.index.root, " ".join(queries), ordered, limit,
+                                    filters, filter_params, check, projection)
+            result = (_prepare_hits(conn, ordered, filters, filter_params, check, scope, projection), rejected and not ordered)
             return _cache_recall(self, cache_key, result)
 
     def get(
@@ -503,10 +505,10 @@ def _cache_recall(
 
 def _expanded(
     conn: sqlite3.Connection, root: Path, query: str, seeds: list[dict[str, Any]], limit: int,
-    filters: str, check: Callable[[], None], projection: dict[str, Any],
+    filters: str, filter_params: tuple[Any, ...], check: Callable[[], None], projection: dict[str, Any],
 ) -> list[dict[str, Any]]:
     return _promote_relation_title(
-        query, seeds, _expand_graph(conn, root, seeds, limit, filters, check, projection), limit)
+        query, seeds, _expand_graph(conn, root, seeds, limit, filters, filter_params, check, projection), limit)
 
 
 def _anchor_score(query: str, hit: dict[str, Any]) -> float:
@@ -535,7 +537,8 @@ def _anchor_score(query: str, hit: dict[str, Any]) -> float:
 
 
 def _prepare_hits(
-    conn: sqlite3.Connection, hits: list[dict[str, Any]], filters: str, check: Callable[[], None], scope: Scope,
+    conn: sqlite3.Connection, hits: list[dict[str, Any]], filters: str, filter_params: tuple[Any, ...],
+    check: Callable[[], None], scope: Scope,
     projection: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     if not hits:
@@ -572,7 +575,7 @@ def _prepare_hits(
                        a.body AS text FROM pages p JOIN passages a
                        ON a.archive_id={archive_key} AND a.page_path=p.page_path AND a.ordinal=0
                 WHERE p.asset_kind<>'script' AND {archive_filter} {filters} ORDER BY p.page_path""",
-            archive_ids if scope == "archive" else (),
+            (*(archive_ids if scope == "archive" else ()), *filter_params),
         )
     }
     by_stem: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
@@ -656,7 +659,7 @@ def _tier_order(tier: str) -> int:
 
 def _expand_graph(
     conn: sqlite3.Connection, root: Path, hits: list[dict[str, Any]], limit: int,
-    filters: str, check: Callable[[], None], projection: dict[str, Any],
+    filters: str, filter_params: tuple[Any, ...], check: Callable[[], None], projection: dict[str, Any],
 ) -> list[dict[str, Any]]:
     links: dict[str, list[PageLink]] = defaultdict(list)
     sources: dict[str, list[str]] = defaultdict(list)
@@ -677,7 +680,7 @@ def _expand_graph(
         f"""SELECT '' AS archive_id,p.page_path AS path,p.page_id,p.title,p.content_hash,p.page_type,
                    p.tier,p.status,a.heading,a.ordinal,a.body AS text,2 AS level
             FROM pages p JOIN passages a ON a.archive_id='' AND a.page_path=p.page_path AND a.ordinal=0
-            WHERE p.asset_kind<>'script' {filters} ORDER BY p.page_path"""
+            WHERE p.asset_kind<>'script' {filters} ORDER BY p.page_path""", filter_params
     ):
         check()
         item = dict(row)

@@ -452,11 +452,17 @@ def test_freshness_mode_defaults_to_content_hash_and_is_validated(tmp_path: Path
     registry = ConfigRegistry.from_file(config_path)
     resolved = registry.resolve_vault()
     assert resolved.settings.retrieval.freshness_mode == "content_hash"
+    assert not resolved.settings.retrieval.freshness_mode_explicit
     assert registry.public_status(resolved)["retrieval"]["freshness_mode"] == "content_hash"
 
     write_global_config(config_path, vault_name="primary", vault_root=vault,
                         retrieval={"freshness_mode": "metadata_fast"})
     assert ConfigRegistry.from_file(config_path).resolve_vault().settings.retrieval.freshness_mode == "metadata_fast"
+
+    write_global_config(config_path, vault_name="primary", vault_root=vault,
+                        retrieval={"freshness_mode": "data_version"})
+    configured = ConfigRegistry.from_file(config_path).resolve_vault().settings.retrieval
+    assert configured.freshness_mode == "data_version" and configured.freshness_mode_explicit
 
     config_path.write_text(yaml.safe_dump({
         "schema_version": 1, "default_vault": "primary",

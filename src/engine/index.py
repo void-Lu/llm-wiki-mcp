@@ -18,6 +18,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import quote
+from time import monotonic
 
 from common.privacy import Privacy, io_path
 from common.privacy_policy import LocatorError, normalize_vault_relative, redact_storage_value
@@ -30,7 +31,6 @@ from retrieval.graph_edges import (
     resolve_wikilink,
 )
 from retrieval.lexical_analyzer import code_tokens, cjk_tokens, normalize
-from retrieval.metadata_filters import page_matches_filters
 Scope = Literal["active", "raw", "archive"]
 SCOPES: tuple[Scope, ...] = ("active", "raw", "archive")
 INDEX_SCHEMA_VERSION = 3
@@ -341,20 +341,48 @@ def tree_meta_fingerprint(root: Path, scope: Scope, check: Callable[[], None] | 
 
 
 def install_page_filter(
-    conn: sqlite3.Connection, scope: Scope, *, project: str | None, page_type: str | None,
-    tags: tuple[str, ...], path_prefix: str | None,
-) -> str:
-    if not (project or page_type or tags or path_prefix):
-        return ""
+    conn: sqlite3.Connection, scope: Scope, *, project: str | None = None, page_type: str | None = None,
+    status: str | None = None, tier: str | None = None, tags: tuple[str, ...] = (),
+    path_prefix: str | None = None,
+) -> tuple[str, tuple[Any, ...]]:
+    clauses: list[str] = []
+    params: list[Any] = []
+    if project:
+        if project.isascii():
+            clauses.append("(p.project='' OR lower(p.project)=?)")
+        else:
+            conn.create_function(
+                "casefold_project", 1, lambda value: str(value or "").casefold(), deterministic=True,
+            )
+            clauses.append("(p.project='' OR casefold_project(p.project)=?)")
+        params.append(project.casefold())
+    if page_type:
+        clauses.append("(p.page_type=? OR p.page_type='')" if page_type == scope else "p.page_type=?")
+        params.append(page_type)
+    if status:
+        clauses.append("p.status=?")
+        params.append(status)
+    if tier:
+        clauses.append("p.tier=?")
+        params.append(tier)
+    if path_prefix:
+        prefix = str(path_prefix).replace("\\", "/").strip(" /").rstrip("/")
+        if prefix:
+            clauses.append("(p.page_path=? OR (p.page_path>=? AND p.page_path<?))")
+            params.extend((prefix, f"{prefix}/", f"{prefix}0"))
+    if tags:
+        requested = frozenset(tags)
 
-    def matches(path: str, row_project: str, row_type: str, row_tags: str) -> bool:
-        return page_matches_filters(
-            {"project": row_project, "type": row_type, "tags": json.loads(row_tags) if tags else []}, scope,
-            project=project, page_type=page_type, tags=tags, path_prefix=path_prefix, page_path=path,
-        )
+        def matches(row_tags: str) -> int:
+            try:
+                raw_tags = json.loads(row_tags)
+            except (TypeError, ValueError):
+                return 0
+            return int(isinstance(raw_tags, list) and requested <= {str(tag) for tag in raw_tags})
 
-    conn.create_function("matches_page", 4, matches, deterministic=True)
-    return "AND matches_page(p.page_path,p.project,p.page_type,p.tags_json)"
+        conn.create_function("matches_page", 1, matches, deterministic=True)
+        clauses.append("matches_page(p.tags_json)")
+    return ("AND " + " AND ".join(clauses) if clauses else "", tuple(params))
 
 
 class IndexStore:
@@ -365,6 +393,7 @@ class IndexStore:
         self._snapshot_connections: dict[tuple[int, Scope], tuple[sqlite3.Connection, int]] = {}
         self._schema_cache: set[tuple[str, int, int]] = set()
         self._projection_cache: dict[Scope, tuple[tuple[str, int, int], dict[str, Any]]] = {}
+        self._freshness_cache: dict[tuple[Scope, str, int, int, str, str], tuple[str, float]] = {}
         self._finalizer = weakref.finalize(self, _close_snapshot_connections, self._snapshot_connections,
                                            self._snapshot_lock)
 
@@ -416,7 +445,7 @@ class IndexStore:
                 del self._snapshot_connections[key]
                 current = None
             reused = current is not None
-            conn = current[0] if reused else open_snapshot()
+            conn = current[0] if current is not None else open_snapshot()
         persistent = reused
         try:
             conn.execute("BEGIN")
@@ -439,6 +468,9 @@ class IndexStore:
                 with self._snapshot_lock:
                     self._schema_cache = {item for item in self._schema_cache if item[0] != db_path}
                     self._projection_cache.pop(scope, None)
+                    self._freshness_cache = {
+                        item: value for item, value in self._freshness_cache.items() if item[0] != scope
+                    }
             version = conn.execute("PRAGMA user_version").fetchone()[0]
             data_version = int(conn.execute("PRAGMA data_version").fetchone()[0])
             schema_key = (db_path, inode, data_version)
@@ -472,6 +504,7 @@ class IndexStore:
             self._snapshot_connections.clear()
             self._schema_cache.clear()
             self._projection_cache.clear()
+            self._freshness_cache.clear()
 
     def _discard_snapshot(self, scope: Scope) -> None:
         with self._snapshot_lock:
@@ -481,6 +514,7 @@ class IndexStore:
                     del self._snapshot_connections[key]
             self._schema_cache.clear()
             self._projection_cache.pop(scope, None)
+            self._freshness_cache = {key: value for key, value in self._freshness_cache.items() if key[0] != scope}
 
     def projection(self, scope: Scope, conn: sqlite3.Connection) -> dict[str, Any]:
         path = self.path(scope)
@@ -551,8 +585,8 @@ class IndexStore:
         page_size: int = 50, include_status: bool = False,
     ) -> dict[str, Any]:
         with self.snapshot(scope) as conn:
-            filters = install_page_filter(conn, scope, project=project, page_type=page_type,
-                                          tags=tags, path_prefix=path_prefix)
+            filters, filter_params = install_page_filter(
+                conn, scope, project=project, page_type=page_type, tags=tags, path_prefix=path_prefix)
             bundle = ",p.archive_id" if scope == "archive" else ""
             rows = conn.execute(
                 f"""SELECT p.page_path AS path,p.page_id,p.title,p.page_type AS type,p.project,
@@ -560,7 +594,7 @@ class IndexStore:
                            p.description,p.tier,p.updated_at AS updated,p.status{bundle}
                       FROM pages p WHERE 1 {filters}
                       ORDER BY p.page_path{bundle} LIMIT ? OFFSET ?""",
-                (page_size + 1, offset),
+                (*filter_params, page_size + 1, offset),
             ).fetchall()
             items = []
             for row in rows[:page_size]:
@@ -610,16 +644,46 @@ class IndexStore:
 
     def freshness_fingerprint(
         self, scope: Scope, conn: sqlite3.Connection, check: Callable[[], None], *, metadata_only: bool = False,
+        freshness_mode: Literal["content_hash", "metadata_fast", "data_version"] | None = None,
     ) -> tuple[bool, str]:
+        mode = freshness_mode or ("metadata_fast" if metadata_only else "content_hash")
+        metadata_only = metadata_only or mode in {"metadata_fast", "data_version"}
         key = "meta_fingerprint" if metadata_only else "fingerprint"
         stored = conn.execute("SELECT val FROM meta_state WHERE key=?", (key,)).fetchone()
         if scope == "archive":
             docs, rows = self._inputs(scope, check)
             current = fingerprint(docs, rows)
-        elif metadata_only:
-            current = tree_meta_fingerprint(self.root, scope, check)
         else:
-            current = tree_fingerprint(self.root, scope, check)
+            db_path = os.fspath(io_path(self.path(scope)))
+            inode = io_path(self.path(scope)).stat().st_ino
+            data_version = int(conn.execute("PRAGMA data_version").fetchone()[0])
+            now = monotonic()
+            cacheable = mode == "data_version" or mode == "metadata_fast"
+            epoch = conn.execute("SELECT val FROM meta_state WHERE key='write_epoch'").fetchone() if cacheable else None
+            persistent_state = stored is not None and epoch is not None
+            cache_key = (
+                scope, db_path, inode, data_version,
+                str(stored[0]) if stored is not None else "",
+                str(epoch[0]) if epoch is not None else "",
+            )
+            with self._snapshot_lock:
+                cached = self._freshness_cache.get(cache_key) if cacheable and persistent_state else None
+                if cached is not None and (mode == "data_version" or now - cached[1] < 5.0):
+                    return True, cached[0]
+                if cacheable:
+                    self._freshness_cache = {
+                        key: value for key, value in self._freshness_cache.items()
+                        if key[:2] != cache_key[:2]
+                    }
+            current = (tree_meta_fingerprint(self.root, scope, check) if metadata_only
+                       else tree_fingerprint(self.root, scope, check))
+            fresh = stored is not None and stored[0] == current
+            fingerprint_value = current
+            if fresh and cacheable and stored is not None and epoch is not None:
+                fingerprint_value = f"{current}:{epoch[0]}"
+                with self._snapshot_lock:
+                    self._freshness_cache[cache_key] = (fingerprint_value, now)
+            return fresh, fingerprint_value
         return stored is not None and stored[0] == current, current
 
     def publish(

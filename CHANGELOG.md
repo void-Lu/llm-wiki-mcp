@@ -1,5 +1,14 @@
 # 变更记录
 
+## 2026-12-09 — v2.2.1：热态检索、MCP 输出兼容与 SQL 过滤修复
+
+- 热态检索按 SQLite `data_version` 复用文件鲜度校验；修复空 MCP 响应、compact/json 输出契约，并将页过滤下推 SQLite SQL。
+- 修复 `mypy src` 类型检查并同步包、五宿主插件版本；插件日常使用推荐 `core` profile。
+
+## 2026-12-08 — v2.2.0：检索与布局优化
+
+- 改进 CJK 召回与 SQLite 热路径，集中实体布局校验，并更新五宿主插件与 lint 修复计划。
+
 ## 2026-12-08 — v2.1.0：零向量检索与多查询召回
 
 - 完全移除模型依赖、向量 CLI 和向量配置。升级前从 `config.yaml` 删除 `retrieval.embedding` 与 `retrieval.ranking.rrf_weights.vector`；遗留字段会被拒绝，索引统一为 `PRAGMA user_version=3`，索引更新会从 Markdown 重建已知旧版或不完整投影。

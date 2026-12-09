@@ -51,6 +51,8 @@ uvx --python ">=3.11" --with-requirements $req --from $wheel llm-wiki-mcp config
 
 ## 安装入口
 
+日常使用推荐 `core` profile；宿主启动环境可设置 `LLM_WIKI_PROFILE=core`。需要维护工具时使用 `full`。
+
 | 入口 | 状态 | 安装或载入 | 启用和检查 |
 | --- | --- | --- | --- |
 | Codex 桌面 / CLI | 支持 | 从输出根目录注册本地市场：`codex plugin marketplace add "$wikiPluginBundle"` 与 `codex plugin add llm-wiki@llm-wiki-local`。重新打开桌面端后进入本地市场。 | `codex mcp get llm-wiki --json` 应显示安装缓存内的 `cwd` 和相对的 `./server/...` 参数。在桌面端或 `/hooks` 中审核并信任 hook 后重开新会话。Codex 包用 `.codex-plugin/plugin.json` 的顶层 `hooks` 字段。[原生 MCP 路径解析](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/codex-mcp/src/plugin_config.rs#L323-L331) |
