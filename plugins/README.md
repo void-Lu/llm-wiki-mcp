@@ -21,15 +21,13 @@ and `shared-spec-vault` skill.
 
 ## Zero-config vault & optional setup
 
-- **Fresh machine (no manual `init` required)**: when the MCP server starts with
-  neither `config.yaml` (`default_vault`) nor `LLM_WIKI_VAULT_ROOT`, it
-  automatically creates `%USERPROFILE%\Documents\llm-wiki-vault` (or
-  `~/Documents/llm-wiki-vault` on macOS/Linux), registers it in user
-  `config.yaml`, and on Windows persists the User environment variable
-  `LLM_WIKI_VAULT_ROOT`.
-- **Existing vault respected**: if you already configured `default_vault` in
-  `config.yaml` or set `LLM_WIKI_VAULT_ROOT`, the server uses your existing
-  configuration without creating the default directory.
+The `core` profile is recommended for daily use. Set `LLM_WIKI_PROFILE=core` in the host environment; use `full` when maintenance tools are needed.
+
+- **Fresh machine (no manual `init` required)**: when no default Vault is
+  configured, the MCP server uses `%USERPROFILE%\Documents\llm-wiki-vault` (or
+  `~/Documents/llm-wiki-vault` on macOS/Linux).
+- **Existing vault respected**: if `config.yaml` has a `default_vault`, the
+  server uses that configured Vault.
 - **Runtime state stays inside your vault**: SQLite state, search indexes,
   caches, and archives are stored inside `<vault>/.llm-wiki/` and
   `<vault>/archives/`, never inside the plugin directory.
@@ -43,7 +41,7 @@ uvx --python ">=3.11" --with-requirements "<plugin-dir>/server/constraints.txt" 
     --from "<plugin-dir>/server/{{WHEEL_NAME}}" `
     llm-wiki-mcp init
 
-# Rename the local vault folder, config.yaml entry, and LLM_WIKI_VAULT_ROOT
+# Rename the local vault folder and config.yaml entry
 uvx --python ">=3.11" --with-requirements "<plugin-dir>/server/constraints.txt" `
     --from "<plugin-dir>/server/{{WHEEL_NAME}}" `
     llm-wiki-mcp config rename-vault --to my-wiki
@@ -61,9 +59,10 @@ Do **not** add a duplicate `llm-wiki` entry in `cc-switch`'s MCP panel.
 ## Verify
 
 1. Open a new session in your host after installing or upgrading this plugin.
-2. Call `wiki_status` and confirm the expected logical vault is reported.
-3. Ask a question covered by your wiki to confirm `wiki_query` runs, or invoke
-   `shared-spec-vault` explicitly when maintaining shared specs.
+2. Confirm the MCP tools are exactly `wiki_recall`, `wiki_get`, `wiki_upsert`,
+   `wiki_list`, and `wiki_spec`; call `wiki_list(include_status=true)` for status.
+3. Ask a question covered by your wiki to confirm `wiki_recall(query=...)` runs,
+   or invoke `shared-spec-vault` explicitly when maintaining shared specs.
 
 ## Upgrade & uninstall
 

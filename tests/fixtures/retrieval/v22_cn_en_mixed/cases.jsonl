@@ -1,0 +1,5 @@
+{"schema_version":1,"id":"spoken-chinese-pairing","query":"那个 Orchid 便携传感器上周换了路由器以后一直连不上 WiFi，应该先检查哪个配网步骤？","relevant":[{"path":"wiki/global/orchid-pairing.md","grade":3}],"answerable":true,"language":"mixed","tags":["long-spoken-cjk"]}
+{"schema_version":1,"id":"technical-acronym","query":"MQTT QoS 1 broker default port","relevant":[{"path":"wiki/global/mqtt-qos.md","grade":3}],"answerable":true,"language":"en","tags":["acronym"]}
+{"schema_version":1,"id":"superseded-usb-version","query":"USB relay current frame checksum version","relevant":[{"path":"wiki/global/usb-protocol-current.md","grade":3}],"answerable":true,"language":"en","tags":["replacement"]}
+{"schema_version":1,"id":"rotor-conflict-pair","query":["Orchid rotor direction 1200 rpm test","兰花转子在相同负载下的方向测试结论"],"relevant":[{"path":"wiki/global/rotor-clockwise.md","grade":3},{"path":"wiki/global/rotor-counterclockwise.md","grade":2}],"answerable":true,"language":"mixed","tags":["contradicts-paired"]}
+{"schema_version":1,"id":"cjk-stopword-hard-negative","query":"这方面是否存在没有记录过的设置呢？","relevant":[],"answerable":false,"language":"zh","tags":["negative","cjk-hard-negative"]}

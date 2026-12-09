@@ -1,11 +1,11 @@
-name: bench-ci
+name: eval-ci
 
 on:
   push:
   pull_request:
 
 jobs:
-  bench:
+  eval:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -14,15 +14,20 @@ jobs:
           enable-cache: true
       - name: Sync dev deps
         run: uv sync --extra dev
-      - name: CLI bench smoke
-        run: uv run pytest tests/app/test_cli.py -k bench -q
-      - name: Fixed bench suite (ci profile)
+      - name: CLI and five-tool smoke
+        run: uv run pytest tests/app/test_cli.py tests/app/test_v2_boundary.py -q
+      - name: Build isolated fixture index and run v2 evaluation
         run: |
-          mkdir -p reports/bench/ci
-          uv run llm-wiki-mcp bench --profile ci --output-dir reports/bench/ci
-      - name: Upload bench summary
+          mkdir -p reports/eval/ci
+          cp -R tests/fixtures/retrieval/graph_v1/vault "$RUNNER_TEMP/vault"
+          uv run llm-wiki-mcp index build --root "$RUNNER_TEMP/vault" --scope all
+          uv run llm-wiki-mcp eval --root "$RUNNER_TEMP/vault" \
+            --dataset tests/fixtures/retrieval/graph_v1/cases.jsonl \
+            --manifest tests/fixtures/retrieval/graph_v1/cases.manifest.json \
+            --output-dir reports/eval/ci --repeats 2
+      - name: Upload evaluation report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: bench-summary-ci
-          path: reports/bench/ci
+          name: eval-report-ci
+          path: reports/eval/ci

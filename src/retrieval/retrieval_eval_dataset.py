@@ -65,7 +65,7 @@ class Relevance:
 @dataclass(frozen=True)
 class RetrievalEvalCase:
     id: str
-    query: str
+    query: str | tuple[str, ...]
     relevant: tuple[Relevance, ...]
     filters: dict[str, Any]
     answerable: bool
@@ -170,7 +170,17 @@ def parse_evaluation_case(raw: object, line_number: int) -> RetrievalEvalCase:
     data = _mapping(raw, "case_invalid", f"line {line_number} must be a JSON object")
     _require_schema_version(data, f"case at line {line_number}")
     case_id = _nonempty_string(data.get("id"), "case_invalid", f"line {line_number}: id must be a string")
-    query = _nonempty_string(data.get("query"), "case_invalid", f"case {case_id}: query must be a string")
+    query_raw = data.get("query")
+    if isinstance(query_raw, str):
+        query: str | tuple[str, ...] = _nonempty_string(
+            query_raw, "case_invalid", f"case {case_id}: query must be a string or 1–3 strings",
+        )
+    elif isinstance(query_raw, list) and 1 <= len(query_raw) <= 3 and all(
+        isinstance(item, str) and item.strip() for item in query_raw
+    ):
+        query = tuple(item.strip() for item in query_raw)
+    else:
+        raise RetrievalEvalError("case_invalid", f"case {case_id}: query must be a string or 1–3 strings")
     answerable = data.get("answerable")
     if type(answerable) is not bool:
         raise RetrievalEvalError("case_invalid", f"case {case_id}: answerable must be boolean")

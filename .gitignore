@@ -38,6 +38,14 @@ src/__pycache__
 src/llm_wiki_mcp.egg-info
 tests/__pycache__
 tests/fixtures
+!tests/fixtures/
+tests/fixtures/*
+!tests/fixtures/retrieval/
+tests/fixtures/retrieval/*
+!tests/fixtures/retrieval/v21_zero_vector/
+!tests/fixtures/retrieval/v21_zero_vector/**
+!tests/fixtures/retrieval/v22_cn_en_mixed/
+!tests/fixtures/retrieval/v22_cn_en_mixed/**
 build
 .tmp
 docs/plan/

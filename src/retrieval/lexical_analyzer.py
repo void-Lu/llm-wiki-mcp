@@ -5,6 +5,13 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
+from importlib import import_module
+from typing import Any
+
+try:
+    _jieba: Any | None = import_module("jieba")
+except ImportError:
+    _jieba = None
 
 _LATIN_OR_CODE = re.compile(r"[a-z0-9_]+")
 _CJK_RUN = re.compile(r"[一-鿿]+")
@@ -33,7 +40,22 @@ _NAMESPACE_WILDCARD = re.compile(
     re.I,
 )
 _MULTIWORD_RUN = re.compile(r"[a-z0-9_]+(?:\s+[a-z0-9_]+)+", re.I)
-_STOPWORDS = frozenset({"a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "in", "is", "of", "on", "or", "the", "to", "with"})
+_STOPWORDS = frozenset({
+    "a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "does", "for", "from",
+    "how", "in", "is", "of", "on", "or", "should", "the", "to", "what", "when", "where",
+    "which", "who", "why", "with",
+})
+_CJK_STOPWORDS = frozenset({
+    "为什么", "怎么", "什么", "哪些", "如何", "总是", "一下", "需要", "注意", "以及", "是否", "可以",
+    "存在", "没有", "关于", "的", "了", "是", "在", "和", "与", "中", "对", "于", "吗", "呢", "有",
+    "这", "那", "为", "什", "么",
+})
+_CJK_STOPWORD_PHRASES = re.compile("|".join(re.escape(word) for word in sorted(
+    (word for word in _CJK_STOPWORDS if len(word) > 1), key=len, reverse=True,
+)))
+_CJK_STOPWORD_SINGLE = re.compile(
+    r"(?<![\u4e00-\u9fff])[" + "".join(word for word in _CJK_STOPWORDS if len(word) == 1) + r"](?![\u4e00-\u9fff])"
+)
 _RAW_PREFIX_MIN_LENGTH = 3
 
 
@@ -227,12 +249,12 @@ def extract_qualified_identifiers(text: str) -> list[QualifiedIdentifier]:
     stripped = text.strip()
     if not re.search(r"[A-Za-z0-9]/[A-Za-z0-9]|[A-Za-z0-9][-_][A-Za-z0-9]", text) and _COMPACT_QUALIFIED_IDENTIFIER.fullmatch(stripped):
         try:
-            identifier = parse_qualified_identifier(stripped)
+            compact_identifier = parse_qualified_identifier(stripped)
         except ValueError:
-            identifier = None
-        if identifier is not None and identifier.canonical_id not in seen:
-            seen.add(identifier.canonical_id)
-            values.append(identifier)
+            compact_identifier = None
+        if compact_identifier is not None and compact_identifier.canonical_id not in seen:
+            seen.add(compact_identifier.canonical_id)
+            values.append(compact_identifier)
     return values
 
 
@@ -271,22 +293,42 @@ def edit_distance(left: str, right: str) -> int:
     return previous[-1]
 
 
+def code_tokens(text: str) -> list[str]:
+    """Return identifiers and their stable code-name components."""
+    lowered = _NAMESPACE_WILDCARD.sub(" ", text)
+    values: list[str] = []
+    for identifier in re.findall(r"[A-Za-z0-9]+(?:[_./-][A-Za-z0-9]+)*", lowered):
+        values.append(identifier.casefold())
+        parts = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", " ", identifier)
+        values.extend(part.casefold() for part in re.split(r"[_./-]+|\s+", parts) if part)
+    return list(dict.fromkeys(value for value in values if value not in _STOPWORDS))
+
+
+def cjk_tokens(text: str) -> list[str]:
+    """Use optional jieba terms plus deterministic CJK bigrams."""
+    values: list[str] = []
+    if _jieba is not None:
+        values.extend(
+            token.casefold()
+            for token in _jieba.cut_for_search(text)
+            if isinstance(token, str) and _CJK_RUN.fullmatch(token)
+        )
+    for run in _CJK_RUN.findall(text.casefold()):
+        values.extend([run] if len(run) == 1 else [run[index : index + 2] for index in range(len(run) - 1)])
+    return list(dict.fromkeys(values))
+
+
 def tokens(text: str) -> list[str]:
-    """Return stable English/code tokens and CJK unigrams/bigrams.
+    """Return stable code and CJK tokens for SQLite's portable FTS index."""
+    return list(dict.fromkeys((*code_tokens(text), *cjk_tokens(text))))
 
-    SQLite's default tokenizer does not provide a portable Chinese analyser.
-    Pre-tokenising keeps FTS behaviour stable across all supported platforms.
-    """
 
-    # Namespace wildcards are a discovery directive, not a namespace FTS
-    # term.  Removing the whole expression prevents ``N/*`` from becoming a
-    # broad query for the ordinary token ``n``.
-    lowered = _NAMESPACE_WILDCARD.sub(" ", text.casefold())
-    latin = [value for value in _LATIN_OR_CODE.findall(lowered) if value not in _STOPWORDS]
-    cjk: list[str] = []
-    for run in _CJK_RUN.findall(lowered):
-        cjk.append(run) if len(run) == 1 else cjk.extend(run[index : index + 2] for index in range(len(run) - 1))
-    return latin + cjk
+def content_tokens(text: str) -> list[str]:
+    """Return tokens used for coverage, excluding common CN/EN query words."""
+    content = _CJK_STOPWORD_PHRASES.sub(" ", text.casefold())
+    content = _CJK_STOPWORD_SINGLE.sub(" ", content)
+    content = re.sub(r"\b(?:" + "|".join(sorted(_STOPWORDS, key=len, reverse=True)) + r")\b", " ", content)
+    return tokens(content) or tokens(text)
 
 
 def normalize(text: str | Iterable[str]) -> str:

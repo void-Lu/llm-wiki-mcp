@@ -5,7 +5,7 @@ backend-path = ["."]
 
 [project]
 name = "llm-wiki-mcp"
-version = "1.2.1"
+version = "2.2.1"
 description = "Local MCP server for Obsidian LLM Wiki maintenance"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -33,11 +33,6 @@ dev = [
     "pytest-xdist>=3.6.0",
     "ruff>=0.8.0",
 ]
-vector = [
-    "sentence-transformers>=3.0.0,<6",
-]
-
-
 [project.scripts]
 llm-wiki-mcp = "app.cli:main"
 llm-wiki-mcp-server = "app.server:main"
@@ -50,9 +45,15 @@ build_py = "build_backend.BuildPy"
 sdist = "build_backend.Sdist"
 
 [tool.pytest.ini_options]
+addopts = ["--dist=loadfile", "-m", "not benchmark and not packaging"] # Plugin tests share writable sdist build paths; skip opt-in benchmarks and wheel packaging tests by default.
 pythonpath = ["src", "."]
 testpaths = ["tests"]
-markers = ["slow: subprocess, wheel build, or heavy integration tests"]
+markers = [
+    "slow: subprocess, wheel build, or heavy integration tests",
+    "packaging: wheel build and bundled uvx/plugin smoke tests; excluded by default (run with -m packaging -n auto)",
+    "benchmark: opt-in large-scale performance benchmarks; excluded by default (run with -m benchmark -n 0)",
+]
+filterwarnings = ["error::DeprecationWarning:^(app|archive|common|engine|eval|retrieval|runtime|wiki)(\\.|$)"]
 
 [tool.ruff]
 target-version = "py311"

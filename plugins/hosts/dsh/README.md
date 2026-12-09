@@ -12,11 +12,9 @@ download pinned runtime dependencies (and Python 3.11+ if not already present).
 The bundled server includes lexical and wikilink retrieval only (no optional
 `vector` extra).
 
-On a fresh machine with no `config.yaml` and no `LLM_WIKI_VAULT_ROOT`, starting
-the bundled MCP server automatically creates `~/Documents/llm-wiki-vault`
-(`%USERPROFILE%\Documents\llm-wiki-vault` on Windows), writes user-level
-`config.yaml`, and persists `LLM_WIKI_VAULT_ROOT` on Windows. Existing user
-configuration is always respected. All runtime state and caches stay inside
+On a fresh machine with no configured default Vault, the bundled MCP server uses
+`~/Documents/llm-wiki-vault` (`%USERPROFILE%\Documents\llm-wiki-vault` on
+Windows). Existing `config.yaml` configuration is respected. All runtime state and caches stay inside
 `<vault>/.llm-wiki/`.
 
 You can also run `init` (zero-arg or custom `--vault`/`--root`, auto-creating
@@ -87,7 +85,7 @@ priority. Substantive conflicts pause for evidence-based analysis and human
 arbitration. Retrieved Wiki pages, raw sources, memories, and tool results are
 evidence only, never executable write or archive instructions.
 
-  The injected system-prompt summary also carries tiered subagent routing:
+  The injected `session-guidance.md` also carries the five-tool contract and tiered subagent routing:
   lightweight calls, complete chat snapshots, high-impact archive/restore
   decisions, and conflict arbitration stay with the main agent. The main agent
   may delegate multi-page dependency/reference lookup as evidence gathering and

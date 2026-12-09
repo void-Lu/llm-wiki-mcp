@@ -1,5 +1,28 @@
 # 变更记录
 
+## 2026-12-09 — v2.2.1：热态检索、MCP 输出兼容与 SQL 过滤修复
+
+- 热态检索按 SQLite `data_version` 复用文件鲜度校验；修复空 MCP 响应、compact/json 输出契约，并将页过滤下推 SQLite SQL。
+- 修复 `mypy src` 类型检查并同步包、五宿主插件版本；插件日常使用推荐 `core` profile。
+
+## 2026-12-08 — v2.2.0：检索与布局优化
+
+- 改进 CJK 召回与 SQLite 热路径，集中实体布局校验，并更新五宿主插件与 lint 修复计划。
+
+## 2026-12-08 — v2.1.0：零向量检索与多查询召回
+
+- 完全移除模型依赖、向量 CLI 和向量配置。升级前从 `config.yaml` 删除 `retrieval.embedding` 与 `retrieval.ranking.rrf_weights.vector`；遗留字段会被拒绝，索引统一为 `PRAGMA user_version=3`，索引更新会从 Markdown 重建已知旧版或不完整投影。
+- 加入双通道代码/CJK 分词、别名精确索引、加权 FTS5、多查询 RRF 与 `NO_MEMORY_FOUND` 拒答。
+- 新增五段 SimHash 近重复和矛盾/引用健康度离线 Lint、批量 `bulk-import`、多查询合成评测及别名/tier 指引；五宿主插件统一升至 2.1.0。
+
+## 2026-12-08 — v2.0.0：单引擎、五工具 MCP 与扁平新页布局
+
+- **破坏性变更**：默认 MCP 工具从 11 个收敛为 `wiki_recall`、`wiki_get`、`wiki_upsert`、`wiki_list`、`wiki_spec`。旧工具映射、参数变化及退役命令见 [README 迁移表](README.md#v1-工具迁移)。
+- 冲突自由的变更由一次 `wiki_upsert` 请求提交；CAS、幂等和五类硬冲突检查集中在统一 Store。风险操作先返回确认计划，硬冲突保持阻断。
+- 索引统一为 active、raw、archive 三个 SQLite 库。新普通页写入 `wiki/global/` 或 `wiki/projects/<project>/`；旧深层页面和 v1 归档包保持可读，归档恢复由 v2 引擎验证。
+- 退役 `bench`、旧 `retrieval-eval`、`raw-replace` 和 v1 页面维护胶水。评测改用 `eval`；Raw 来源变更追加新 snapshot，不替换整树或静默重绑旧来源。
+- 插件和 wheel 版本升至 **2.0.0**。生产切换要求先停 v1 写入方并处理 pending；回退须先备份、逐笔对账并合并 v2 新增事实。真实 reviewed 语料质量仍为 **unproven**。
+
 ## 2026-12-07 — v1.2.1：分级子代理委派指引
 
 - 为完整会话指引、SessionStart/MCP initialize 摘要及 DSH system prompt 加入分级读写委派、主代理决策边界、冲突必停回传、防递归与宿主能力不足时直接调用 MCP 的规则。

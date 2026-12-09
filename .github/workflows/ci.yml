@@ -18,5 +18,25 @@ jobs:
           python-version: "3.12"
       - run: uv sync --extra dev --locked
       - run: uv run ruff check src tests
+      - run: uv run --with mypy --with types-PyYAML python -m mypy src
       - run: uv run python .trellis/scripts/spec_lint.py --delivery
       - run: uv run pytest -n auto
+      - run: uv run pytest -m packaging -n auto
+
+  windows-long-paths:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: uv sync --extra dev --locked
+      - name: Exercise archive and retrieval with long pytest temp path
+        shell: pwsh
+        run: |
+          $leaf = '.pytest-long-' + [guid]::NewGuid().ToString('N')
+          $length = [Math]::Max(20, 145 - $env:GITHUB_WORKSPACE.Length - $leaf.Length - 1)
+          $base = Join-Path $env:GITHUB_WORKSPACE ($leaf + ('p' * $length))
+          if ($base.Length -lt 140) { throw "basetemp is too short: $($base.Length)" }
+          uv run pytest tests/engine/test_core.py::test_long_vault_path_file_primitives_and_archive_round_trip --basetemp $base

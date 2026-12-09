@@ -1,7 +1,6 @@
 from __future__ import annotations
 
-import hashlib
-import os
+import ntpath
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -10,53 +9,25 @@ from typing import Any, Literal, Mapping
 
 import yaml
 
-from runtime.platform_paths import (
-    default_vault_root,
-    global_config_path,
-    persist_user_env_var,
-    read_user_env_var,
-)
-
-VAULT_ROOT_ENV = "LLM_WIKI_VAULT_ROOT"
+from common.entity_layout import DEFAULT_ENTITY_CATEGORIES, is_entity_category_slug
+from common.vault_names import safe_logical_vault_name, vault_path_error_message
+from runtime.platform_paths import global_config_path
 CONFIG_SCHEMA_VERSION = 1
 QUALITY_GATE_MODES = ("off", "shadow", "enforce")
 DEFAULT_QUALITY_POLICY_VERSION = "query-quality-policy-v0"
 
-# The runtime decoder and the deprecated vector_config compatibility decoder
-# consume this table. Changing it changes both parsing chains together and
-# removes the manual synchronization obligation recorded in 42d73437.
-VECTOR_SETTING_BOUNDS: dict[str, tuple[int | float, int | float, int | float]] = {
-    "batch_size": (16, 1, 256),
-    "max_sequence_length": (256, 64, 8192),
-    "candidate_limit": (50, 1, 500),
-    "rrf_k": (60, 1, 10_000),
-    "min_vector_score": (0.5, -1.0, 1.0),
-}
-
-
 class RuntimeConfigError(RuntimeError):
-    def __init__(self, message: str, *, code: str = "missing_vault_root", config_path: Path | None = None):
+    def __init__(
+        self, message: str, *, code: str = "missing_vault_root", config_path: Path | None = None,
+        logical_vault: str | None = None,
+    ):
         super().__init__(message)
         self.code = code
         self.config_path = config_path
+        self.logical_vault = logical_vault
 
 
-@dataclass(frozen=True)
-class EmbeddingSettings:
-    enabled: bool = False
-    provider: str = "local_bge_m3"
-    model_path: Path | None = None
-    index_path: Path | None = None
-    device: str = "cpu"
-    batch_size: int = 16
-    max_sequence_length: int = 256
-    candidate_limit: int = 50
-    rrf_k: int = 60
-    min_vector_score: float = 0.5
-
-
-RRF_WEIGHTS_ENV = "LLM_WIKI_RRF_WEIGHTS"
-RRF_WEIGHT_SOURCES = ("fts", "title", "vector")
+RRF_WEIGHT_SOURCES = ("fts", "title")
 RRF_WEIGHT_BOUNDS = (0.0, 10.0)
 
 
@@ -69,7 +40,6 @@ class RrfWeights:
 
     fts: float = 1.0
     title: float = 1.0
-    vector: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -106,8 +76,10 @@ class QualityGateSettings:
 @dataclass(frozen=True)
 class RetrievalSettings:
     lexical_enabled: bool = True
+    graph_expansion: bool = True
+    freshness_mode: Literal["content_hash", "metadata_fast", "data_version"] = "content_hash"
+    freshness_mode_explicit: bool = False
     query_version: Literal["v2"] = "v2"
-    embedding: EmbeddingSettings = EmbeddingSettings()
     context: ContextSettings = ContextSettings()
     execution: QueryExecutionSettings = QueryExecutionSettings()
     ranking: RankingSettings = RankingSettings()
@@ -136,6 +108,11 @@ class ArchiveSettings:
 
 
 @dataclass(frozen=True)
+class LayoutSettings:
+    entity_categories: tuple[str, ...] = DEFAULT_ENTITY_CATEGORIES
+
+
+@dataclass(frozen=True)
 class VaultSettings:
     name: str
     root: Path
@@ -144,6 +121,7 @@ class VaultSettings:
     telemetry: TelemetrySettings = TelemetrySettings()
     archive: ArchiveSettings = ArchiveSettings()
     quality_gate: QualityGateSettings = QualityGateSettings()
+    layout: LayoutSettings = LayoutSettings()
 
 
 @dataclass(frozen=True)
@@ -159,22 +137,7 @@ class ResolvedVault:
     name: str
     root: Path
     settings: VaultSettings
-    resolution_source: Literal["config", "default", "env", "legacy"]
-
-
-@dataclass(frozen=True)
-class RuntimeConfig:
-    vault_root: Path
-    vault_name: str
-    vault_storage_id: str
-    resolution_source: str
-    global_config_path: Path
-    sources_config_path: Path
-
-
-def _slug(value: str) -> str:
-    slug = re.sub(r"[^A-Za-z0-9]+", "-", value.strip().lower())
-    return re.sub(r"-+", "-", slug).strip("-") or "vault"
+    resolution_source: Literal["config", "default"]
 
 
 def _resolved_path(value: str | Path) -> Path:
@@ -186,18 +149,6 @@ def _resolve_required_absolute_path(value: str | Path, *, description: str) -> P
     if not path.is_absolute():
         raise RuntimeConfigError(f"{description} must be an absolute path; got {value}.", code="invalid_path")
     return path.resolve()
-
-
-def _normalize_storage_hash_path(path_text: str, *, case_sensitive: bool | None = None) -> str:
-    if case_sensitive is None:
-        case_sensitive = os.name != "nt"
-    return path_text if case_sensitive else path_text.replace("/", "\\").casefold()
-
-
-def vault_storage_id(vault_root: str | Path) -> str:
-    root = _resolved_path(vault_root)
-    digest = hashlib.sha256(_normalize_storage_hash_path(str(root)).encode("utf-8")).hexdigest()[:10]
-    return f"{_slug(root.name)}-{digest}"
 
 
 def _mapping(value: object, name: str, path: Path) -> Mapping[str, Any]:
@@ -266,39 +217,6 @@ def _safe_version(value: object, default: str, name: str, path: Path) -> str:
     return value
 
 
-def _decode_embedding(value: object, path: Path) -> EmbeddingSettings:
-    raw = _mapping(value or {}, "embedding", path)
-    _unknown_keys(raw, {"enabled", "provider", "model_path", "device", "batch_size", "max_sequence_length", "candidate_limit", "rrf_k", "min_vector_score"}, "embedding", path)
-    provider = raw.get("provider", "local_bge_m3")
-    if provider != "local_bge_m3":
-        raise RuntimeConfigError("only local_bge_m3 embedding is supported", code="vector_provider_unsupported", config_path=path)
-    model_value = raw.get("model_path")
-    if model_value is not None and (not isinstance(model_value, str) or not model_value):
-        raise RuntimeConfigError("embedding.model_path must be a non-empty absolute path", code="invalid_config", config_path=path)
-    model_path = _resolve_required_absolute_path(model_value, description="embedding.model_path") if model_value else None
-    enabled = _bool(raw.get("enabled"), model_path is not None, "embedding.enabled", path)
-    if enabled and (model_path is None or not model_path.is_dir()):
-        raise RuntimeConfigError("configured local embedding model is missing", code="model_missing", config_path=path)
-    device = raw.get("device", "cpu")
-    if not isinstance(device, str) or not device:
-        raise RuntimeConfigError("embedding.device must be a non-empty string", code="invalid_config", config_path=path)
-    return EmbeddingSettings(
-        enabled=enabled,
-        provider=provider,
-        model_path=model_path,
-        device=device,
-        batch_size=_integer(raw.get("batch_size"), *VECTOR_SETTING_BOUNDS["batch_size"], "embedding.batch_size", path),
-        max_sequence_length=_integer(
-            raw.get("max_sequence_length"), *VECTOR_SETTING_BOUNDS["max_sequence_length"], "embedding.max_sequence_length", path
-        ),
-        candidate_limit=_integer(raw.get("candidate_limit"), *VECTOR_SETTING_BOUNDS["candidate_limit"], "embedding.candidate_limit", path),
-        rrf_k=_integer(raw.get("rrf_k"), *VECTOR_SETTING_BOUNDS["rrf_k"], "embedding.rrf_k", path),
-        min_vector_score=_number(
-            raw.get("min_vector_score"), *VECTOR_SETTING_BOUNDS["min_vector_score"], "embedding.min_vector_score", path
-        ),
-    )
-
-
 def _decode_ranking(value: object, path: Path) -> RankingSettings:
     raw = _mapping(value or {}, "retrieval.ranking", path)
     _unknown_keys(raw, {"rrf_weights"}, "retrieval.ranking", path)
@@ -315,79 +233,41 @@ def _decode_ranking(value: object, path: Path) -> RankingSettings:
     )
 
 
-def rrf_weights_with_env(base: RrfWeights, environ: Mapping[str, str] | None = None) -> RrfWeights:
-    """Apply the optional ``LLM_WIKI_RRF_WEIGHTS`` override to configured weights.
-
-    The value is a comma-separated list such as ``fts=1.2,vector=0.8``; sources
-    that are not named keep their configured weight.  An unset or blank value
-    returns ``base`` unchanged.
-    """
-
-    text = (os.environ if environ is None else environ).get(RRF_WEIGHTS_ENV, "").strip()
-    if not text:
-        return base
-    values = {source: getattr(base, source) for source in RRF_WEIGHT_SOURCES}
-    for part in text.split(","):
-        key, separator, number = part.partition("=")
-        key = key.strip()
-        try:
-            weight = float(number.strip())
-        except ValueError:
-            weight = -1.0
-        if not separator or key not in values or not RRF_WEIGHT_BOUNDS[0] <= weight <= RRF_WEIGHT_BOUNDS[1]:
-            raise RuntimeConfigError(
-                f"{RRF_WEIGHTS_ENV} must look like fts=1,title=1,vector=1 with weights between {RRF_WEIGHT_BOUNDS[0]} and {RRF_WEIGHT_BOUNDS[1]}",
-                code="invalid_config",
-            )
-        values[key] = weight
-    return RrfWeights(**values)
-
-
-def ranking_public_status(ranking: RankingSettings, environ: Mapping[str, str] | None = None) -> dict[str, object]:
+def ranking_public_status(ranking: RankingSettings) -> dict[str, object]:
     """Describe the effective RRF weights and where each one comes from.
 
-    Mirrors the query path (config weights overlaid by ``LLM_WIKI_RRF_WEIGHTS``).
-    An invalid environment value is reported instead of raised so that status
-    stays readable; queries reject it with ``invalid_config``.
+    Reports each effective weight and whether it was configured or defaulted.
     """
 
-    env = os.environ if environ is None else environ
-    raw_env = env.get(RRF_WEIGHTS_ENV, "").strip()
-    env_sources = {part.partition("=")[0].strip() for part in raw_env.split(",")} if raw_env else set()
-    status: dict[str, object] = {}
-    try:
-        weights = rrf_weights_with_env(ranking.rrf_weights, env)
-    except RuntimeConfigError:
-        weights = ranking.rrf_weights
-        env_sources = set()
-        status["env_error"] = "invalid_config"
     sources = {
-        source: "env" if source in env_sources else "config" if source in ranking.configured_sources else "default"
+        source: "config" if source in ranking.configured_sources else "default"
         for source in RRF_WEIGHT_SOURCES
     }
-    status = {
-        "rrf_weights": {source: getattr(weights, source) for source in RRF_WEIGHT_SOURCES},
+    return {
+        "rrf_weights": {source: getattr(ranking.rrf_weights, source) for source in RRF_WEIGHT_SOURCES},
         "rrf_weight_sources": sources,
-        **status,
     }
-    return status
 
 
 def _decode_vault(name: str, value: object, path: Path) -> VaultSettings:
     raw = _mapping(value, f"vaults.{name}", path)
-    _unknown_keys(raw, {"root", "retrieval", "privacy", "telemetry", "archive", "quality_gate"}, f"vaults.{name}", path)
+    _unknown_keys(raw, {"root", "retrieval", "privacy", "telemetry", "archive", "quality_gate", "layout"}, f"vaults.{name}", path)
     root = raw.get("root")
     if not isinstance(root, str) or not root:
         raise RuntimeConfigError(f"vaults.{name}.root is required", code="invalid_config", config_path=path)
     retrieval_raw = _mapping(raw.get("retrieval", {}), "retrieval", path)
-    _unknown_keys(retrieval_raw, {"lexical_enabled", "query_version", "embedding", "context", "execution", "ranking"}, "retrieval", path)
+    _unknown_keys(retrieval_raw, {"lexical_enabled", "graph_expansion", "freshness_mode", "query_version", "context", "execution", "ranking"}, "retrieval", path)
     query_version = retrieval_raw.get("query_version", "v2")
     if query_version != "v2":
         raise RuntimeConfigError("retrieval.query_version only supports v2", code="invalid_config", config_path=path)
     lexical_enabled = _bool(retrieval_raw.get("lexical_enabled"), True, "retrieval.lexical_enabled", path)
-    embedding = _decode_embedding(retrieval_raw.get("embedding", {}), path)
-    if not lexical_enabled and not embedding.enabled:
-        raise RuntimeConfigError("retrieval.lexical_enabled=false requires local embedding to be enabled", code="invalid_config", config_path=path)
+    graph_expansion = _bool(retrieval_raw.get("graph_expansion"), True, "retrieval.graph_expansion", path)
+    freshness_mode = retrieval_raw.get("freshness_mode", "content_hash")
+    if freshness_mode not in {"content_hash", "metadata_fast", "data_version"}:
+        raise RuntimeConfigError("retrieval.freshness_mode must be content_hash, metadata_fast, or data_version",
+                                 code="invalid_config", config_path=path)
+    if not lexical_enabled:
+        raise RuntimeConfigError("retrieval.lexical_enabled must remain true", code="invalid_config", config_path=path)
     context_raw = _mapping(retrieval_raw.get("context", {}), "retrieval.context", path)
     _unknown_keys(context_raw, {"response_mode", "hard_budget_tokens"}, "retrieval.context", path)
     response_mode = context_raw.get("response_mode", "context_pack")
@@ -429,13 +309,25 @@ def _decode_vault(name: str, value: object, path: Path) -> VaultSettings:
     store_query_body = _bool(telemetry_raw.get("store_query_body"), False, "telemetry.store_query_body", path)
     if store_query_body:
         raise RuntimeConfigError("telemetry.store_query_body must remain false", code="invalid_config", config_path=path)
+    layout_raw = _mapping(raw.get("layout", {}), "layout", path)
+    _unknown_keys(layout_raw, {"entity_categories"}, "layout", path)
+    categories_raw = layout_raw.get("entity_categories", DEFAULT_ENTITY_CATEGORIES)
+    if (not isinstance(categories_raw, (list, tuple)) or not categories_raw
+            or any(not is_entity_category_slug(item) for item in categories_raw)
+            or len(categories_raw) != len(set(categories_raw))):
+        raise RuntimeConfigError("layout.entity_categories must be unique safe slugs", code="invalid_config", config_path=path)
+    categories = tuple(categories_raw)
+    if "shared-specs" not in categories:
+        categories = ("shared-specs", *categories)
     return VaultSettings(
         name=name,
         root=_resolve_required_absolute_path(root, description=f"global config {path} value vaults.{name}.root"),
         retrieval=RetrievalSettings(
             lexical_enabled=lexical_enabled,
+            graph_expansion=graph_expansion,
+            freshness_mode=freshness_mode,
+            freshness_mode_explicit="freshness_mode" in retrieval_raw,
             query_version=query_version,
-            embedding=embedding,
             context=ContextSettings(response_mode=response_mode, hard_budget_tokens=_integer(context_raw.get("hard_budget_tokens"), 16_000, 512, 200_000, "retrieval.context.hard_budget_tokens", path)),
             execution=QueryExecutionSettings(
                 max_concurrency=_integer(execution_raw.get("max_concurrency"), 4, 1, 32, "retrieval.execution.max_concurrency", path),
@@ -464,6 +356,7 @@ def _decode_vault(name: str, value: object, path: Path) -> VaultSettings:
             policy_version=quality_gate_policy_version,
             artifact_path=quality_gate_artifact_path,
         ),
+        layout=LayoutSettings(entity_categories=categories),
     )
 
 
@@ -517,19 +410,37 @@ class ConfigRegistry:
         return cls(decode_global_config(load_global_config(path), path), path)
 
     def resolve_vault(self, name: str | None = None) -> ResolvedVault:
+        name = name if name is not None and name.strip() else None
         selected_name = name or self.config.default_vault
         if name is not None and name not in self.config.vaults:
+            if name in {".", "..", "~"} or "/" in name or "\\" in name or ntpath.splitdrive(name)[0]:
+                matched: str | None = None
+                try:
+                    path = Path(name).expanduser().resolve()
+                    for vault_name, settings in self.config.vaults.items():
+                        try:
+                            root = settings.root.resolve()
+                        except (OSError, RuntimeError, ValueError):
+                            continue
+                        if root == path:
+                            matched = vault_name
+                            break
+                except (OSError, RuntimeError, ValueError):
+                    pass
+                safe_match = safe_logical_vault_name(matched)
+                raise RuntimeConfigError(
+                    vault_path_error_message(safe_match),
+                    code="vault_path_not_name",
+                    config_path=self.config_path,
+                    logical_vault=safe_match,
+                )
             raise RuntimeConfigError(f"unknown vault: {name}", code="unknown_vault", config_path=self.config_path)
         if selected_name is not None:
             settings = self.config.vaults[selected_name]
             return ResolvedVault(selected_name, settings.root, settings, "config" if name else "default")
-        env_root = os.environ.get(VAULT_ROOT_ENV)
-        if env_root:
-            root = _resolve_required_absolute_path(env_root, description=VAULT_ROOT_ENV)
-            return ResolvedVault(root.name, root, VaultSettings(root.name, root), "env")
         raise RuntimeConfigError(
             "No Obsidian vault root is configured. Run `llm-wiki-mcp init --vault <name> --root <vault-path> --default` "
-            f"to write {self.config_path}, or set {VAULT_ROOT_ENV} for development and automation.",
+            f"to write {self.config_path}.",
             code="missing_default_vault",
             config_path=self.config_path,
         )
@@ -551,14 +462,9 @@ class ConfigRegistry:
             "tool_profile": self.config.tool_profile,
             "retrieval": {
                 "lexical_enabled": settings.retrieval.lexical_enabled,
+                "graph_expansion": settings.retrieval.graph_expansion,
+                "freshness_mode": settings.retrieval.freshness_mode,
                 "query_version": settings.retrieval.query_version,
-                "embedding": {
-                    "enabled": settings.retrieval.embedding.enabled,
-                    "provider": settings.retrieval.embedding.provider,
-                    "model_configured": settings.retrieval.embedding.model_path is not None,
-                    "model_available": bool(settings.retrieval.embedding.model_path and settings.retrieval.embedding.model_path.exists()),
-                    "device": settings.retrieval.embedding.device,
-                },
                 "context": {"response_mode": settings.retrieval.context.response_mode, "hard_budget_tokens": settings.retrieval.context.hard_budget_tokens},
                 "ranking": ranking_public_status(settings.retrieval.ranking),
             },
@@ -566,6 +472,7 @@ class ConfigRegistry:
             "telemetry": {"enabled": settings.telemetry.enabled, "retention_days": settings.telemetry.retention_days, "store_query_body": settings.telemetry.store_query_body},
             "archive": {"archive_index_enabled": settings.archive.archive_index_enabled, "index_snapshot_ttl_days": settings.archive.index_snapshot_ttl_days, "automatic_purge": settings.archive.automatic_purge, "purge_configured": settings.archive.purge_after_days is not None},
             "quality_gate": quality_gate_status,
+            "layout": {"entity_categories": list(settings.layout.entity_categories)},
             "restart_required_for_changes": True,
         }
 
@@ -682,96 +589,3 @@ def rename_global_config_vault(
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding="utf-8")
     return path, source_name, old_root, new_root, directory_renamed
-
-
-def ensure_default_vault(
-    config_path: str | Path | None = None,
-    *,
-    persist_env: bool = True,
-) -> tuple[ConfigRegistry, bool]:
-    """Ensure a usable default vault exists on a fresh machine without manual init.
-
-    Existing user configuration (``config.yaml`` ``default_vault`` or
-    ``LLM_WIKI_VAULT_ROOT`` in process or Windows User environment) always takes
-    precedence and is never overwritten.
-    """
-
-    path = _resolved_path(config_path) if config_path is not None else global_config_path()
-    registry = ConfigRegistry.from_file(path)
-    if registry.config.default_vault is not None:
-        return registry, False
-
-    env_root = os.environ.get(VAULT_ROOT_ENV)
-    if env_root:
-        _resolve_required_absolute_path(env_root, description=VAULT_ROOT_ENV)
-        return registry, False
-
-    if config_path is None:
-        user_env_root = read_user_env_var(VAULT_ROOT_ENV)
-        if user_env_root:
-            _resolve_required_absolute_path(user_env_root, description=VAULT_ROOT_ENV)
-            os.environ[VAULT_ROOT_ENV] = user_env_root
-            return registry, False
-
-    root = default_vault_root()
-    if root.exists() and not root.is_dir():
-        raise RuntimeConfigError(
-            f"Default vault root is not a directory: {root}",
-            code="invalid_vault_root",
-            config_path=path,
-        )
-    root.mkdir(parents=True, exist_ok=True)
-    written_path = write_global_config(
-        path,
-        vault_name=root.name,
-        vault_root=root,
-        make_default=True,
-    )
-    if persist_env:
-        os.environ[VAULT_ROOT_ENV] = str(root)
-        persist_user_env_var(VAULT_ROOT_ENV, str(root))
-    return ConfigRegistry.from_file(written_path), True
-
-
-def _missing_sources_error(vault_root: Path, sources_config_path: Path) -> RuntimeConfigError:
-    return RuntimeConfigError(f"Vault root {vault_root} does not contain rag/sources.yaml.", code="missing_sources_config")
-
-
-def resolve_runtime_config(vault_root_arg: str | Path | None = None, config_path: str | Path | None = None, data_root: str | Path | None = None, require_sources_config: bool = True) -> RuntimeConfig:
-    """Resolve the legacy CLI runtime snapshot without retired path caches.
-
-    ``data_root`` remains an accepted keyword for older callers, but it is no
-    longer persisted in ``RuntimeConfig`` or used to derive vault storage.
-    """
-
-    del data_root
-    registry = ConfigRegistry.from_file(config_path)
-    if vault_root_arg is not None:
-        vault_root = _resolve_required_absolute_path(vault_root_arg, description="vault_root")
-        vault_name, source = vault_root.name, "argument"
-    else:
-        # Keep the legacy CLI/runtime precedence stable.  The MCP resolver has
-        # the newer logical-vault-first ordering in ``resolve_tool_vault``.
-        env_root = os.environ.get(VAULT_ROOT_ENV)
-        if env_root:
-            vault_root = _resolve_required_absolute_path(env_root, description=VAULT_ROOT_ENV)
-            vault_name, source = vault_root.name, "env"
-        else:
-            try:
-                resolved = registry.resolve_vault()
-            except RuntimeConfigError as exc:
-                if exc.code != "missing_default_vault":
-                    raise
-                raise RuntimeConfigError(str(exc), code="missing_vault_root", config_path=exc.config_path) from exc
-            vault_root, vault_name, source = resolved.root, resolved.name, "global_config"
-    sources_config_path = vault_root / "rag" / "sources.yaml"
-    if require_sources_config and not sources_config_path.exists():
-        raise _missing_sources_error(vault_root, sources_config_path)
-    return RuntimeConfig(
-        vault_root=vault_root,
-        vault_name=vault_name,
-        vault_storage_id=vault_storage_id(vault_root),
-        resolution_source=source,
-        global_config_path=registry.config_path,
-        sources_config_path=sources_config_path,
-    )

@@ -1,1 +1,1 @@
-"""Lexical, vector, and query retrieval modules."""
+"""Lexical and query retrieval modules."""

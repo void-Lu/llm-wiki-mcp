@@ -8,15 +8,13 @@ import yaml
 
 from runtime.runtime_config import (
     ConfigRegistry,
+    DEFAULT_ENTITY_CATEGORIES,
     QualityGateSettings,
     RuntimeConfigError,
-    _normalize_storage_hash_path,
-    ensure_default_vault,
     rename_global_config_vault,
-    resolve_runtime_config,
-    vault_storage_id,
     write_global_config,
 )
+from runtime.platform_paths import global_config_path
 
 
 def _make_vault(path: Path) -> Path:
@@ -43,73 +41,89 @@ def _make_vault(path: Path) -> Path:
     return path
 
 
-def test_explicit_argument_wins_over_env_and_global_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
-    arg_vault = _make_vault(tmp_path / "Arg Vault")
-    env_vault = _make_vault(tmp_path / "Env Vault")
-    config_vault = _make_vault(tmp_path / "Config Vault")
-    config_path = tmp_path / "config" / "config.yaml"
-    data_root = tmp_path / "data"
-
-    write_global_config(config_path, vault_name="saved", vault_root=config_vault, make_default=True)
-    monkeypatch.setenv("LLM_WIKI_VAULT_ROOT", str(env_vault))
-
-    runtime = resolve_runtime_config(
-        vault_root_arg=arg_vault,
-        config_path=config_path,
-        data_root=data_root,
-    )
-
-    assert runtime.vault_root == arg_vault.resolve()
-    assert runtime.vault_name == "Arg Vault"
-    assert runtime.resolution_source == "argument"
-    assert runtime.global_config_path == config_path
-
-
-def test_env_wins_over_global_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
-    env_vault = _make_vault(tmp_path / "Env Vault")
-    config_vault = _make_vault(tmp_path / "Config Vault")
-    config_path = tmp_path / "config" / "config.yaml"
-
-    write_global_config(config_path, vault_name="saved", vault_root=config_vault, make_default=True)
-    monkeypatch.setenv("LLM_WIKI_VAULT_ROOT", str(env_vault))
-
-    runtime = resolve_runtime_config(config_path=config_path, data_root=tmp_path / "data")
-
-    assert runtime.vault_root == env_vault.resolve()
-    assert runtime.resolution_source == "env"
-
-
-def test_relative_env_vault_root_is_rejected(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
-    config_vault = _make_vault(tmp_path / "Config Vault")
-    config_path = tmp_path / "config" / "config.yaml"
-
-    write_global_config(config_path, vault_name="saved", vault_root=config_vault, make_default=True)
-    monkeypatch.setenv("LLM_WIKI_VAULT_ROOT", "relative-vault")
+def test_registry_rejects_filesystem_path_in_vault_argument(tmp_path: Path) -> None:
+    vault = tmp_path / "registered-vault"
+    config_path = tmp_path / "config.yaml"
+    write_global_config(config_path, vault_name="primary", vault_root=vault)
+    registry = ConfigRegistry.from_file(config_path)
 
     with pytest.raises(RuntimeConfigError) as exc_info:
-        resolve_runtime_config(config_path=config_path, data_root=tmp_path / "data")
+        registry.resolve_vault(str(vault))
 
-    message = str(exc_info.value)
-    assert "LLM_WIKI_VAULT_ROOT" in message
-    assert "absolute path" in message
+    assert exc_info.value.code == "vault_path_not_name"
+    assert "logical name only" in str(exc_info.value)
+    assert "primary" in str(exc_info.value)
+    assert str(vault) not in str(exc_info.value)
 
+    assert registry.resolve_vault("").name == "primary"
+    assert registry.resolve_vault("   ").name == "primary"
 
-def test_global_config_resolves_default_vault(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
-    vault = _make_vault(tmp_path / "Homework Vault")
-    config_path = tmp_path / "config" / "config.yaml"
-
-    write_global_config(config_path, vault_name="homework", vault_root=vault, make_default=True)
-    monkeypatch.delenv("LLM_WIKI_VAULT_ROOT", raising=False)
-
-    runtime = resolve_runtime_config(config_path=config_path, data_root=tmp_path / "data")
-
-    assert runtime.vault_root == vault.resolve()
-    assert runtime.vault_name == "homework"
-    assert runtime.resolution_source == "global_config"
-    assert runtime.sources_config_path == vault / "rag" / "sources.yaml"
+    with pytest.raises(RuntimeConfigError) as exc_info:
+        registry.resolve_vault(r"Z:\unregistered-vault")
+    assert exc_info.value.code == "vault_path_not_name"
+    assert "omit it" in str(exc_info.value)
+    assert r"Z:\unregistered-vault" not in str(exc_info.value)
 
 
-def test_relative_global_config_vault_root_is_rejected(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+def test_layout_entity_categories_default_validate_and_show(tmp_path: Path) -> None:
+    config_path = tmp_path / "config.yaml"
+    write_global_config(config_path, vault_name="primary", vault_root=tmp_path / "vault")
+    registry = ConfigRegistry.from_file(config_path)
+    resolved = registry.resolve_vault()
+    assert resolved.settings.layout.entity_categories == DEFAULT_ENTITY_CATEGORIES
+    assert registry.public_status(resolved)["layout"] == {"entity_categories": list(DEFAULT_ENTITY_CATEGORIES)}
+
+    raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    raw["vaults"]["primary"]["layout"] = {"entity_categories": ["devices", "shared-specs"]}
+    config_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    registry = ConfigRegistry.from_file(config_path)
+    assert registry.resolve_vault().settings.layout.entity_categories == ("devices", "shared-specs")
+
+    raw["vaults"]["primary"]["layout"]["entity_categories"] = ["../outside"]
+    config_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    with pytest.raises(RuntimeConfigError) as exc_info:
+        ConfigRegistry.from_file(config_path)
+    assert exc_info.value.code == "invalid_config"
+
+
+def test_registry_resolves_short_path_vault_values(tmp_path: Path) -> None:
+    for value, root in ((".", Path.cwd()), ("..", Path.cwd().parent), ("~", Path.home())):
+        config_path = tmp_path / value.replace(".", "dot") / "config.yaml"
+        write_global_config(config_path, vault_name="location", vault_root=root)
+        registry = ConfigRegistry.from_file(config_path)
+
+        with pytest.raises(RuntimeConfigError) as exc_info:
+            registry.resolve_vault(value)
+
+        assert exc_info.value.code == "vault_path_not_name"
+        assert exc_info.value.logical_vault == "location"
+
+
+def test_registry_continues_after_unresolvable_registered_root(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    config_path = tmp_path / "config.yaml"
+    bad_root, good_root = (tmp_path / "bad"), (tmp_path / "good")
+    write_global_config(config_path, vault_name="bad", vault_root=bad_root, make_default=False)
+    write_global_config(config_path, vault_name="good", vault_root=good_root, make_default=False)
+    registry = ConfigRegistry.from_file(config_path)
+    bad_resolved = registry.config.vaults["bad"].root
+    original_resolve = Path.resolve
+
+    def resolve(path: Path, *args: Any, **kwargs: Any) -> Path:
+        if path == bad_resolved:
+            raise OSError("unavailable root")
+        return original_resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    with pytest.raises(RuntimeConfigError) as exc_info:
+        registry.resolve_vault(str(good_root))
+
+    assert exc_info.value.code == "vault_path_not_name"
+    assert exc_info.value.logical_vault == "good"
+
+
+def test_relative_global_config_vault_root_is_rejected(tmp_path: Path):
     config_path = tmp_path / "config" / "config.yaml"
     config_path.parent.mkdir(parents=True)
     config_path.write_text(
@@ -125,10 +139,8 @@ def test_relative_global_config_vault_root_is_rejected(monkeypatch: pytest.Monke
         ),
         encoding="utf-8",
     )
-    monkeypatch.delenv("LLM_WIKI_VAULT_ROOT", raising=False)
-
     with pytest.raises(RuntimeConfigError) as exc_info:
-        resolve_runtime_config(config_path=config_path, data_root=tmp_path / "data")
+        ConfigRegistry.from_file(config_path)
 
     message = str(exc_info.value)
     assert "global config" in message
@@ -138,10 +150,8 @@ def test_relative_global_config_vault_root_is_rejected(monkeypatch: pytest.Monke
 
 def test_relative_config_dir_env_override_is_rejected(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     monkeypatch.setenv("LLM_WIKI_CONFIG_DIR", "relative-config")
-    monkeypatch.delenv("LLM_WIKI_VAULT_ROOT", raising=False)
-
     with pytest.raises(ValueError) as exc_info:
-        resolve_runtime_config(data_root=tmp_path / "data")
+        global_config_path()
 
     message = str(exc_info.value)
     assert "LLM_WIKI_CONFIG_DIR" in message
@@ -149,61 +159,17 @@ def test_relative_config_dir_env_override_is_rejected(monkeypatch: pytest.Monkey
 
 
 def test_missing_config_does_not_use_current_working_directory(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
-    cwd_vault = _make_vault(tmp_path / "cwd-vault")
+    cwd_vault = tmp_path / "cwd-vault"
+    cwd_vault.mkdir()
     monkeypatch.chdir(cwd_vault)
-    monkeypatch.delenv("LLM_WIKI_VAULT_ROOT", raising=False)
-
+    monkeypatch.setenv("LLM_WIKI_VAULT_ROOT", str(cwd_vault))
     with pytest.raises(RuntimeConfigError) as exc_info:
-        resolve_runtime_config(config_path=tmp_path / "missing" / "config.yaml", data_root=tmp_path / "data")
+        ConfigRegistry.from_file(tmp_path / "missing" / "config.yaml").resolve_vault()
 
     message = str(exc_info.value)
     assert "llm-wiki-mcp init --vault" in message
-    assert "LLM_WIKI_VAULT_ROOT" in message
+    assert "LLM_WIKI_VAULT_ROOT" not in message
     assert str(cwd_vault) not in message
-
-
-def test_runtime_config_excludes_retired_local_storage_layout(tmp_path: Path):
-    vault = _make_vault(tmp_path / "Vault With Spaces")
-
-    runtime = resolve_runtime_config(vault_root_arg=vault)
-
-    retired_fields = {
-        "data_root",
-        "vault_data_root",
-        "chroma_path",
-        "manifest_path",
-        "embedding_cache_path",
-        "user_data_root",
-        "vault_storage_dir",
-    }
-    assert all(not hasattr(runtime, field) for field in retired_fields)
-    assert runtime.vault_storage_id == vault_storage_id(vault)
-
-
-def test_two_vaults_with_same_folder_name_get_different_storage_ids(tmp_path: Path):
-    first = _make_vault(tmp_path / "client-a" / "homework")
-    second = _make_vault(tmp_path / "client-b" / "homework")
-
-    first_id = vault_storage_id(first)
-    second_id = vault_storage_id(second)
-
-    assert first_id != second_id
-    assert first_id.startswith("homework-")
-    assert second_id.startswith("homework-")
-
-
-def test_storage_hash_normalization_preserves_posix_case_differences():
-    first = _normalize_storage_hash_path("/vaults/client/homework", case_sensitive=True)
-    second = _normalize_storage_hash_path("/vaults/client/Homework", case_sensitive=True)
-
-    assert first != second
-
-
-def test_storage_hash_normalization_folds_windows_case_differences():
-    first = _normalize_storage_hash_path(r"C:\Vaults\client\homework", case_sensitive=False)
-    second = _normalize_storage_hash_path(r"c:\vaults\client\Homework", case_sensitive=False)
-
-    assert first == second
 
 
 def test_write_global_config_creates_expected_schema(tmp_path: Path):
@@ -226,14 +192,11 @@ def test_write_global_config_creates_expected_schema(tmp_path: Path):
 
 def test_registry_decodes_profiles_and_redacts_public_status(tmp_path: Path) -> None:
     vault = _make_vault(tmp_path / "vault")
-    model = tmp_path / "model"
-    model.mkdir()
     config_path = tmp_path / "config" / "config.yaml"
     write_global_config(
         config_path,
         vault_name="primary",
         vault_root=vault,
-        retrieval={"embedding": {"enabled": True, "model_path": str(model), "candidate_limit": 80}},
         telemetry={"retention_days": 30},
         archive={"index_snapshot_ttl_days": 14},
     )
@@ -241,10 +204,9 @@ def test_registry_decodes_profiles_and_redacts_public_status(tmp_path: Path) -> 
     resolved = registry.resolve_vault()
     status: dict[str, Any] = registry.public_status(resolved)
 
-    assert resolved.settings.retrieval.embedding.candidate_limit == 80
-    assert resolved.settings.retrieval.embedding.max_sequence_length == 256
+    assert resolved.settings.retrieval.lexical_enabled is True
     assert status["telemetry"]["retention_days"] == 30
-    assert "model_path" not in status["retrieval"]["embedding"]
+    assert "embedding" not in status["retrieval"]
     assert resolved.settings.retrieval.execution.max_concurrency == 4
     assert "execution" not in status["retrieval"]
     assert status["archive"]["automatic_purge"] is False
@@ -333,9 +295,8 @@ def test_registry_decodes_trusted_query_execution_bounds_without_public_exposure
     ("patch", "code"),
     [
         ({"unknown": True}, "unknown_config_field"),
-        ({"retrieval": {"embedding": {"provider": "remote"}}}, "vector_provider_unsupported"),
-        ({"retrieval": {"embedding": {"api_key": "secret"}}}, "unknown_config_field"),
-        ({"retrieval": {"embedding": {"device": 42}}}, "invalid_config"),
+        ({"retrieval": {"embedding": {"provider": "remote"}}}, "unknown_config_field"),
+        ({"retrieval": {"ranking": {"rrf_weights": {"vector": 1}}}}, "unknown_config_field"),
         ({"retrieval": {"query_version": "v1"}}, "invalid_config"),
         ({"retrieval": {"lexical_enabled": False}}, "invalid_config"),
         ({"privacy": {"redaction_rule_version": "token=secret"}}, "invalid_config"),
@@ -349,7 +310,6 @@ def test_registry_decodes_trusted_query_execution_bounds_without_public_exposure
         ({"retrieval": {"ranking": {"unknown": 1}}}, "unknown_config_field"),
         ({"retrieval": {"ranking": {"rrf_weights": {"graph": 1.0}}}}, "unknown_config_field"),
         ({"retrieval": {"ranking": {"rrf_weights": {"fts": -0.5}}}}, "invalid_config"),
-        ({"retrieval": {"ranking": {"rrf_weights": {"vector": 11}}}}, "invalid_config"),
         ({"retrieval": {"ranking": {"rrf_weights": {"title": True}}}}, "invalid_config"),
     ],
 )
@@ -362,28 +322,16 @@ def test_registry_rejects_unknown_unsafe_and_out_of_range_profile_fields(tmp_pat
     assert exc_info.value.code == code
 
 
-def test_registry_rejects_enabled_missing_local_model(tmp_path: Path) -> None:
-    vault = _make_vault(tmp_path / "vault")
-    config_path = tmp_path / "config.yaml"
-    config_path.write_text(yaml.safe_dump({"schema_version": 1, "default_vault": "primary", "vaults": {"primary": {"root": str(vault), "retrieval": {"embedding": {"enabled": True, "model_path": str(tmp_path / "missing-model")}}}}}), encoding="utf-8")
-    with pytest.raises(RuntimeConfigError) as exc_info:
-        ConfigRegistry.from_file(config_path)
-    assert exc_info.value.code == "model_missing"
-
-
 def test_write_global_config_recursively_merges_nested_retrieval_profile(tmp_path: Path) -> None:
     vault = _make_vault(tmp_path / "vault")
-    model = tmp_path / "model"
-    model.mkdir()
     config_path = tmp_path / "config.yaml"
     write_global_config(
         config_path,
         vault_name="primary",
         vault_root=vault,
         retrieval={
-            "lexical_enabled": False,
+            "lexical_enabled": True,
             "query_version": "v2",
-            "embedding": {"enabled": True, "model_path": str(model), "candidate_limit": 40},
             "context": {"response_mode": "legacy", "hard_budget_tokens": 2048},
         },
     )
@@ -393,16 +341,15 @@ def test_write_global_config_recursively_merges_nested_retrieval_profile(tmp_pat
         vault_name="primary",
         vault_root=vault,
         make_default=False,
-        retrieval={"embedding": {"candidate_limit": 80}},
+        retrieval={"context": {"hard_budget_tokens": 4096}},
     )
 
     registry = ConfigRegistry.from_file(config_path)
     settings = registry.resolve_vault().settings.retrieval
-    assert settings.lexical_enabled is False
+    assert settings.lexical_enabled is True
     assert settings.query_version == "v2"
-    assert settings.embedding.candidate_limit == 80
     assert settings.context.response_mode == "legacy"
-    assert settings.context.hard_budget_tokens == 2048
+    assert settings.context.hard_budget_tokens == 4096
 
 
 def test_registry_snapshot_vaults_cannot_be_mutated(tmp_path: Path) -> None:
@@ -426,7 +373,7 @@ def test_registry_decodes_rrf_weights_with_exact_defaults(tmp_path: Path) -> Non
                 "schema_version": 1,
                 "default_vault": "primary",
                 "vaults": {
-                    "primary": {"root": str(vault), "retrieval": {"ranking": {"rrf_weights": {"fts": 1.5, "vector": 0}}}},
+                    "primary": {"root": str(vault), "retrieval": {"ranking": {"rrf_weights": {"fts": 1.5}}}},
                     "plain": {"root": str(vault)},
                 },
             }
@@ -435,27 +382,12 @@ def test_registry_decodes_rrf_weights_with_exact_defaults(tmp_path: Path) -> Non
     )
 
     registry = ConfigRegistry.from_file(config_path)
-    assert registry.resolve_vault().settings.retrieval.ranking.rrf_weights == RrfWeights(fts=1.5, title=1.0, vector=0.0)
-    assert registry.resolve_vault("plain").settings.retrieval.ranking.rrf_weights == RrfWeights(1.0, 1.0, 1.0)
-    assert registry.resolve_vault().settings.retrieval.ranking.configured_sources == frozenset({"fts", "vector"})
+    assert registry.resolve_vault().settings.retrieval.ranking.rrf_weights == RrfWeights(fts=1.5, title=1.0)
+    assert registry.resolve_vault("plain").settings.retrieval.ranking.rrf_weights == RrfWeights(1.0, 1.0)
+    assert registry.resolve_vault().settings.retrieval.ranking.configured_sources == frozenset({"fts"})
 
 
-def test_rrf_weight_env_override_is_partial_and_validated() -> None:
-    from runtime.runtime_config import RRF_WEIGHTS_ENV, RrfWeights, rrf_weights_with_env
-
-    base = RrfWeights(fts=2.0)
-    assert rrf_weights_with_env(base, {}) is base
-    assert rrf_weights_with_env(base, {RRF_WEIGHTS_ENV: "  "}) is base
-    assert rrf_weights_with_env(base, {RRF_WEIGHTS_ENV: "vector=0.5, title=0"}) == RrfWeights(fts=2.0, title=0.0, vector=0.5)
-    for bad in ("vector", "graph=1", "fts=abc", "fts=-1", "fts=10.5", "fts=nan"):
-        with pytest.raises(RuntimeConfigError) as exc_info:
-            rrf_weights_with_env(base, {RRF_WEIGHTS_ENV: bad})
-        assert exc_info.value.code == "invalid_config"
-
-
-def test_public_status_reports_effective_rrf_weights_and_their_sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from runtime.runtime_config import RRF_WEIGHTS_ENV
-
+def test_public_status_reports_configured_rrf_weights_and_sources(tmp_path: Path) -> None:
     vault = _make_vault(tmp_path / "vault")
     config_path = tmp_path / "config.yaml"
     config_path.write_text(
@@ -472,71 +404,73 @@ def test_public_status_reports_effective_rrf_weights_and_their_sources(tmp_path:
         encoding="utf-8",
     )
     registry = ConfigRegistry.from_file(config_path)
-    monkeypatch.delenv(RRF_WEIGHTS_ENV, raising=False)
-
     assert registry.public_status(registry.resolve_vault("plain"))["retrieval"]["ranking"] == {
-        "rrf_weights": {"fts": 1.0, "title": 1.0, "vector": 1.0},
-        "rrf_weight_sources": {"fts": "default", "title": "default", "vector": "default"},
+        "rrf_weights": {"fts": 1.0, "title": 1.0},
+        "rrf_weight_sources": {"fts": "default", "title": "default"},
     }
     assert registry.public_status(registry.resolve_vault())["retrieval"]["ranking"] == {
-        "rrf_weights": {"fts": 1.5, "title": 1.0, "vector": 1.0},
-        "rrf_weight_sources": {"fts": "config", "title": "config", "vector": "default"},
+        "rrf_weights": {"fts": 1.5, "title": 1.0},
+        "rrf_weight_sources": {"fts": "config", "title": "config"},
     }
 
-    monkeypatch.setenv(RRF_WEIGHTS_ENV, "fts=2, vector=0.5")
-    assert registry.public_status(registry.resolve_vault())["retrieval"]["ranking"] == {
-        "rrf_weights": {"fts": 2.0, "title": 1.0, "vector": 0.5},
-        "rrf_weight_sources": {"fts": "env", "title": "config", "vector": "env"},
-    }
-
-    monkeypatch.setenv(RRF_WEIGHTS_ENV, "vector=lots")
-    assert registry.public_status(registry.resolve_vault())["retrieval"]["ranking"] == {
-        "rrf_weights": {"fts": 1.5, "title": 1.0, "vector": 1.0},
-        "rrf_weight_sources": {"fts": "config", "title": "config", "vector": "default"},
-        "env_error": "invalid_config",
-    }
+    assert "env_error" not in registry.public_status(registry.resolve_vault())["retrieval"]["ranking"]
 
 
-def test_ensure_default_vault_auto_creates_only_when_unconfigured(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    default_root = tmp_path / "Documents" / "llm-wiki-vault"
-    monkeypatch.setenv("LLM_WIKI_DEFAULT_VAULT_ROOT", str(default_root))
-    persisted: list[tuple[str, str]] = []
-    monkeypatch.setattr(
-        "runtime.runtime_config.persist_user_env_var",
-        lambda name, value: persisted.append((name, value)) or True,
-    )
+def test_graph_expansion_defaults_to_true_and_is_exposed(tmp_path: Path) -> None:
+    vault = _make_vault(tmp_path / "vault")
+    config_path = tmp_path / "config.yaml"
+    write_global_config(config_path, vault_name="primary", vault_root=vault)
+    registry = ConfigRegistry.from_file(config_path)
+    resolved = registry.resolve_vault()
+    assert resolved.settings.retrieval.graph_expansion is True
+    assert registry.public_status(resolved)["retrieval"]["graph_expansion"] is True
 
-    # 1. Existing LLM_WIKI_VAULT_ROOT is preserved without creating default dir
-    user_vault = tmp_path / "user-vault"
-    user_vault.mkdir()
-    monkeypatch.setenv("LLM_WIKI_VAULT_ROOT", str(user_vault))
-    cfg_env = tmp_path / "cfg-env" / "config.yaml"
-    reg_env, created_env = ensure_default_vault(cfg_env)
-    assert created_env is False
-    assert not default_root.exists()
-    assert not cfg_env.exists()
-    assert reg_env.resolve_vault().root == user_vault.resolve()
 
-    # 2. Existing config.yaml default_vault is preserved untouched
-    monkeypatch.delenv("LLM_WIKI_VAULT_ROOT", raising=False)
-    cfg_existing = tmp_path / "cfg-existing" / "config.yaml"
-    write_global_config(cfg_existing, vault_name="custom", vault_root=user_vault, make_default=True)
-    reg_existing, created_existing = ensure_default_vault(cfg_existing)
-    assert created_existing is False
-    assert not default_root.exists()
-    assert reg_existing.resolve_vault().name == "custom"
+def test_graph_expansion_can_be_disabled_and_rejects_non_boolean(tmp_path: Path) -> None:
+    vault = _make_vault(tmp_path / "vault")
+    config_path = tmp_path / "config.yaml"
+    write_global_config(config_path, vault_name="primary", vault_root=vault,
+                        retrieval={"graph_expansion": False})
+    registry = ConfigRegistry.from_file(config_path)
+    resolved = registry.resolve_vault()
+    assert resolved.settings.retrieval.graph_expansion is False
+    assert registry.public_status(resolved)["retrieval"]["graph_expansion"] is False
 
-    # 3. Fresh machine auto-creates default dir, writes config.yaml, and persists env
-    cfg_fresh = tmp_path / "cfg-fresh" / "config.yaml"
-    reg_fresh, created_fresh = ensure_default_vault(cfg_fresh)
-    assert created_fresh is True
-    assert default_root.is_dir()
-    assert cfg_fresh.is_file()
-    assert reg_fresh.resolve_vault().name == "llm-wiki-vault"
-    assert reg_fresh.resolve_vault().root == default_root.resolve()
-    assert persisted == [("LLM_WIKI_VAULT_ROOT", str(default_root.resolve()))]
+    config_path.write_text(yaml.safe_dump({
+        "schema_version": 1, "default_vault": "primary",
+        "vaults": {"primary": {"root": str(vault), "retrieval": {"graph_expansion": "false"}}},
+    }), encoding="utf-8")
+    with pytest.raises(RuntimeConfigError) as exc_info:
+        ConfigRegistry.from_file(config_path)
+    assert exc_info.value.code == "invalid_config"
+
+
+def test_freshness_mode_defaults_to_content_hash_and_is_validated(tmp_path: Path) -> None:
+    vault = _make_vault(tmp_path / "vault")
+    config_path = tmp_path / "config.yaml"
+    write_global_config(config_path, vault_name="primary", vault_root=vault)
+    registry = ConfigRegistry.from_file(config_path)
+    resolved = registry.resolve_vault()
+    assert resolved.settings.retrieval.freshness_mode == "content_hash"
+    assert not resolved.settings.retrieval.freshness_mode_explicit
+    assert registry.public_status(resolved)["retrieval"]["freshness_mode"] == "content_hash"
+
+    write_global_config(config_path, vault_name="primary", vault_root=vault,
+                        retrieval={"freshness_mode": "metadata_fast"})
+    assert ConfigRegistry.from_file(config_path).resolve_vault().settings.retrieval.freshness_mode == "metadata_fast"
+
+    write_global_config(config_path, vault_name="primary", vault_root=vault,
+                        retrieval={"freshness_mode": "data_version"})
+    configured = ConfigRegistry.from_file(config_path).resolve_vault().settings.retrieval
+    assert configured.freshness_mode == "data_version" and configured.freshness_mode_explicit
+
+    config_path.write_text(yaml.safe_dump({
+        "schema_version": 1, "default_vault": "primary",
+        "vaults": {"primary": {"root": str(vault), "retrieval": {"freshness_mode": "fast"}}},
+    }), encoding="utf-8")
+    with pytest.raises(RuntimeConfigError) as exc_info:
+        ConfigRegistry.from_file(config_path)
+    assert exc_info.value.code == "invalid_config"
 
 
 def test_rename_global_config_vault_preserves_settings_and_validates_conflicts(

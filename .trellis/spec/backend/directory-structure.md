@@ -1,101 +1,35 @@
-# Directory Structure
+# v2 Backend Directory Structure
 
-> How backend code is organized in this project.
-
-## Overview
-
-The project uses a `src` layout with functional Python packages. `src/` is the
-source root; modules are grouped by capability rather than kept in one large
-package or a flat collection of unrelated files.
-
-## Directory Layout
+## Package layout
 
 ```text
 src/
-├── app/          # CLI and MCP server entry points
-├── archive/      # archive planning, manifests, and lifecycle service
-├── common/       # shared redaction, Git, and fallback utilities
-├── retrieval/    # lexical, vector, index, and query pipeline modules
-├── runtime/      # configuration, provenance, and platform paths
-└── wiki/         # Wiki storage, writing, indexing, and domain modules
-scripts/         # repository-level maintenance utilities; retired one-off tools are removed
-tests/
-├── app/          # CLI and MCP server tests
-├── archive/      # archive lifecycle and source tests
-├── common/       # shared utility tests
-├── fixtures/     # shared test fixtures
-├── retrieval/    # retrieval and vector tests
-├── runtime/      # configuration and provenance tests
-├── wiki/         # Wiki domain and storage tests
-├── conftest.py
-├── test_build_backend.py
-└── test_readme_global_mcp_docs.py
+├── app/          # five-tool MCP server and CLI, including bulk-import and lint
+├── archive/      # v1 archive manifest/model readers retained by the engine
+├── common/       # public privacy projection and shared runtime helpers
+├── engine/       # filesystem, Markdown, mutation, reorganization, indexing, search, bulk, lint and archive owners
+├── eval/         # read-only stdio evaluation runner
+├── retrieval/    # shared graph, lexical, filter, and evaluation-schema primitives
+├── runtime/      # configuration, platform paths and build provenance
+└── wiki/         # wikilink parsing shared by graph indexing
 ```
 
-Every functional directory is a Python package with an `__init__.py` file.
-Test directories mirror the corresponding source packages; the build and
-documentation tests remain at the `tests/` root. Test subdirectories do not
-need `__init__.py` files because pytest discovers them recursively.
+`wiki/` and `archive/` contain only format primitives still consumed by the v2 engine. The v1 page mutation, repair, migration, catalog and raw-replacement implementations are retired. New product behavior belongs under `engine/` or its public adapter, not in a legacy compatibility layer.
 
-## Module Organization
+Every importable directory has an `__init__.py`. `pyproject.toml` discovers packages from `src/`; the plugin wheel whitelist is derived from these real packages.
 
-- Keep modules with the same functional seam together:
-  `archive`, `retrieval`, `runtime`, and `wiki` should not be mixed solely
-  because they share a technical primitive.
-- `app/cli.py` and `app/server.py` are the executable entry modules. The
-  project scripts in `pyproject.toml` point to `app.cli:main` and
-  `app.server:main`.
-- Cross-package imports use explicit package-qualified paths, for example
-  `from wiki.wiki_io import split_frontmatter`.
-- One-off maintenance utilities remain under the repository-level `scripts/`
-  directory and import the functional packages from the `src` root.
-- Vault-relative Wiki page validation, confirmed prefixes, Windows-safe path
-  segments and generated navigation-index ownership live in
-  `wiki.wiki_paths.validate_wiki_page_path`; `wiki_io` and `wiki_update` only
-  project its stable errors. Ordinary page writers must not write navigation
-  `index.md` files.
-- Tests import the packages through `pythonpath = ["src", "."]` and mirror
-  the source package names under `tests/`.
+## Ownership
 
-## Packaging Contract
-
-`pyproject.toml` must discover packages from the `src` root:
-
-```toml
-[tool.setuptools.packages.find]
-where = ["src"]
-
-[project.scripts]
-llm-wiki-mcp = "app.cli:main"
-llm-wiki-mcp-server = "app.server:main"
-```
-
-The custom build backend writes `_build_info.py` at the wheel root. Runtime
-provenance loads it as a top-level module, while application code lives in the
-functional packages.
-
-## Naming Conventions
-
-- Use one snake_case `.py` file per cohesive module.
-- Keep package names short and capability-oriented: `archive`, `retrieval`,
-  `runtime`, and `wiki`.
-- Do not reintroduce a monolithic `src/llm_wiki_mcp/` package or revert to
-  unqualified imports such as `from wiki_io import ...`.
-- When adding a module, place it in the owning functional package and update
-  tests, entry points, maintenance scripts, and documentation in the same
-  change.
+- `app/server.py` owns the MCP schema, strict request validation, timeout boundary and public error projection.
+- `app/cli.py` owns init, config, index administration, `bulk-import`, `lint`, eval, archive administration and pending-commit recovery.
+- `engine/store.py` owns write preflight, locking, commit, recovery, operation receipts and projection scheduling.
+- `engine/reorganize.py` owns deterministic page moves, merges and full-vault link rewriting.
+- `engine/markdown.py` owns page and Fact parsing/rendering. `engine/files.py` owns safe paths, atomic staging and vault locking.
+- `engine/index.py` owns the schema version 3 SQLite projections; `engine/search.py` owns recall and exact reads.
+- `engine/bulk.py` owns raw Markdown index-first import and offline distillation; `engine/lint.py` owns read-only Vault health checks.
+- `engine/archive.py` validates the existing `archives/bundles/YYYY/MM/<id>/manifest.yaml` format.
+- `eval/bench.py` evaluates the v2 stdio surface. It reads prebuilt indexes and never mutates the measured Vault.
 
 ## Validation
 
-Before completing a source-layout change:
-
-1. Confirm every functional directory contains `__init__.py`.
-2. Search for stale flat imports and old package paths.
-3. Run Ruff, the full test suite, and the build-backend tests.
-
-## Common Mistake
-
-Moving a module into a directory without updating its package-qualified
-imports leaves the source tree looking correct but fails at wheel runtime.
-Move the module, update all callers and monkeypatch paths, and verify an
-isolated wheel import in the build-backend test.
+The v2 public surface and behavior anchors are `src/app/server.py`, `src/app/cli.py`, `src/engine/store.py`, `src/engine/index.py`, `src/engine/search.py`, `src/engine/bulk.py`, `src/engine/lint.py`, `src/engine/archive.py`, `tests/app/test_v2_boundary.py`, `tests/engine/test_core.py`, `tests/engine/test_bulk.py`, and `tests/engine/test_lint.py`. Run pytest, Ruff, mypy, the spec linter and an isolated wheel import after package-boundary changes.

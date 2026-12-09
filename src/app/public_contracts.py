@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import json
 import re
+import sys
 from pathlib import Path
 from collections.abc import Iterable, Mapping
 from typing import Any
@@ -11,13 +13,17 @@ from uuid import uuid4
 
 from common.privacy_policy import PrivacyPolicy, project_public_result as _project_public_result
 from common.redaction import redact_sensitive_text
+from common.vault_names import VAULT_PATH_ERROR, vault_path_error_message
 
 
 _SAFE_CODE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _SAFE_ARGUMENT_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 _MAX_PUBLIC_UNKNOWN_ARGUMENTS = 10
 _ERROR_MESSAGES: dict[str, str] = {
+    "ambiguous_content": "multiple content records match the request",
     "ambiguous_vault_selector": "vault selectors are ambiguous",
+    "archive_ambiguous": "the archive identifier matches multiple bundles",
+    "archive_not_found": "the requested archive bundle was not found",
     "archive_state_incompatible": "archive state is incompatible",
     "archive_state_unavailable": "archive state is unavailable",
     "invalid_config": "runtime configuration is invalid",
@@ -28,9 +34,11 @@ _ERROR_MESSAGES: dict[str, str] = {
     "query_cancelled": "query was cancelled",
     "query_capacity_exhausted": "query capacity is exhausted",
     "unknown_vault": "the requested vault is not configured",
+    "vault_path_not_name": VAULT_PATH_ERROR,
     "validation_error": "the request is invalid",
     "internal_error": "the operation could not be completed",
     "invalid_action": "the requested action is invalid",
+    "invalid_measurement": "the measurement mode is invalid",
     "invalid_archive_reason": "the archive reason is invalid",
     "invalid_expansion_terms": "the expansion terms are invalid",
     "invalid_filters": "the query filters are invalid",
@@ -115,6 +123,7 @@ _ERROR_MESSAGES: dict[str, str] = {
     "page_state_busy": "the page state store is busy",
     "page_state_incompatible": "the page state store is incompatible",
     "index_missing": "the requested catalog index is missing",
+    "index_unavailable": "the requested catalog index is unavailable",
     "index_incompatible": "the requested catalog index is incompatible",
     "index_corrupt": "the requested catalog index cannot be read",
     "catalog_page_size_invalid": "the catalog page size is invalid",
@@ -139,8 +148,77 @@ _ERROR_MESSAGES: dict[str, str] = {
     "privacy_locator_rename_collision": "the privacy rename target already exists",
     "privacy_audit_rolled_back": "the privacy audit was rolled back",
     "privacy_audit_rollback_failed": "the privacy audit needs manual recovery",
+    "archive_already_purged": "the archive bundle was already purged",
+    "archive_not_restorable": "the archive bundle cannot be restored",
+    "duplicate_id": "the request contains a duplicate identifier",
+    "fact_not_found": "the requested fact was not found",
+    "fact_value_conflict": "the fact conflicts with existing evidence",
+    "immutable_bundle": "the archive bundle is immutable",
+    "index_stale": "the catalog index is stale and must be rebuilt",
+    "invalid_archive_attachment": "the archive attachment is invalid",
+    "invalid_archive_request": "the archive request is invalid",
+    "invalid_archive_target": "the archive target is invalid",
+    "invalid_bullet": "the bullet content is invalid",
+    "invalid_commit_manifest": "the pending commit record is invalid",
+    "invalid_entry": "the operation entry is invalid",
+    "invalid_fact": "the fact fields are invalid",
+    "invalid_operations": "the operation list is invalid",
+    "merge_self_target": "a source page cannot also be the merge target",
+    "invalid_page_path": "the page path is invalid",
+    "invalid_path": "the path is invalid",
+    "invalid_output_path": "the lint report path must be outside the Vault",
+    "invalid_raw_path": "the raw path is invalid",
+    "invalid_import_job": "the import job identifier is invalid",
+    "import_staging_not_found": "the import staging file was not found",
+    "invalid_replaces_id": "the replacement identifier is invalid",
+    "invalid_request_id": "the request identifier is invalid",
+    "invalid_spec_encoding": "the project spec encoding is invalid",
+    "invalid_spec_mode": "the spec mode is invalid",
+    "invalid_spec_request": "the spec request is invalid",
+    "locked_field_violation": "a locked page field cannot be changed",
+    "plan_unknown_or_expired": "the plan is unknown, expired, or already used",
+    "purge_active_reference": "the archive bundle is still referenced",
+    "recovery_hash_conflict": "a file changed during commit recovery",
+    "recovery_pending": "commit recovery must finish before this operation",
+    "request_id_conflict": "the request identifier was used for a different operation",
+    "restore_target_conflict": "a restore target conflicts with existing content",
+    "section_not_unique": "the requested section is not unique",
+    "source_removal": "an existing fact or source cannot be removed by this operation",
+    "spec_script_too_large": "the shared spec script exceeds the size limit",
+    "spec_source_missing": "the project spec source was not found",
+    "staged_hash_conflict": "a staged commit file does not match the pending commit",
+    "target_already_exists": "the target already exists",
+    "vault_busy": "the vault is busy; retry the operation",
+    "conflicting_arguments": "the request contains conflicting arguments",
+    "invalid_offset": "the result offset is invalid",
+    "invalid_operation_fields": "the operation fields are invalid",
+    "invalid_tune_options": "the selected retrieval tuning options are invalid",
+    "unknown_arguments": "the request contains unknown arguments",
+    "unknown_tool": "the requested tool is not available",
+    "absolute_path_forbidden": "absolute paths are not allowed",
+    "baseline_incomparable": "the benchmark baseline is not comparable",
+    "benchmark_failed": "the benchmark could not be completed",
+    "invalid_repeats": "the benchmark repeat count is invalid",
+    "invalid_vault_root": "the vault root is invalid",
+    "non_deterministic_ranking": "the benchmark ranking was not deterministic",
+    "purge_not_authorized": "archive purge is not authorized",
+    "relevant_path_missing": "a relevant benchmark path is missing",
+    "report_inside_vault": "the benchmark report cannot be inside the vault",
+    "unexpected_tool_response": "a tool returned an unexpected response",
+    "tune_recall_failed": "retrieval tuning could not complete a recall",
+    "vault_root_mismatch": "the configured vault root does not match",
+    "write_benchmark_index_failed": "the benchmark index could not be written",
+    "unknown_config_field": "the runtime configuration contains an unknown field",
+    "unsupported_config_schema": "the runtime configuration schema is unsupported",
+    "missing_sources_config": "the sources configuration file is missing",
+    "invalid_command": "the command is invalid",
 }
-_RETRYABLE_CODES = frozenset({"archive_state_unavailable", "index_unavailable", "query_timeout", "query_cancelled", "query_capacity_exhausted", "write_failed", "page_state_busy", "projection_repair_required", "plan_consume_pending", "catalog_cursor_stale", "content_hash_mismatch", "plan_discard_failed"})
+_RETRYABLE_CODES = frozenset({
+    "archive_state_unavailable", "index_unavailable", "query_timeout", "query_cancelled",
+    "query_capacity_exhausted", "write_failed", "page_state_busy", "projection_repair_required",
+    "plan_consume_pending", "catalog_cursor_stale", "content_hash_mismatch", "plan_discard_failed",
+    "vault_busy", "index_stale", "expected_hash_mismatch",
+})
 
 
 def new_correlation_id() -> str:
@@ -154,7 +232,7 @@ def _safe_code(value: object, fallback: str = "internal_error") -> str:
     return text if _SAFE_CODE.fullmatch(text) else fallback
 
 
-def _message_for(code: str, supplied: object | None = None) -> str:
+def _message_for(code: str) -> str:
     if code in _ERROR_MESSAGES:
         return _ERROR_MESSAGES[code]
     return _ERROR_MESSAGES["internal_error"]
@@ -191,14 +269,18 @@ class PublicError:
         code = _safe_code(getattr(exc, "code", None), fallback_code)
         if not getattr(exc, "code", None):
             code = fallback_code
-        return cls(code, _message_for(code), code in _RETRYABLE_CODES, correlation or new_correlation_id())
+        message = vault_path_error_message(getattr(exc, "logical_vault", None)) if code == "vault_path_not_name" else _message_for(code)
+        return cls(code, message, code in _RETRYABLE_CODES, correlation or new_correlation_id())
 
     @classmethod
     def from_payload(cls, payload: Mapping[str, Any], *, fallback_code: str = "internal_error") -> "PublicError":
         code = _safe_code(payload.get("code"), fallback_code)
         correlation = payload.get("correlation_id")
         correlation_value = str(correlation) if isinstance(correlation, str) and correlation else new_correlation_id()
-        return cls(code, _message_for(code, payload.get("message", payload.get("error"))), bool(payload.get("retryable", code in _RETRYABLE_CODES)), correlation_value)
+        message = payload.get("message")
+        if code == "validation_error" and isinstance(message, str) and _safe_unknown_argument_message(message):
+            return cls(code, message, code in _RETRYABLE_CODES, correlation_value)
+        return cls(code, _message_for(code), code in _RETRYABLE_CODES, correlation_value)
 
 
 @dataclass(frozen=True)
@@ -230,26 +312,43 @@ class PublicResult:
         return dict(self.payload)
 
 
+def _safe_unknown_argument_message(message: str | None) -> bool:
+    if not message or not message.startswith("unknown arguments: ") or any(char in message for char in "\\/\r\n"):
+        return False
+    names, separator, allowed = message.removeprefix("unknown arguments: ").partition("; allowed: ")
+    safe = lambda name: name == "..." or (
+        bool(_SAFE_ARGUMENT_NAME.fullmatch(name)) and redact_sensitive_text(name) == name
+    )
+    return bool(names) and all(safe(name) for name in names.split(", ")) and (
+        not separator or bool(allowed) and all(safe(name) for name in allowed.split(", "))
+    )
+
+
 def public_error(
     code: str,
     *,
     message: str | None = None,
-    retryable: bool | None = None,
     correlation: str | None = None,
+    logical_vault: str | None = None,
 ) -> dict[str, object]:
     normalized = _safe_code(code)
+    error_message = _message_for(normalized)
+    if normalized == "validation_error" and message is not None and _safe_unknown_argument_message(message):
+        error_message = message
+    elif normalized == "vault_path_not_name":
+        error_message = vault_path_error_message(logical_vault)
     error = PublicError(
         normalized,
-        message
-        if message is not None and "\\" not in message and "\n" not in message and "\r" not in message
-        else _message_for(normalized),
-        _RETRYABLE_CODES.__contains__(normalized) if retryable is None else retryable,
+        error_message,
+        normalized in _RETRYABLE_CODES,
         correlation or new_correlation_id(),
     )
     return error.to_payload()
 
 
-def unknown_arguments_error(unknown_keys: Iterable[object]) -> dict[str, object]:
+def unknown_arguments_error(
+    unknown_keys: Iterable[object], allowed_keys: Iterable[object] = (),
+) -> dict[str, object]:
     """Build a privacy-safe validation_error payload for unknown top-level argument names."""
 
     safe_names = sorted(
@@ -266,7 +365,12 @@ def unknown_arguments_error(unknown_keys: Iterable[object]) -> dict[str, object]
 
     reported = safe_names[:_MAX_PUBLIC_UNKNOWN_ARGUMENTS]
     suffix = ", ..." if len(safe_names) > _MAX_PUBLIC_UNKNOWN_ARGUMENTS else ""
-    message = f"unknown arguments: {', '.join(reported)}{suffix}"
+    allowed = sorted({
+        key for key in allowed_keys
+        if isinstance(key, str) and _SAFE_ARGUMENT_NAME.fullmatch(key) and redact_sensitive_text(key) == key
+    })
+    hint = f"; allowed: {', '.join(allowed)}" if allowed else ""
+    message = f"unknown arguments: {', '.join(reported)}{suffix}{hint}"
     payload = public_error("validation_error", message=message)
     payload["unknown_arguments"] = reported
     return payload
@@ -289,7 +393,7 @@ def conflicting_arguments_error(names: Iterable[object]) -> dict[str, object]:
             and redact_sensitive_text(key) == key
         }
     )
-    payload = public_error("validation_error")
+    payload = public_error("conflicting_arguments")
     if safe_names:
         payload["conflicting_arguments"] = safe_names[:_MAX_PUBLIC_UNKNOWN_ARGUMENTS]
     return payload
@@ -309,9 +413,41 @@ def project_public_result(
     return _project_public_result(payload, logical_vault=logical_vault, vault_root=vault_root, policy=policy)
 
 
+def emit_diagnostic(
+    stage: str,
+    code: str,
+    exc: BaseException,
+    *,
+    correlation_id: str | None = None,
+    operation_id: str | None = None,
+    path: str | None = None,
+    vault_root: str | Path | None = None,
+) -> None:
+    """Write one privacy-projected JSON diagnostic line to stderr without raw exception text."""
+    record: dict[str, Any] = {
+        "event": "diagnostic",
+        "stage": stage,
+        "code": _safe_code(code),
+        "exception_type": type(exc).__name__,
+    }
+    if correlation_id:
+        record["correlation_id"] = correlation_id
+    if operation_id:
+        record["operation_id"] = operation_id
+    if path:
+        record["path"] = path
+    safe = _project_public_result(record, vault_root=vault_root)
+    try:
+        sys.stderr.write(json.dumps(safe, ensure_ascii=False, separators=(",", ":")) + "\n")
+        sys.stderr.flush()
+    except OSError:
+        pass
+
+
 __all__ = [
     "PublicError",
     "PublicResult",
+    "emit_diagnostic",
     "new_correlation_id",
     "project_public_result",
     "public_error",
