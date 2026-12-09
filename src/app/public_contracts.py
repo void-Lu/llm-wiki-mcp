@@ -8,7 +8,7 @@ import re
 import sys
 from pathlib import Path
 from collections.abc import Iterable, Mapping
-from typing import Any
+from typing import Any, TypeGuard
 from uuid import uuid4
 
 from common.privacy_policy import PrivacyPolicy, project_public_result as _project_public_result
@@ -19,6 +19,9 @@ from common.vault_names import VAULT_PATH_ERROR, vault_path_error_message
 _SAFE_CODE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _SAFE_ARGUMENT_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 _MAX_PUBLIC_UNKNOWN_ARGUMENTS = 10
+_RAW_FALLBACK_SCOPE_MESSAGE = "raw_fallback=true is only valid when scope='active'"
+_QUERY_TEXT_MESSAGE = "query entries must contain non-whitespace text"
+_SAFE_VALIDATION_MESSAGES = frozenset({_RAW_FALLBACK_SCOPE_MESSAGE, _QUERY_TEXT_MESSAGE})
 _ERROR_MESSAGES: dict[str, str] = {
     "ambiguous_content": "multiple content records match the request",
     "ambiguous_vault_selector": "vault selectors are ambiguous",
@@ -154,7 +157,7 @@ _ERROR_MESSAGES: dict[str, str] = {
     "fact_not_found": "the requested fact was not found",
     "fact_value_conflict": "the fact conflicts with existing evidence",
     "immutable_bundle": "the archive bundle is immutable",
-    "index_stale": "the catalog index is stale and must be rebuilt",
+    "index_stale": "the catalog index is stale and must be rebuilt via llm-wiki-mcp index update (or Skill scripts/run_cli.py index update)",
     "invalid_archive_attachment": "the archive attachment is invalid",
     "invalid_archive_request": "the archive request is invalid",
     "invalid_archive_target": "the archive target is invalid",
@@ -278,7 +281,8 @@ class PublicError:
         correlation = payload.get("correlation_id")
         correlation_value = str(correlation) if isinstance(correlation, str) and correlation else new_correlation_id()
         message = payload.get("message")
-        if code == "validation_error" and isinstance(message, str) and _safe_unknown_argument_message(message):
+        if _is_safe_validation_message(code, message):
+            assert isinstance(message, str)
             return cls(code, message, code in _RETRYABLE_CODES, correlation_value)
         return cls(code, _message_for(code), code in _RETRYABLE_CODES, correlation_value)
 
@@ -324,6 +328,12 @@ def _safe_unknown_argument_message(message: str | None) -> bool:
     )
 
 
+def _is_safe_validation_message(code: str, message: object) -> TypeGuard[str]:
+    return code == "validation_error" and isinstance(message, str) and (
+        message in _SAFE_VALIDATION_MESSAGES or _safe_unknown_argument_message(message)
+    )
+
+
 def public_error(
     code: str,
     *,
@@ -333,7 +343,8 @@ def public_error(
 ) -> dict[str, object]:
     normalized = _safe_code(code)
     error_message = _message_for(normalized)
-    if normalized == "validation_error" and message is not None and _safe_unknown_argument_message(message):
+    if _is_safe_validation_message(normalized, message):
+        assert isinstance(message, str)
         error_message = message
     elif normalized == "vault_path_not_name":
         error_message = vault_path_error_message(logical_vault)
@@ -344,6 +355,16 @@ def public_error(
         correlation or new_correlation_id(),
     )
     return error.to_payload()
+
+
+def raw_fallback_scope_error() -> dict[str, object]:
+    """Return the fixed, path-free validation message for an invalid scope combination."""
+    return public_error("validation_error", message=_RAW_FALLBACK_SCOPE_MESSAGE)
+
+
+def empty_query_error() -> dict[str, object]:
+    """Return the fixed, path-free validation message for blank query text."""
+    return public_error("validation_error", message=_QUERY_TEXT_MESSAGE)
 
 
 def unknown_arguments_error(

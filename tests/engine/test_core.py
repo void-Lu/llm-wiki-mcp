@@ -1090,6 +1090,78 @@ def test_code_anchor_requires_a_strong_identifier(tmp_path):
     assert search.recall("不存在的 mqtt 参数", raw_fallback=False)["hits"] == []
 
 
+def test_long_lowercase_code_identifier_survives_mixed_query_coverage(tmp_path):
+    Store(tmp_path).execute([{
+        "op": "upsert_page", "title": "Inventory Assignment API",
+        "content": "# Inventory Assignment API\n\nThe issueinventorynumber field is required.",
+    }])
+    search = SearchEngine(tmp_path, graph=False)
+
+    result = search.recall([
+        "issueinventorynumber 赋值失败 INVALID_KEY_OR_REF",
+        "setCurrentSublistText issueinventorynumber",
+    ], raw_fallback=False)
+
+    assert result["hits"]
+    assert result["hits"][0]["path"].endswith("inventory-assignment-api.md")
+
+
+def test_list_status_reports_read_only_index_freshness(tmp_path):
+    page = tmp_path / "wiki/global/freshness.md"
+    page.parent.mkdir(parents=True)
+    page.write_text("# Freshness\n\nOriginal content.", encoding="utf-8")
+    index = IndexStore(tmp_path)
+    index.rebuild("active")
+    database = index.path("active")
+    before = database.read_bytes()
+
+    assert index.list_pages("active", include_status=True)["status"]["index_fresh"] is True
+    assert database.read_bytes() == before
+    page.write_text("# Freshness\n\nExternally changed content.", encoding="utf-8")
+    assert index.list_pages("active", include_status=True)["status"]["index_fresh"] is False
+    assert database.read_bytes() == before
+
+
+def test_raw_list_status_uses_metadata_fast_with_documented_five_second_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "raw/sources/status.txt"
+    source.parent.mkdir(parents=True)
+    source.write_text("before", encoding="utf-8")
+    now = [100.0]
+    monkeypatch.setattr(index_module, "monotonic", lambda: now[0])
+    index = IndexStore(tmp_path)
+    index.rebuild("raw")
+    database = index.path("raw")
+    before = database.read_bytes()
+    metadata_calls = 0
+    tree_meta_fingerprint = index_module.tree_meta_fingerprint
+
+    def count_metadata_fingerprint(root: Path, scope: str, check=None) -> str:
+        nonlocal metadata_calls
+        metadata_calls += 1
+        return tree_meta_fingerprint(root, scope, check)
+
+    monkeypatch.setattr(index_module, "tree_meta_fingerprint", count_metadata_fingerprint)
+    monkeypatch.setattr(index_module, "tree_fingerprint", lambda *_args, **_kwargs: pytest.fail("raw status must not hash file contents"))
+    assert index.list_pages("raw", include_status=True)["status"]["index_fresh"] is True
+    assert metadata_calls == 1
+
+    source_stat = source.stat()
+    source.write_text("change", encoding="utf-8")
+    os.utime(source, ns=(source_stat.st_atime_ns, source_stat.st_mtime_ns))
+    now[0] += 5.1
+    assert index.list_pages("raw", include_status=True)["status"]["index_fresh"] is True
+    assert metadata_calls == 2
+
+    source.write_text("changed length", encoding="utf-8")
+    assert index.list_pages("raw", include_status=True)["status"]["index_fresh"] is True
+    now[0] += 5.1
+    assert index.list_pages("raw", include_status=True)["status"]["index_fresh"] is False
+    assert metadata_calls == 3
+    assert database.read_bytes() == before
+
+
 def test_cjk_long_question_recalls_and_stopword_negative_abstains(tmp_path):
     fixture = Path(__file__).parents[1] / "fixtures/retrieval/v22_cn_en_mixed/vault"
     shutil.copytree(fixture, tmp_path, dirs_exist_ok=True)
@@ -1124,7 +1196,8 @@ def test_raw_recall_uses_metadata_freshness_by_default_but_active_is_strict(tmp_
     monkeypatch.setattr(index_module, "tree_meta_fingerprint", record_metadata)
     monkeypatch.setattr(index_module, "tree_fingerprint", record_content)
 
-    assert SearchEngine(tmp_path).recall("raw freshness sentinel", scope="raw", raw_fallback=False)["hits"]
+    raw_hits = SearchEngine(tmp_path).recall("raw freshness sentinel", scope="raw", raw_fallback=False)["hits"]
+    assert raw_hits and raw_hits[0]["tier"] == "raw"
     assert SearchEngine(tmp_path).recall("dispatch evidence", raw_fallback=False)["hits"]
     assert calls == [("metadata", "raw"), ("content", "active")]
 

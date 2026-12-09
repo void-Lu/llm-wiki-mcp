@@ -1,0 +1,7 @@
+interface:
+  display_name: "LLM Wiki"
+  short_description: "Search and maintain the LLM Wiki"
+  default_prompt: "Use the LLM Wiki MCP tools or bundled CLI for this task."
+
+policy:
+  allow_implicit_invocation: true

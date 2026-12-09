@@ -128,7 +128,6 @@ class VaultSettings:
 class GlobalConfig:
     schema_version: int
     default_vault: str | None
-    tool_profile: Literal["core", "worker"]
     vaults: Mapping[str, VaultSettings]
 
 
@@ -365,23 +364,25 @@ def decode_global_config(raw: object, config_path: str | Path | None = None) -> 
     if raw is None:
         raw = {}
     root = _mapping(raw, "config", path)
-    _unknown_keys(root, {"schema_version", "default_vault", "tool_profile", "vaults"}, "config", path)
+    if "tool_profile" in root:
+        raise RuntimeConfigError(
+            "tool_profile has been removed from config.yaml; remove it and use --profile or LLM_WIKI_PROFILE instead",
+            code="invalid_config", config_path=path,
+        )
+    _unknown_keys(root, {"schema_version", "default_vault", "vaults"}, "config", path)
     schema_version = root.get("schema_version", CONFIG_SCHEMA_VERSION)
     if schema_version != CONFIG_SCHEMA_VERSION:
         raise RuntimeConfigError("unsupported config schema_version", code="unsupported_config_schema", config_path=path)
     default_vault = root.get("default_vault")
     if default_vault is not None and (not isinstance(default_vault, str) or not default_vault):
         raise RuntimeConfigError("default_vault must be a non-empty string", code="invalid_config", config_path=path)
-    profile = root.get("tool_profile", "core")
-    if profile not in {"core", "worker"}:
-        raise RuntimeConfigError("tool_profile must be core or worker", code="invalid_config", config_path=path)
     vaults_raw = _mapping(root.get("vaults", {}), "vaults", path)
     vaults = {name: _decode_vault(name, value, path) for name, value in vaults_raw.items() if isinstance(name, str) and name}
     if len(vaults) != len(vaults_raw):
         raise RuntimeConfigError("vault names must be non-empty strings", code="invalid_config", config_path=path)
     if default_vault is not None and default_vault not in vaults:
         raise RuntimeConfigError("default_vault is not configured", code="missing_default_vault", config_path=path)
-    return GlobalConfig(CONFIG_SCHEMA_VERSION, default_vault, profile, MappingProxyType(vaults))
+    return GlobalConfig(CONFIG_SCHEMA_VERSION, default_vault, MappingProxyType(vaults))
 
 
 def load_global_config(config_path: str | Path | None = None) -> dict[str, Any]:
@@ -459,7 +460,6 @@ class ConfigRegistry:
             "schema_version": self.config.schema_version,
             "logical_vault": vault.name,
             "resolution_source": vault.resolution_source,
-            "tool_profile": self.config.tool_profile,
             "retrieval": {
                 "lexical_enabled": settings.retrieval.lexical_enabled,
                 "graph_expansion": settings.retrieval.graph_expansion,
@@ -477,7 +477,7 @@ class ConfigRegistry:
         }
 
 
-def write_global_config(config_path: str | Path | None, *, vault_name: str, vault_root: str | Path, make_default: bool = True, retrieval: Mapping[str, Any] | None = None, privacy: Mapping[str, Any] | None = None, telemetry: Mapping[str, Any] | None = None, archive: Mapping[str, Any] | None = None, quality_gate: Mapping[str, Any] | None = None, tool_profile: Literal["core", "worker"] | None = None) -> Path:
+def write_global_config(config_path: str | Path | None, *, vault_name: str, vault_root: str | Path, make_default: bool = True, retrieval: Mapping[str, Any] | None = None, privacy: Mapping[str, Any] | None = None, telemetry: Mapping[str, Any] | None = None, archive: Mapping[str, Any] | None = None, quality_gate: Mapping[str, Any] | None = None) -> Path:
     path = _resolved_path(config_path) if config_path is not None else global_config_path()
     raw = load_global_config(path)
     # Validate existing state before extending it; this prevents a CLI write from preserving invalid YAML.
@@ -493,8 +493,6 @@ def write_global_config(config_path: str | Path | None, *, vault_name: str, vaul
             entry[key] = _merge_mapping(entry.get(key), value)
     vaults[vault_name] = entry
     raw["schema_version"] = CONFIG_SCHEMA_VERSION
-    if tool_profile is not None:
-        raw["tool_profile"] = tool_profile
     if make_default or not raw.get("default_vault"):
         raw["default_vault"] = vault_name
     decode_global_config(raw, path)

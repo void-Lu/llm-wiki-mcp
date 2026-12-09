@@ -1,4 +1,4 @@
-# LLM Wiki MCP 2.2.1
+# LLM Wiki MCP
 
 本地 MCP 知识库服务，以 Markdown 文件为事实源，用 `.llm-wiki/active.sqlite3`、`.llm-wiki/raw.sqlite3` 和 `.llm-wiki/archive.sqlite3` 三个 SQLite 投影库支持活动知识、Raw 来源与归档检索。检索使用本地词法与图索引，无模型依赖。
 

@@ -12,6 +12,7 @@ from retrieval.lexical_analyzer import (
     identifier_phrase_fts_query,
     identifier_phrase_tokens,
     identifier_phrases,
+    is_safe_compact_qualified_identifier,
     parse_qualified_identifier,
     parse_namespace_wildcard,
     qualified_code_fts_query,
@@ -128,7 +129,10 @@ def test_automatic_compact_extraction_rejects_net_suite_but_keeps_nauth() -> Non
     assert qualified_code_fts_query("LinkedIn") == ""
     assert has_qualified_identifier("LinkedIn") is False
     assert [item.canonical_id for item in extract_qualified_identifiers("Nauth") ] == ["n/auth"]
-    assert '"n" AND "auth"' in qualified_code_fts_query("nauth")
+    assert '"n" AND "auth"' in qualified_code_fts_query("Nauth")
+    assert is_safe_compact_qualified_identifier("issueinventorynumber") is False
+    assert is_safe_compact_qualified_identifier("Nauth") is True
+    assert '"i" AND "ssueinventorynumber"' not in qualified_code_fts_query("issueinventorynumber")
     assert extract_qualified_identifiers("Suitelet script") == []
 
 

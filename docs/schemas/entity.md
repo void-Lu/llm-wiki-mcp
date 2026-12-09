@@ -20,4 +20,4 @@
 
 `scope` 为 `general` 或 `netsuite`，`tier` 为 `common` 或 `scenarios`。公共正文以 `applies_to` 和 `conditions` 标明适用范围，`derived_from` 关联已有项目镜像页。显式提交 `sources` 时，服务校验实际的 `raw/sources/**` 文件并计算 `source_hashes`。更新时省略 `sources` 保留现有溯源。旧扁平页可读，并可用 `operation="delete"` 清理。
 
-脚本是 UTF-8 文本资产，后缀限 `.py`、`.js`、`.mjs`、`.sh`、`.ps1`、`.json`。服务统一为 LF 行尾，文件不含服务注入的 frontmatter 或 H1。通过 `wiki_list` 和 `wiki_get` 枚举及读取，`wiki_query` 排除脚本正文。分发与项目配置见 [shared-spec-vault](../../skills/shared-spec-vault/SKILL.md)。
+脚本是 UTF-8 文本资产，后缀限 `.py`、`.js`、`.mjs`、`.sh`、`.ps1`、`.json`。服务统一为 LF 行尾，文件不含服务注入的 frontmatter 或 H1。通过 `wiki_list` 和 `wiki_get` 枚举及读取，`wiki_query` 排除脚本正文。分发与项目配置见 [llm-wiki shared-spec reference](../../skills/llm-wiki/references/shared-spec-vault.md)。

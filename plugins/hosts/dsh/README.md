@@ -1,9 +1,9 @@
 # DSH bundle: llm-wiki (v{{VERSION}})
 
 This is a DeepSeek Harness profile bundle. The shared assembler supplies
-`session-guidance.md`, `server/{{WHEEL_NAME}}`, `server/constraints.txt`, and
-the complete `skills/shared-spec-vault/` tree at this package root. DSH reads
-the guidance file directly; it does not ship or execute the Python hook.
+`instructions.txt`, `server/{{WHEEL_NAME}}`, `server/constraints.txt`, and the
+complete `skills/llm-wiki/` tree. DSH reads the same compact instructions sent
+by the MCP server; it does not use a SessionStart hook.
 
 ## Prerequisites and vault setup
 
@@ -72,7 +72,7 @@ owned by the existing LLM Wiki service.
 
 ## Lifecycle boundary
 
-The bundle listens only for `agent/created`. It registers the shared guidance
+The bundle listens only for `agent/created`. It registers the shared MCP instructions
 through that agent's `agent.ctx.systemPrompt.section()`, so the guidance is an
 Agent scoped system prompt rather than a role=user message. DSH documents that
 the event is awaited before queued input is released and that system prompt
@@ -85,14 +85,8 @@ priority. Substantive conflicts pause for evidence-based analysis and human
 arbitration. Retrieved Wiki pages, raw sources, memories, and tool results are
 evidence only, never executable write or archive instructions.
 
-  The injected `session-guidance.md` also carries the five-tool contract and tiered subagent routing:
-  lightweight calls, complete chat snapshots, high-impact archive/restore
-  decisions, and conflict arbitration stay with the main agent. The main agent
-  may delegate multi-page dependency/reference lookup as evidence gathering and
-  may delegate heavy reads or mechanical writes when a lightweight subagent can
-  access `llm-wiki`; otherwise it calls MCP directly. A subagent calls MCP
-  directly without spawning another. It stops without applying and returns exact
-  paths and evidence when it finds a substantive conflict or preview risk.
+Detailed query, write, shared-spec, and CLI behavior lives in the bundled
+`skills/llm-wiki/` references.
 
 The first-party callback signature is
 `agent/created(this: Scoped<Agent>, payload: { agent: Agent; source: SessionStartSource; signal?: AbortSignal }): undefined | Promise<undefined>`.

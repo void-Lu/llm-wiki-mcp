@@ -14,7 +14,7 @@ Read the relevant contract before changing its implementation. The backend specs
 | [Wiki Repair and Bounded Log Contracts](./wiki-repair-and-bounded-logs.md) | Auditable repairs, log volumes, and read projections |
 | [Logging Guidelines](./logging-guidelines.md) | Structured logs and rotation |
 | [Runtime Provenance](./runtime-provenance.md) | MCP handshake, build revision, and process identity |
-| [Runtime Configuration](./runtime-configuration.md) | Vault snapshots, tool profiles, and redacted status |
+| [Runtime Configuration](./runtime-configuration.md) | Vault snapshots, runtime profile selection, and redacted status |
 | [Wiki Host Plugins](./wiki-host-plugins.md) | Plugin packages and host verification |
 | [Retrieval Evaluation](./retrieval-evaluation.md) | Datasets, reports, and evaluation gates |
 | [Knowledge Compilation](./knowledge-compilation.md) | Freshness and controlled updates |

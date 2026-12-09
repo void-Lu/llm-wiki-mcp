@@ -135,15 +135,16 @@ class SearchEngine:
                 stage = "raw_fallback"
                 used_scope = "raw"
                 hits, raw_rejected = self._recall("raw", queries, limit, project, page_type, tags, path_prefix, check, sqlite_check)
+                hits = [dict(hit) for hit in hits]
+                for hit in hits:
+                    hit["tier"] = "raw_fallback"
                 rejected = False if hits else rejected or raw_rejected
                 check()
             output: list[dict[str, Any]] = []
             remaining = max(0, budget)
             for hit in hits:
-                # A UTF-8 byte may contribute at most one token in byte-based encodings.
                 item = {key: value for key, value in hit.items() if key != "_seed_score"}
                 item["scope"] = used_scope
-                hint_reserve = ""
                 if used_scope == "raw" and not item.pop("distilled", 0):
                     key = (str(self.index.root), str(item.get("path", "")))
                     with self._raw_hits_lock:
@@ -151,32 +152,34 @@ class SearchEngine:
                         self._raw_hits[key] = count
                         if len(self._raw_hits) > 4096:
                             self._raw_hits.popitem(last=False)
-                    hint_reserve = f"PROMOTE_HINT: {key[1]} hit >=2x; distill key facts via wiki_upsert"
-                    item["_promote_hint_reserve"] = hint_reserve
                     if count >= 2:
-                        item["promote_hint"] = hint_reserve
+                        item["promote_hint"] = "PROMOTE_HINT: hit >=2x; distill key facts via wiki_upsert"
                         item["text"] = f"{item.get('text', '')}\n\n{item['promote_hint']}"
                 projected = Privacy.project_public_result(item, vault_root=self.index.root)
                 if not isinstance(projected, dict):
                     continue
                 body = str(projected.pop("text", ""))
                 hint = str(projected.get("promote_hint") or "")
-                budget_item = projected if hint or not hint_reserve else {**projected, "promote_hint": hint_reserve}
-                cost = len(json.dumps(budget_item, ensure_ascii=False).encode()) + 16
-                if cost >= remaining:
-                    break
                 suffix = f"\n\n{hint}" if hint else ""
                 if suffix and body.endswith(suffix):
                     body = body[:-len(suffix)]
-                available = remaining - cost
-                reserved_suffix = f"\n\n{hint_reserve}" if hint_reserve else suffix
-                if len(reserved_suffix.encode()) > available:
+                lo, hi = 0, len(body.encode())
+                best: dict[str, Any] | None = None
+                best_cost = 0
+                while lo <= hi:
+                    mid = (lo + hi) // 2
+                    snippet = body.encode()[:mid].decode("utf-8", errors="ignore")
+                    candidate = {**projected, "text": snippet + suffix}
+                    candidate_cost = len(json.dumps(candidate, ensure_ascii=False).encode()) + 16
+                    if candidate_cost <= remaining:
+                        best, best_cost = candidate, candidate_cost
+                        lo = mid + 1
+                    else:
+                        hi = mid - 1
+                if best is None:
                     break
-                snippet = body.encode()[:available - len(reserved_suffix.encode())].decode("utf-8", errors="ignore")
-                projected["text"] = snippet + suffix
-                output.append(projected)
-                remaining -= cost + len(projected["text"].encode()) + (
-                    len(reserved_suffix.encode()) if hint_reserve and not hint else 0)
+                output.append(best)
+                remaining -= best_cost
             check()
             code = "low_confidence" if rejected and not hits else "no_match" if not hits else None
             return {"ok": True, "scope": used_scope, "hits": output, "code": code}
@@ -525,6 +528,9 @@ def _anchor_score(query: str, hit: dict[str, Any]) -> float:
     indexed_code = set(str(hit.get("code_terms") or "").split())
     for match in _CODE_SYMBOL.finditer(query):
         symbol = match.group()
+        if (len(symbol) >= 10 and symbol.isalnum() and symbol.islower()
+                and content_tokens(symbol) == [symbol.casefold()] and symbol.casefold() in indexed_code):
+            return 1.0
         if not (_CAMEL_BOUNDARY.search(symbol) or re.search(r"[._/]", symbol) or symbol.count("-") >= 2):
             continue
         symbol_terms = set(code_tokens(symbol))
@@ -545,7 +551,7 @@ def _prepare_hits(
         return []
     if scope == "raw":
         for hit in hits:
-            hit["tier"] = "raw_fallback"
+            hit["tier"] = "raw"
             hit.pop("level", None)
             hit.pop("ordinal", None)
         return hits
@@ -654,7 +660,7 @@ def _prepare_hits(
     return result
 
 def _tier_order(tier: str) -> int:
-    return {"model": 0, "observation": 1, "fact": 2, "raw_fallback": 3}.get(tier, 2)
+    return {"model": 0, "observation": 1, "fact": 2, "raw": 3, "raw_fallback": 3}.get(tier, 2)
 
 
 def _expand_graph(

@@ -1,6 +1,6 @@
 {
   "name": "dsh-llm-wiki",
-  "version": "2.2.1",
+  "version": "2.3.0",
   "private": false,
   "type": "module",
   "main": "index.mjs",
@@ -11,8 +11,8 @@
     "index.mjs",
     "mcp.json",
     "server/**",
-    "session-guidance.md",
-    "skills/shared-spec-vault/**"
+    "instructions.txt",
+    "skills/llm-wiki/**"
   ],
   "engines": {
     "node": ">=24.9.0",

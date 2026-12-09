@@ -13,7 +13,9 @@ from app.public_contracts import (
     project_public_result,
     public_error,
     public_error_from_exception,
+    raw_fallback_scope_error,
     conflicting_arguments_error,
+    empty_query_error,
     unknown_arguments_error,
 )
 
@@ -114,6 +116,15 @@ def test_engine_error_retry_policy_marks_transient_state_and_hash_conflicts_retr
     assert public_error("vault_busy")["retryable"] is True
     assert public_error("index_stale")["retryable"] is True
     assert public_error("expected_hash_mismatch")["retryable"] is True
+    stale = public_error("index_stale")
+    assert "llm-wiki-mcp index update" in stale["message"]
+    assert "C:\\" not in stale["message"]
+    invalid_scope = raw_fallback_scope_error()
+    assert invalid_scope["code"] == "validation_error"
+    assert invalid_scope["message"] == "raw_fallback=true is only valid when scope='active'"
+    blank_query = empty_query_error()
+    assert blank_query["code"] == "validation_error"
+    assert blank_query["message"] == "query entries must contain non-whitespace text"
 
 
 def test_unknown_exception_maps_to_stable_safe_error() -> None:
