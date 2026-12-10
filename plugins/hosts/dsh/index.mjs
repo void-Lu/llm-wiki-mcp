@@ -8,13 +8,13 @@ import {
 } from './adapter.mjs'
 
 const pluginRoot = fileURLToPath(new URL('.', import.meta.url))
-const guidance = readFileSync(new URL('./session-guidance.md', import.meta.url), 'utf8')
+const instructions = readFileSync(new URL('./instructions.txt', import.meta.url), 'utf8')
 const mcpConfig = JSON.parse(readFileSync(new URL('./mcp.json', import.meta.url), 'utf8'))
 const server = normalizeMcpServer(mcpConfig, { pluginRoot })
 const skillRoot = fileURLToPath(new URL('./skills', import.meta.url))
 
 const adapter = createAdapter({
-  guidance,
+  instructions,
   server,
   installSkillProvider: ctx => applyFilesystemSkillProvider(ctx, {
     providerName: 'llm-wiki-bundled-skills',

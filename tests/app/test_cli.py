@@ -19,8 +19,9 @@ def test_cli_exposes_v2_commands() -> None:
     assert _parser().parse_args(["eval", "--root", "C:/vault", "--dataset", "cases.jsonl"]).command == "eval"
     assert _parser().parse_args(["lint", "--contradictions", "--root", "C:/vault"]).command == "lint"
     assert _parser().parse_args(["lint", "--emit-repair-plan", "--out", "report.json", "--root", "C:/vault"]).emit_repair_plan
-    assert _parser().parse_args(["server", "--profile", "core"]).profile == "core"
-    assert _parser().parse_args(["server", "--profile", "full"]).profile == "full"
+    assert _parser().parse_args(["server"]).command == "server"
+    with pytest.raises(SystemExit):
+        _parser().parse_args(["server", "--profile", "core"])
     with pytest.raises(SystemExit):
         _parser().parse_args(["bench", "--profile", "ci", "--output-dir", "reports"])
 

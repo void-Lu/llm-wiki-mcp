@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import argparse
-import os
 import re
 import sqlite3
 from collections.abc import Callable
@@ -24,7 +23,7 @@ from pydantic import Field, ValidationError
 from app.instructions import SERVER_INSTRUCTIONS
 from app.public_contracts import (
     PublicError, conflicting_arguments_error, emit_diagnostic, project_public_result,
-    public_error, unknown_arguments_error,
+    empty_query_error, public_error, raw_fallback_scope_error, unknown_arguments_error,
 )
 from archive.archive_models import ArchiveError
 from common.entity_layout import is_entity_category_slug
@@ -42,6 +41,7 @@ from runtime.runtime_provenance import RUNTIME_PROVENANCE
 DEFAULT_BUDGET = 2600
 DEFAULT_RECALL_BUDGET = 1800
 DEFAULT_LIMIT = 10
+MIN_COMPACT_SNIPPET_BYTES = 80
 Budget = Annotated[int, Field(ge=512, le=16_000)]
 Offset = Annotated[int, Field(ge=0, le=2**53 - 1)]
 Identifier = Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")]
@@ -55,9 +55,6 @@ _request: ContextVar[tuple[float, Event, EngineConfig] | None] = ContextVar("wik
 _engine_lock = Lock()
 _config_lock = Lock()
 _config_snapshot: ConfigRegistry | None = None
-_profile = "full"
-_CORE_TOOLS = {"wiki_recall", "wiki_get", "wiki_upsert"}
-_CORE_OPS = {"upsert_fact", "supersede_fact", "deprecate_fact", "upsert_page", "append_bullet", "replace_section"}
 _ALIASES: dict[str, dict[str, tuple[str, ...]]] = {
     "wiki_recall": {"query": ("q", "queries", "keyword"), "limit": ("top_k", "max_results"),
                     "project": ("scope_project",), "budget": ("max_bytes",)},
@@ -65,7 +62,6 @@ _ALIASES: dict[str, dict[str, tuple[str, ...]]] = {
     "wiki_get": {"target": ("path", "id")},
     "wiki_list": {"page_size": ("limit",), "path_prefix": ("prefix",)},
 }
-_CORE_UPSERT_DESCRIPTION = "Atomic core ops: upsert_fact, supersede_fact, deprecate_fact, upsert_page, append_bullet, replace_section."
 
 
 def _normalize_arguments(name: str, arguments: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
@@ -124,19 +120,15 @@ def _bytes(result: CallToolResult) -> int:
 class StrictMCPServer(MCPServer):  # type: ignore[type-arg]
     async def list_tools(self) -> list[Tool]:
         tools = await super().list_tools()
-        if _profile == "core":
-            tools = [tool for tool in tools if tool.name in _CORE_TOOLS]
         for tool in tools:
             tool.input_schema["additionalProperties"] = False
             for field in tool.input_schema.get("properties", {}).values():
                 field.pop("title", None)
-            if _profile == "core" and tool.name == "wiki_upsert":
-                tool.description = _CORE_UPSERT_DESCRIPTION
         return tools
 
     async def call_tool(self, name: str, arguments: dict[str, Any], context: Any = None) -> CallToolResult:
         tool = self._tool_manager.get_tool(name)
-        if tool is None or _profile == "core" and name not in _CORE_TOOLS:
+        if tool is None:
             return _result(public_error("unknown_tool"))
         started = monotonic()
         try:
@@ -163,9 +155,6 @@ class StrictMCPServer(MCPServer):  # type: ignore[type-arg]
                     raise EngineError("invalid_spec_request")
             values = model.model_validate(arguments, strict=True)
             kwargs = {field: getattr(values, field) for field in model.model_fields}
-            if (_profile == "core" and name == "wiki_upsert" and kwargs.get("ops") is not None
-                    and any(op.get("op") not in _CORE_OPS for op in kwargs["ops"])):
-                raise EngineError("invalid_operation")
             config = _engine_config(kwargs.get("vault"))
             cancel = Event()
             token = _request.set((started, cancel, config))
@@ -252,14 +241,18 @@ def wiki_recall(
     limit: Annotated[int, Field(ge=1, le=50)] = DEFAULT_LIMIT,
     budget: Budget | None = None,
     format: Literal["compact", "json"] = "compact",
-    raw_fallback: bool | Literal["auto"] = "auto",
+    raw_fallback: Annotated[bool | Literal["auto"], Field(
+        description="Active scope only; omit or pass false when scope is raw or archive."
+    )] = "auto",
     include_brief: bool = False,
 ) -> CallToolResult:
     budget = budget if budget is not None else DEFAULT_BUDGET if format == "json" else DEFAULT_RECALL_BUDGET
     queries = [query] if isinstance(query, str) else query
-    if (any(not value.strip() for value in queries)
-            or (not isinstance(raw_fallback, bool) and raw_fallback != "auto")
-            or (raw_fallback is True and scope != "active")):
+    if raw_fallback is True and scope != "active":
+        return _result(raw_fallback_scope_error())
+    if any(not value.strip() for value in queries):
+        return _result(empty_query_error())
+    if not isinstance(raw_fallback, bool) and raw_fallback != "auto":
         raise EngineError("validation_error")
     prefix = normalize_vault_relative(path_prefix.rstrip("/\\")) if path_prefix is not None else None
     search, _ = _engines(vault)
@@ -292,27 +285,24 @@ def wiki_recall(
         result["outcome"] = "NO_MEMORY_FOUND"
     elif not hits:
         return _result(public_error("content_budget_too_small"), root)
-    internal = {"_seed_score", "_promote_hint_reserve", "level", "ordinal", "updated_at"}
+    internal = {"_seed_score", "level", "ordinal", "updated_at"}
     public_result = {key: value for key, value in result.items() if key != "hits"}
     public_result["hits"] = hits
     projected_result = _project(public_result, root)
     projected_hits = projected_result["hits"]
-    body = [str(hit.get("text") or "") for hit in projected_hits]
+    body = []
+    for hit in projected_hits:
+        text = str(hit.get("text") or "")
+        hint = hit.get("promote_hint")
+        suffix = f"\n\n{hint}" if isinstance(hint, str) and hint else ""
+        body.append(text.removesuffix(suffix) if suffix else text)
     full_body = body.copy()
-    reserves = [
-        _project({"promote_hint": hit.get("_promote_hint_reserve")}, root).get("promote_hint", "")
-        if hit.get("_promote_hint_reserve") and not hit.get("promote_hint") else ""
-        for hit in hits
-    ]
-    has_reserves = any(reserves)
     safe_brief = _project({"brief": briefs}, root).get("brief") if briefs else None
 
-    def _public_responses(include_reserves: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
+    def _public_responses() -> tuple[dict[str, Any], dict[str, Any]]:
         json_hits, compact_hits = [], []
-        for hit, reserve in zip(projected_hits, reserves):
+        for hit in projected_hits:
             metadata = {key: value for key, value in hit.items() if key not in internal | {"text"}}
-            if include_reserves and reserve and not hit.get("promote_hint"):
-                metadata["promote_hint"] = reserve
             json_hits.append(metadata)
             compact_hits.append({key: metadata[key] for key in (
                 "path", "scope", "content_hash", "page_id", "short_id", "archive_id",
@@ -332,20 +322,16 @@ def wiki_recall(
             json_payload["brief"] = safe_brief
         return compact, json_payload
 
-    public_responses = {False: _public_responses()}
-    if has_reserves:
-        public_responses[True] = _public_responses(include_reserves=True)
-    else:
-        public_responses[True] = public_responses[False]
+    public_responses = _public_responses()
 
-    def _recall_response(*, include_reserves: bool = False) -> CallToolResult:
-        compact_public, json_public = public_responses[include_reserves]
+    def _recall_response() -> CallToolResult:
+        compact_public, json_public = public_responses
         if format == "compact":
             rows = []
-            for index, (projected, snippet) in enumerate(zip(projected_hits, body)):
+            for projected, snippet in zip(projected_hits, body):
                 tier, date = str(projected.get("tier") or ""), str(projected.get("updated") or "")[:10]
                 short_id, page_id = str(projected.get("short_id") or ""), str(projected.get("page_id") or "")
-                hint = projected.get("promote_hint") or (reserves[index] if include_reserves else "")
+                hint = projected.get("promote_hint")
                 if short_id:
                     labels = [short_id, page_id, tier, date]
                     label = "|".join(value for value in labels if value)
@@ -360,8 +346,6 @@ def wiki_recall(
                     label = "|".join(value for value in (page_id, tier, date) if value)
                     snippet = re.sub(r"^\[CONFLICT with [^\]]+\]\s*", "", snippet)
                     row = f"[{label}] {projected.get('path') or ''}: {snippet}" if label else f"{projected.get('path') or ''}: {snippet}"
-                if hint:
-                    row = row.removesuffix(f"\n\n{hint}")
                 rows.append(row)
                 conflicts = projected.get("conflicts_with")
                 if conflicts:
@@ -380,9 +364,7 @@ def wiki_recall(
                 content_payload = {key: value for key, value in compact_public.items() if key != "hits"}
                 content_payload["hits"] = []
                 for metadata, part in zip(compact_public["hits"], body):
-                    hint = metadata.get("promote_hint")
-                    snippet = part.removesuffix(f"\n\n{hint}") if isinstance(hint, str) and hint else part
-                    content_payload["hits"].append({**metadata, **({"text": snippet} if snippet else {})})
+                    content_payload["hits"].append({**metadata, **({"text": part} if part else {})})
                 text = _json(content_payload)
         public = compact_public if format == "compact" else json_public
         return CallToolResult(
@@ -391,27 +373,20 @@ def wiki_recall(
             is_error=False,
         )
 
-    def _reserved_response_size() -> int:
-        return _bytes(_recall_response(include_reserves=True))
-
     while True:
         response = _recall_response()
-        size = _reserved_response_size() if has_reserves else _bytes(response)
-        if size <= budget:
+        if _bytes(response) <= budget:
             return response
         if briefs:
             briefs = ""
-            for payload in public_responses[False]:
+            for payload in public_responses:
                 payload.pop("brief", None)
-            if public_responses[True] is not public_responses[False]:
-                for payload in public_responses[True]:
-                    payload.pop("brief", None)
             continue
         original = body.copy()
         if any(original):
             body[:] = [""] * len(body)
             empty = _recall_response()
-            empty_size = _reserved_response_size() if has_reserves else _bytes(empty)
+            empty_size = _bytes(empty)
             if empty_size <= budget:
                 lo, hi = 0, max(map(lambda item: len(item.encode()), original), default=0)
                 best_body, best = body.copy(), empty
@@ -419,27 +394,26 @@ def wiki_recall(
                     mid = (lo + hi) // 2
                     body[:] = [_split_text(part, mid) for part in original]
                     candidate = _recall_response()
-                    candidate_size = _reserved_response_size() if has_reserves else _bytes(candidate)
+                    candidate_size = _bytes(candidate)
                     if candidate_size <= budget:
                         best_body, best = body.copy(), candidate
                         lo = mid + 1
                     else:
                         hi = mid - 1
                 body[:] = best_body
-                return best
+                if (len(hits) == 1 or not any(len(part.encode()) >= MIN_COMPACT_SNIPPET_BYTES for part in original)
+                        or not any(MIN_COMPACT_SNIPPET_BYTES > len(shown.encode())
+                                   and len(source.encode()) >= MIN_COMPACT_SNIPPET_BYTES
+                                   for source, shown in zip(original, best_body))):
+                    return best
         if len(hits) > 1:
             hits.pop()
             projected_hits.pop()
             body.pop()
             full_body.pop()
-            reserves.pop()
-            for payload in public_responses[False]:
+            for payload in public_responses:
                 payload["hits"].pop()
-            if public_responses[True] is not public_responses[False]:
-                for payload in public_responses[True]:
-                    payload["hits"].pop()
             body[:] = full_body
-            has_reserves = any(reserves)
         else:
             return _result(public_error("content_budget_too_small"), root)
 
@@ -750,16 +724,9 @@ def wiki_spec(
 _handlers.update((tool.__name__, tool) for tool in (wiki_recall, wiki_get, wiki_upsert, wiki_list, wiki_spec))
 
 
-def main(profile: str | None = None, *, parse_cli: bool = True) -> None:
-    global _profile
+def main(*, parse_cli: bool = True) -> None:
     if parse_cli:
-        parser = argparse.ArgumentParser(prog="llm-wiki-mcp-server")
-        parser.add_argument("--profile", choices=("core", "full"))
-        profile = parser.parse_args().profile if profile is None else profile
-    selected = profile if profile is not None else os.environ.get("LLM_WIKI_PROFILE", "full")
-    if selected not in {"core", "full"}:
-        raise SystemExit("LLM_WIKI_PROFILE must be core or full")
-    _profile = selected
+        argparse.ArgumentParser(prog="llm-wiki-mcp-server").parse_args()
     _initialize_config()
     mcp.run()
 

@@ -1,7 +1,7 @@
 # LLM Wiki Plugin (v{{VERSION}})
 
-Self-contained local plugin for the `llm-wiki` MCP server, session workflow hook,
-and `shared-spec-vault` skill.
+Self-contained local plugin for the `llm-wiki` MCP server and the `llm-wiki`
+router skill.
 
 ## Included components
 
@@ -9,9 +9,8 @@ and `shared-spec-vault` skill.
   wikilink retrieval; excludes optional `vector` / `sentence-transformers`
   dependencies)
 - `server/constraints.txt` — pinned runtime dependencies exported from `uv.lock`
-- `session_hook.py` — `SessionStart` hook that injects the short digest in `session-guidance-digest.md`
-- `session-guidance.md` — full human-readable usage contract packaged with the plugin. In-scope hosts inject the short digest through SessionStart hooks; do not paste this file or an absolute path into host global prompts.
-- `skills/shared-spec-vault/` — explicit skill for shared spec vault maintenance
+- `skills/llm-wiki/` — the single skill entry for MCP and CLI workflows, with seven on-demand references and the guarded `scripts/run_cli.py` launcher
+- DSH receives the same compact MCP instructions from `src/app/instructions.py` as `instructions.txt`; no host uses a session-start hook.
 
 ## Prerequisites
 
@@ -20,8 +19,6 @@ and `shared-spec-vault` skill.
   Python 3.11+ if not already installed locally)
 
 ## Zero-config vault & optional setup
-
-The `core` profile is recommended for daily use. Set `LLM_WIKI_PROFILE=core` in the host environment; use `full` when maintenance tools are needed.
 
 - **Fresh machine (no manual `init` required)**: when no default Vault is
   configured, the MCP server uses `%USERPROFILE%\Documents\llm-wiki-vault` (or
@@ -52,8 +49,7 @@ in `config.yaml` without renaming the folder on disk.
 
 ## Using alongside `cc-switch`
 
-Install this plugin natively in each host for MCP + `SessionStart` hook +
-`shared-spec-vault`, and use `cc-switch` only for switching API/model providers.
+Install this plugin natively in each host for MCP and the `llm-wiki` skill, and use `cc-switch` only for switching API/model providers.
 Do **not** add a duplicate `llm-wiki` entry in `cc-switch`'s MCP panel.
 
 ## Verify
@@ -61,8 +57,8 @@ Do **not** add a duplicate `llm-wiki` entry in `cc-switch`'s MCP panel.
 1. Open a new session in your host after installing or upgrading this plugin.
 2. Confirm the MCP tools are exactly `wiki_recall`, `wiki_get`, `wiki_upsert`,
    `wiki_list`, and `wiki_spec`; call `wiki_list(include_status=true)` for status.
-3. Ask a question covered by your wiki to confirm `wiki_recall(query=...)` runs,
-   or invoke `shared-spec-vault` explicitly when maintaining shared specs.
+3. Ask a question covered by your wiki to confirm `wiki_recall(query=...)` runs;
+   use the skill's shared-spec reference when maintaining shared specs.
 
 ## Upgrade & uninstall
 

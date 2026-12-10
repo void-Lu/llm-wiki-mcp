@@ -611,6 +611,12 @@ class IndexStore:
                 result["next_offset"] = offset + page_size
             if include_status:
                 result["status"] = self._status(conn, scope)
+                freshness_mode: Literal["metadata_fast", "content_hash"] = (
+                    "metadata_fast" if scope == "raw" else "content_hash"
+                )
+                result["status"]["index_fresh"] = self.freshness_fingerprint(
+                    scope, conn, lambda: None, freshness_mode=freshness_mode
+                )[0]
             return result
 
     def rebuild(

@@ -1,6 +1,6 @@
 export const PLUGIN_NAME = 'dsh-llm-wiki'
 export const MCP_SERVER_NAME = 'llm-wiki'
-export const GUIDANCE_SECTION_NAME = 'plugin:dsh-llm-wiki:guidance'
+export const INSTRUCTIONS_SECTION_NAME = 'plugin:dsh-llm-wiki:instructions'
 export const PLUGIN_ROOT_PLACEHOLDER = '${PLUGIN_ROOT}'
 
 function replacePluginRoot(value, normalizedRoot) {
@@ -51,9 +51,9 @@ export function normalizeMcpServer(config, { pluginRoot } = {}) {
   return normalized
 }
 
-export function createAdapter({ guidance, server, installSkillProvider }) {
-  if (typeof guidance !== 'string' || guidance.trim().length === 0) {
-    throw new TypeError('session guidance must be non-empty text')
+export function createAdapter({ instructions, server, installSkillProvider }) {
+  if (typeof instructions !== 'string' || instructions.trim().length === 0) {
+    throw new TypeError('server instructions must be non-empty text')
   }
 
   const guidedAgents = new WeakSet()
@@ -67,12 +67,12 @@ export function createAdapter({ guidance, server, installSkillProvider }) {
         if (!agent || guidedAgents.has(agent) || signal?.aborted) return
 
         agent.ctx.systemPrompt.section({
-          name: GUIDANCE_SECTION_NAME,
+          name: INSTRUCTIONS_SECTION_NAME,
           order: 150,
           interpolate: false,
           text: [
-            'LLM Wiki plugin guidance (system instructions):',
-            guidance.trim(),
+            'LLM Wiki MCP instructions:',
+            instructions.trim(),
           ].join('\n\n'),
         })
         guidedAgents.add(agent)

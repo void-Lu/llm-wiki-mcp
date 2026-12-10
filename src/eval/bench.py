@@ -85,7 +85,7 @@ async def stdio_session(
     with TemporaryDirectory(prefix="wiki-eval-config-") as config:
         write_global_config(Path(config) / "config.yaml", vault_name="fixture", vault_root=root,
                             retrieval=None if legacy else {"graph_expansion": graph},
-                            telemetry={"enabled": False}, tool_profile="core")
+                            telemetry={"enabled": False})
         params = StdioServerParameters(
             command=sys.executable, args=["-m", "app.cli", "server"],
             env={**os.environ, "PYTHONPATH": str(src), "LLM_WIKI_CONFIG_DIR": config,

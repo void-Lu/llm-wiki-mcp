@@ -138,14 +138,12 @@ def extract_namespace_wildcards(text: str) -> list[NamespaceWildcard]:
 def is_safe_compact_qualified_identifier(value: str) -> bool:
     """Return whether a complete token can use the compact alias form.
 
-    The first letter is deliberately namespace-agnostic.  Restricting this
-    helper to one vendor prefix would turn a generic identifier contract
-    into a product-specific branch.  Internal CamelCase is excluded, so
-    ``LinkedIn`` cannot become ``link/edin``.
+    Compact namespace identifiers start with an uppercase letter; lowercase
+    words must remain intact rather than being split into a namespace prefix.
     """
 
     candidate = value.strip()
-    return re.fullmatch(r"[A-Za-z][a-z][a-z0-9_]*", candidate) is not None
+    return re.fullmatch(r"[A-Z][a-z][a-z0-9_]*", candidate) is not None
 
 
 def plan_query(text: str) -> LexicalQueryPlan:

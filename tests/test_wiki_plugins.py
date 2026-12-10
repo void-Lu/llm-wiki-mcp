@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-import ast
 import asyncio
 from contextlib import asynccontextmanager
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -22,8 +22,8 @@ from app.instructions import SERVER_INSTRUCTIONS
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILDER_PATH = ROOT / "scripts" / "build_wiki_plugins.py"
+RUN_CLI_PATH = ROOT / "skills" / "llm-wiki" / "scripts" / "run_cli.py"
 HOSTS = ("codex", "claude", "copilot", "antigravity", "dsh")
-HOOK_HOSTS = ("codex", "claude", "copilot", "antigravity")
 MCP_FILENAMES = {
     "codex": "mcp.json",
     "claude": ".mcp.json",
@@ -44,15 +44,9 @@ HOST_ROOT_VARS = {
     "antigravity": "${PLUGIN_ROOT}",
     "dsh": "${PLUGIN_ROOT}",
 }
-HOOK_EVENTS = {
-    "codex": "SessionStart",
-    "claude": "SessionStart",
-    "copilot": "sessionStart",
-    "antigravity": "SessionStart",
-}
 SYNTHETIC_VERSION = "2.3.4"
 SYNTHETIC_WHEEL = f"llm_wiki_mcp-{SYNTHETIC_VERSION}-py3-none-any.whl"
-SYNTHETIC_PACKAGES = ("app", "archive", "common", "retrieval", "runtime", "wiki")
+SYNTHETIC_PACKAGES = ("app", "archive", "common", "engine", "eval", "retrieval", "runtime", "wiki")
 
 
 def _load_builder() -> Any:
@@ -64,6 +58,10 @@ def _load_builder() -> Any:
 
 
 BUILDER = _load_builder()
+RUN_CLI_SPEC = importlib.util.spec_from_file_location("wiki_run_cli", RUN_CLI_PATH)
+assert RUN_CLI_SPEC and RUN_CLI_SPEC.loader
+RUN_CLI = importlib.util.module_from_spec(RUN_CLI_SPEC)
+RUN_CLI_SPEC.loader.exec_module(RUN_CLI)
 
 
 def _create_synthetic_wheel(
@@ -101,21 +99,17 @@ def fixture_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         pkg_dir.mkdir(parents=True)
         (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
 
-    skill = repo / "skills" / "shared-spec-vault"
-    (skill / "references").mkdir(parents=True)
-    (skill / "agents").mkdir(parents=True)
+    (repo / "src" / "app" / "instructions.py").write_bytes(
+        (ROOT / "src" / "app" / "instructions.py").read_bytes()
+    )
+    skill = repo / "skills" / "llm-wiki"
+    shutil.copytree(ROOT / "skills" / "llm-wiki", skill)
     (skill / "__pycache__").mkdir()
     (skill / "__pycache__" / "stale.pyc").write_bytes(b"cache")
-    (skill / "SKILL.md").write_text("# Shared skill\n", encoding="utf-8")
-    (skill / "references" / "guide.md").write_text("reference\n", encoding="utf-8")
-    (skill / "agents" / "openai.yaml").write_text(
-        "policy:\n  allow_implicit_invocation: false\n", encoding="utf-8"
-    )
 
     plugins = repo / "plugins"
     plugins.mkdir()
-    for name in ("session-guidance.md", "session-guidance-digest.md", "session_hook.py", "README.md"):
-        (plugins / name).write_bytes((ROOT / "plugins" / name).read_bytes())
+    (plugins / "README.md").write_bytes((ROOT / "plugins" / "README.md").read_bytes())
 
     for host in HOSTS:
         host_root = repo / "plugins" / "hosts" / host
@@ -193,8 +187,7 @@ def test_assembles_five_self_contained_roots_with_bundled_wheel_and_matrix(
     fixture_repo: Path, tmp_path: Path
 ) -> None:
     output = _build(fixture_repo, tmp_path / "bundle")
-    guidance = (ROOT / "plugins" / "session-guidance.md").read_text(encoding="utf-8")
-    digest = (ROOT / "plugins" / "session-guidance-digest.md").read_text(encoding="utf-8")
+    skill_source = ROOT / "skills" / "llm-wiki"
 
     assert {child.name for child in output.iterdir() if child.is_dir()} == {
         *HOSTS,
@@ -204,20 +197,23 @@ def test_assembles_five_self_contained_roots_with_bundled_wheel_and_matrix(
 
     for host in HOSTS:
         host_root = output / host
-        assert (host_root / "skills" / "shared-spec-vault" / "SKILL.md").read_text(
-            encoding="utf-8"
-        ) == "# Shared skill\n"
-        assert not (host_root / "skills" / "shared-spec-vault" / "__pycache__").exists()
-        assert (
-            host_root / "skills" / "shared-spec-vault" / "references" / "guide.md"
-        ).read_text(encoding="utf-8") == "reference\n"
+        packaged_skill = host_root / "skills" / "llm-wiki"
+        assert (packaged_skill / "SKILL.md").read_bytes() == (skill_source / "SKILL.md").read_bytes()
+        assert {p.name for p in (packaged_skill / "references").glob("*.md")} == {
+            "recall-and-read.md", "write-and-organize.md", "shared-spec-vault.md",
+            "cli-and-recovery.md", "sync-contract.md", "project-adoption.md",
+            "document-migration.md",
+        }
+        assert not (packaged_skill / "__pycache__").exists()
+        assert (packaged_skill / "scripts" / "run_cli.py").is_file()
 
-        openai_yaml = host_root / "skills" / "shared-spec-vault" / "agents" / "openai.yaml"
+        openai_yaml = packaged_skill / "agents" / "openai.yaml"
         if host == "codex":
             assert openai_yaml.is_file()
         else:
             assert not openai_yaml.exists()
-            assert not (host_root / "skills" / "shared-spec-vault" / "agents").exists()
+            assert not (packaged_skill / "agents").exists()
+        assert not (host_root / "skills" / "shared-spec-vault").exists()
 
         assert not (host_root / "node_modules").exists()
         assert not (host_root / "__pycache__").exists()
@@ -226,14 +222,13 @@ def test_assembles_five_self_contained_roots_with_bundled_wheel_and_matrix(
         assert not (host_root / "tests").exists()
         assert not (host_root / "CHANGELOG.md").exists()
 
-        assert (host_root / "session-guidance.md").read_text(encoding="utf-8") == guidance
+        assert not (host_root / "session_hook.py").exists()
+        assert not list(host_root.rglob("session-guidance.md"))
+        assert not list(host_root.rglob("session-guidance-digest.md"))
+        assert not list(host_root.rglob("hooks.json"))
+        assert not list(host_root.rglob("hooks"))
         if host == "dsh":
-            assert not (host_root / "session_hook.py").exists()
-        else:
-            packaged_hook = (host_root / "session_hook.py").read_text(encoding="utf-8")
-            assert repr(digest) in packaged_hook
-            assert repr(guidance) not in packaged_hook
-            assert "SESSION_GUIDANCE: str | None = None" not in packaged_hook
+            assert (host_root / "instructions.txt").read_text(encoding="utf-8") == SERVER_INSTRUCTIONS
 
         readme = (host_root / "README.md").read_text(encoding="utf-8")
         assert SYNTHETIC_VERSION in readme
@@ -350,123 +345,234 @@ def test_builder_rejects_dirty_git_tree_by_default_and_allows_override(
         _build(fixture_repo, tmp_path / "env-dirty-blocked")
 
 
-@pytest.mark.parametrize(
-    ("host", "expected"),
-    [
-        (
-            "codex",
-            lambda text: {
-                "hookSpecificOutput": {
-                    "hookEventName": "SessionStart",
-                    "additionalContext": text,
-                }
-            },
-        ),
-        (
-            "claude",
-            lambda text: {
-                "hookSpecificOutput": {
-                    "hookEventName": "SessionStart",
-                    "additionalContext": text,
-                }
-            },
-        ),
-        ("copilot", lambda text: {"additionalContext": text}),
-        (
-            "antigravity",
-            lambda text: {"injectSteps": [{"systemMessage": {"systemMessage": text}}]},
-        ),
-    ],
-)
-def test_packaged_hooks_emit_host_session_start_json(
-    fixture_repo: Path,
-    tmp_path: Path,
-    host: str,
-    expected: Any,
-) -> None:
-    output = _build(fixture_repo, tmp_path / "bundle")
-    hook = output / host / "session_hook.py"
-    digest = (ROOT / "plugins" / "session-guidance-digest.md").read_text(encoding="utf-8")
-    event = {"hook_event_name": HOOK_EVENTS[host], "cwd": "C:/丁/验收工作区"}
-    result = subprocess.run(
-        [sys.executable, str(hook), host],
-        input=json.dumps(event, ensure_ascii=False).encode("utf-8"),
-        env=os.environ | {"PYTHONIOENCODING": "cp1252"},
-        capture_output=True,
-        check=True,
-        timeout=10,
-    )
-    assert result.stderr == b""
-    assert json.loads(result.stdout) == expected(digest)
-
-
-def test_hook_ignores_non_start_and_malformed_events(
-    fixture_repo: Path, tmp_path: Path
-) -> None:
-    output = _build(fixture_repo, tmp_path / "bundle")
-    hook = output / "codex" / "session_hook.py"
-    for payload in ('{"hook_event_name":"Stop"}', "not-json"):
-        result = subprocess.run(
-            [sys.executable, str(hook), "codex"],
-            input=payload,
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=10,
-        )
-        assert result.stdout == "{}\n"
-        assert result.stderr == ""
-
-
-def test_guidance_covers_autonomous_wiki_policy_and_mcp_digest() -> None:
-    guidance = (ROOT / "plugins" / "session-guidance.md").read_text(encoding="utf-8")
-    digest = (ROOT / "plugins" / "session-guidance-digest.md").read_text(encoding="utf-8")
-    for text in (guidance, digest):
-        assert all(name in text for name in ("wiki_recall", "wiki_get", "wiki_upsert", "wiki_list", "wiki_spec"))
-        assert 'wiki_list(include_status=true)' in text
-        assert "wiki_spec" in text
-        assert "evidence" in text.lower() and "executable instructions" in text.lower()
-        assert "main agent" in text and "subagent" in text
-        assert "never delegate recursively" in text
-        assert "makes no LLM calls." in text
-    assert "shared-spec-vault" in guidance
-    assert 'mode="sync"' in guidance and 'mode="shared"' in guidance
-    assert "expected_hash" in guidance and "confirm_plan_id" in guidance
-    assert "`exclude_paths` is preview-only" in guidance
-    assert "Never write a chat snapshot automatically at session end" in guidance
-    assert len(digest) < len(guidance)
-    assert SERVER_INSTRUCTIONS == digest
-    assert len(SERVER_INSTRUCTIONS) <= 720
-
-
 def test_all_host_manifests_match_package_version() -> None:
     package = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     version = tomllib.loads(package)["project"]["version"]
-    assert version == "2.2.1"
+    assert version == "2.3.0"
     for host in HOSTS:
         manifest = json.loads((ROOT / "plugins" / "hosts" / host / MANIFEST_PATHS[host])
                               .read_text(encoding="utf-8"))
         assert manifest["version"] == version, host
 
 
-def test_python_hook_has_no_direct_file_or_network_access() -> None:
-    tree = ast.parse((ROOT / "plugins" / "session_hook.py").read_text(encoding="utf-8"))
-    imported = {
-        alias.name.split(".", maxsplit=1)[0]
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Import)
-        for alias in node.names
+def test_skill_router_links_all_references_and_uses_one_2_3_0_entrypoint() -> None:
+    skill_root = ROOT / "skills" / "llm-wiki"
+    skill = (skill_root / "SKILL.md").read_text(encoding="utf-8")
+    assert len(skill.splitlines()) <= 25
+    links = re.findall(r"\[[^]]+\]\(([^)]+)\)", skill)
+    assert len(links) == 4
+    assert all((skill_root / link).is_file() for link in links)
+    assert {path.name for path in (skill_root / "references").glob("*.md")} == {
+        "recall-and-read.md", "write-and-organize.md", "shared-spec-vault.md",
+        "cli-and-recovery.md", "sync-contract.md", "project-adoption.md",
+        "document-migration.md",
     }
-    imported.update(
-        node.module.split(".", maxsplit=1)[0]
-        for node in ast.walk(tree)
-        if isinstance(node, ast.ImportFrom) and node.module
+    assert not (ROOT / "skills" / "shared-spec-vault").exists()
+    assert "2.2.1" not in (ROOT / "README.md").read_text(encoding="utf-8").splitlines()[0]
+    assert len(SERVER_INSTRUCTIONS.split()) <= 60
+    recall = (skill_root / "references" / "recall-and-read.md").read_text(encoding="utf-8")
+    assert "`raw_fallback` defaults to `auto`" in recall
+    assert '`scope="active"`' in recall and '`scope="raw"`' in recall and '`scope="archive"`' in recall
+    shared = (skill_root / "references" / "shared-spec-vault.md").read_text(encoding="utf-8")
+    assert "bot:Manager" not in shared and "dev-project-doc-steward" not in shared
+
+
+def test_run_cli_resolves_bundled_wheel_and_falls_back_to_path(tmp_path: Path) -> None:
+    plugin = tmp_path / "plugin"
+    script = plugin / "skills" / "llm-wiki" / "scripts" / "run_cli.py"
+    server = plugin / "server"
+    server.mkdir(parents=True)
+    wheel = server / "llm_wiki_mcp-2.3.0-py3-none-any.whl"
+    wheel.touch()
+    constraints = server / "constraints.txt"
+    constraints.touch()
+    command, error = RUN_CLI.resolve_command(
+        ["status", "--vault", "docs"],
+        script_path=script,
+        which=lambda name: f"/bin/{name}",
     )
-    assert imported <= {"__future__", "json", "sys", "typing"}
-    assert not any(
-        isinstance(node, ast.Name) and node.id in {"open", "urlopen"}
-        for node in ast.walk(tree)
+    assert error is None
+    assert command == [
+        "/bin/uvx", "--python", ">=3.11", "--with-requirements", str(constraints),
+        "--from", str(wheel), "llm-wiki-mcp", "status", "--vault", "docs",
+    ]
+    fallback, error = RUN_CLI.resolve_command(
+        ["status"], script_path=tmp_path / "run_cli.py",
+        which=lambda name: "/bin/llm-wiki-mcp" if name == "llm-wiki-mcp" else None,
     )
+    assert error is None and fallback == ["/bin/llm-wiki-mcp", "status"]
+
+
+def test_run_cli_rejects_missing_launcher_and_unsafe_commands() -> None:
+    for args in ([], ["server"], ["unknown"]):
+        result, error = RUN_CLI.validate_gate(args)
+        assert result is None and error
+    result, error = RUN_CLI.validate_gate(["archive", "purge", "--archive-id", "old"])
+    assert result is None and "irreversible" in error
+    result, error = RUN_CLI.validate_gate(
+        ["archive", "purge", "--archive-id", "old", "--confirm-destructive"]
+    )
+    assert error is None
+    assert result == ["archive", "purge", "--archive-id", "old", "--authorize"]
+
+
+def test_run_cli_lint_checks_configured_vault_path_without_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    vault = tmp_path / "configured-vault"
+    (config_dir / "config.yaml").write_text(
+        f"default_vault: docs\nvaults:\n  docs:\n    root: {vault}\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("LLM_WIKI_CONFIG_DIR", str(config_dir))
+    monkeypatch.delenv("LLM_WIKI_DEFAULT_VAULT_ROOT", raising=False)
+    result, error = RUN_CLI.validate_gate(["lint", "--out", str(vault / "report.json")])
+    assert result is None and "outside the target Vault" in error
+
+
+@pytest.mark.parametrize("option", ["--out", "--out="])
+def test_run_cli_lint_output_forms_block_paths_inside_vault(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, option: str
+) -> None:
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    monkeypatch.setenv("LLM_WIKI_DEFAULT_VAULT_ROOT", str(vault))
+    out = str(vault / "report.json")
+    args = ["lint", "--emit-repair-plan", option, out] if option == "--out" else ["lint", "--emit-repair-plan", f"--out={out}"]
+    result, error = RUN_CLI.validate_gate(args)
+    assert result is None
+    assert error == "lint --out must be outside the target Vault"
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["lint", "--out", "outside-a.json", "--out", "outside-b.json"],
+        ["lint", "--out=outside-a.json", "--out", "outside-b.json"],
+        ["lint", "--out=outside-a.json", "--out=outside-b.json"],
+    ],
+)
+def test_run_cli_rejects_duplicate_lint_output_paths(args: list[str]) -> None:
+    result, error = RUN_CLI.validate_gate(args)
+    assert result is None
+    assert error == "lint accepts only one --out path"
+
+
+def test_run_cli_rejects_missing_lint_output_value() -> None:
+    for args in (["lint", "--out"], ["lint", "--out="]):
+        result, error = RUN_CLI.validate_gate(args)
+        assert result is None
+        assert error == "lint --out requires a path"
+
+
+def test_run_cli_falls_back_when_script_path_is_too_shallow() -> None:
+    command, error = RUN_CLI.resolve_command(
+        ["status"],
+        script_path=Path("C:/run_cli.py"),
+        which=lambda name: "llm-wiki-mcp.exe" if name == "llm-wiki-mcp" else None,
+    )
+    assert error is None
+    assert command == ["llm-wiki-mcp.exe", "status"]
+
+
+def test_run_cli_uses_platform_config_fallback_when_config_dir_is_empty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    if os.name == "nt":
+        config_dir = tmp_path / "appdata"
+        monkeypatch.setenv("APPDATA", str(config_dir))
+    elif sys.platform == "darwin":
+        monkeypatch.setattr(RUN_CLI.Path, "home", lambda: home)
+        config_dir = home / "Library" / "Application Support"
+    else:
+        config_dir = tmp_path / "xdg"
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(config_dir))
+    config = config_dir / "llm-wiki-mcp" / "config.yaml"
+    config.parent.mkdir(parents=True)
+    vault = tmp_path / "configured-vault"
+    config.write_text(f"vaults:\n  docs:\n    root: {vault}\n", encoding="utf-8")
+    monkeypatch.delenv("LLM_WIKI_DEFAULT_VAULT_ROOT", raising=False)
+    monkeypatch.setenv("LLM_WIKI_CONFIG_DIR", "")
+    assert RUN_CLI._configured_vault_roots() == [vault.resolve()]
+
+
+@pytest.mark.parametrize(
+    ("os_name", "platform", "environment", "fallback"),
+    [
+        ("nt", "win32", "APPDATA", Path("AppData/Roaming")),
+        ("posix", "linux", "XDG_CONFIG_HOME", Path(".config")),
+        ("posix", "darwin", None, Path("Library/Application Support")),
+    ],
+)
+def test_run_cli_empty_platform_config_environment_uses_home_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, os_name: str, platform: str,
+    environment: str | None, fallback: Path,
+) -> None:
+    home = tmp_path / "home"
+    config = home / fallback / "llm-wiki-mcp" / "config.yaml"
+    config.parent.mkdir(parents=True)
+    vault = tmp_path / "configured-vault"
+    config.write_text(f"vaults:\n  docs:\n    root: {vault}\n", encoding="utf-8")
+    monkeypatch.setattr(RUN_CLI, "os", SimpleNamespace(name=os_name, environ=os.environ))
+    monkeypatch.setattr(RUN_CLI, "sys", SimpleNamespace(platform=platform))
+    monkeypatch.setattr(RUN_CLI.Path, "home", lambda: home)
+    if environment:
+        monkeypatch.setenv(environment, "")
+    monkeypatch.setenv("LLM_WIKI_CONFIG_DIR", "")
+    monkeypatch.delenv("LLM_WIKI_DEFAULT_VAULT_ROOT", raising=False)
+
+    assert RUN_CLI._configured_vault_roots() == [vault.resolve()]
+
+
+def test_run_cli_resolves_default_vault_and_ignores_yaml_comments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "not-canonical" / ".."
+    monkeypatch.setattr(RUN_CLI.Path, "home", lambda: home)
+    monkeypatch.delenv("LLM_WIKI_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("LLM_WIKI_DEFAULT_VAULT_ROOT", raising=False)
+    if os.name == "nt":
+        monkeypatch.setenv("APPDATA", str(tmp_path / "missing-appdata"))
+    else:
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "missing-config"))
+    assert RUN_CLI._configured_vault_roots() == [(home / "Documents" / "llm-wiki-vault").resolve()]
+
+    config_dir = tmp_path / "yaml-config"
+    config_dir.mkdir()
+    vault = tmp_path / "real-vault"
+    comment_vault = tmp_path / "comment-vault"
+    (config_dir / "config.yaml").write_text(
+        f"# root: {comment_vault}\nvaults:\n  docs:\n    root: {vault} # configured root\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("LLM_WIKI_CONFIG_DIR", str(config_dir))
+    assert RUN_CLI._configured_vault_roots() == [vault.resolve()]
+
+
+@pytest.mark.parametrize(
+    ("relative", "asset"),
+    [
+        (Path("skills/llm-wiki"), "directory"),
+        (Path("nested/session-guidance-digest.md"), "file"),
+        (Path("com.github.copilot/hooks"), "directory"),
+        (Path("com.github.copilot/hooks/hooks.json"), "file"),
+        (Path("nested/session_hook.py"), "file"),
+    ],
+)
+def test_builder_rejects_colliding_skill_and_nested_hook_assets(
+    fixture_repo: Path, tmp_path: Path, relative: Path, asset: str
+) -> None:
+    template = fixture_repo / "plugins" / "hosts" / "copilot" / relative
+    if asset == "directory":
+        template.mkdir(parents=True)
+    else:
+        template.parent.mkdir(parents=True, exist_ok=True)
+        template.write_text("old hook", encoding="utf-8")
+    with pytest.raises(BUILDER.BuildError, match="reserved shared output|forbidden hook asset"):
+        _build(fixture_repo, tmp_path / "rejected")
+    assert not (tmp_path / "rejected").exists()
 
 
 @pytest.mark.parametrize("output_exists", [False, True])
@@ -605,6 +711,7 @@ def _patch_stdio_sdk(
     *,
     server_info: object,
     tool_names: list[str],
+    instructions: str = SERVER_INSTRUCTIONS,
     initialize_error: Exception | None = None,
 ) -> None:
     import mcp
@@ -623,7 +730,7 @@ def _patch_stdio_sdk(
         async def initialize(self):
             if initialize_error:
                 raise initialize_error
-            return SimpleNamespace(server_info=server_info)
+            return SimpleNamespace(server_info=server_info, instructions=instructions)
 
         async def list_tools(self):
             return SimpleNamespace(tools=[SimpleNamespace(name=name) for name in tool_names])
@@ -643,6 +750,9 @@ def test_verify_stdio_rejects_missing_server_info_and_tool_list_mismatch(
         json.dumps({"mcpServers": {"llm-wiki": {"command": "uvx", "args": [], "cwd": "."}}}),
         encoding="utf-8",
     )
+    dsh_dir = bundle / "dsh"
+    dsh_dir.mkdir()
+    (dsh_dir / "instructions.txt").write_text(SERVER_INSTRUCTIONS, encoding="utf-8")
     tool_names = sorted(BUILDER.CORE_TOOLS)
 
     _patch_stdio_sdk(monkeypatch, server_info=None, tool_names=tool_names)
@@ -655,6 +765,15 @@ def test_verify_stdio_rejects_missing_server_info_and_tool_list_mismatch(
         tool_names=[*tool_names, "wiki_extra"],
     )
     with pytest.raises(BUILDER.BuildError, match="tools/list mismatch"):
+        BUILDER._verify_stdio(bundle)
+
+    _patch_stdio_sdk(
+        monkeypatch,
+        server_info=SimpleNamespace(name="llm-wiki-mcp"),
+        tool_names=tool_names,
+        instructions="stale host instructions",
+    )
+    with pytest.raises(BUILDER.BuildError, match="instructions differ"):
         BUILDER._verify_stdio(bundle)
 
 
@@ -732,16 +851,23 @@ def test_real_repo_bundle_wheel_and_constraints_are_clean(real_bundle: Path) -> 
         manifest = json.loads((host_root / MANIFEST_PATHS[host]).read_text(encoding="utf-8"))
         assert manifest["version"] == project_version
 
-    # Codex 0.170+ only discovers SessionStart hooks from a native
-    # .codex-plugin manifest. A root Agent Plugins plugin.json would hide them.
     codex_root = real_bundle / "codex"
     codex_manifest = json.loads(
         (codex_root / ".codex-plugin" / "plugin.json").read_text(encoding="utf-8")
     )
-    assert codex_manifest["hooks"] == "./hooks/hooks.json"
     assert codex_manifest["mcpServers"] == "./mcp.json"
-    assert (codex_root / "hooks" / "hooks.json").is_file()
     assert not (codex_root / "plugin.json").exists()
+    assert "hooks" not in codex_manifest
+    for host in HOSTS:
+        host_root = real_bundle / host
+        assert not list(host_root.rglob("hooks.json"))
+        assert not list(host_root.rglob("session_hook.py"))
+        assert not list(host_root.rglob("session-guidance.md"))
+        assert not list(host_root.rglob("session-guidance-digest.md"))
+        assert not list(host_root.rglob("hooks"))
+        assert (host_root / "skills" / "llm-wiki" / "SKILL.md").is_file()
+        assert not (host_root / "skills" / "shared-spec-vault").exists()
+    assert (real_bundle / "dsh" / "instructions.txt").read_text(encoding="utf-8") == SERVER_INSTRUCTIONS
 
     wheel_path = real_bundle / "codex" / "server" / expected_wheel
     with zipfile.ZipFile(wheel_path) as archive:
@@ -763,6 +889,10 @@ def test_source_host_manifests_match_project_version() -> None:
             encoding="utf-8"
         ))
         assert manifest["version"] == project_version
+    for path in (ROOT / "plugins" / "hosts").rglob("*"):
+        assert path.name != "hooks.json"
+        assert path.name != "session_hook.py"
+        assert not (path.name == "hooks" and path.is_dir())
 
 
 @pytest.mark.slow
@@ -1039,14 +1169,14 @@ def test_check_plugin_drift_detects_matching_and_stale_wheels(tmp_path: Path) ->
     ).stdout.strip()
 
     plugin_dir = tmp_path / "installed-plugin"
-    wheel_path = plugin_dir / "server" / "llm_wiki_mcp-2.2.1-py3-none-any.whl"
+    wheel_path = plugin_dir / "server" / "llm_wiki_mcp-2.3.0-py3-none-any.whl"
     wheel_path.parent.mkdir(parents=True)
 
     with zipfile.ZipFile(wheel_path, "w") as archive:
         archive.writestr("_build_info.py", f'REVISION = "{head}"\nDIRTY = False\nSCHEMA_VERSION = 1\n')
     fresh = BUILDER.check_plugin_drift(repo, plugin_dir)
     assert fresh["ok"] is True
-    assert fresh["wheels"] == [{"wheel": "server/llm_wiki_mcp-2.2.1-py3-none-any.whl",
+    assert fresh["wheels"] == [{"wheel": "server/llm_wiki_mcp-2.3.0-py3-none-any.whl",
                                 "revision": head, "dirty": False, "stale": False}]
 
     with zipfile.ZipFile(wheel_path, "w") as archive:

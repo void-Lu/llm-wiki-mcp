@@ -205,6 +205,7 @@ def test_registry_decodes_profiles_and_redacts_public_status(tmp_path: Path) -> 
     status: dict[str, Any] = registry.public_status(resolved)
 
     assert resolved.settings.retrieval.lexical_enabled is True
+    assert "tool_profile" not in status
     assert status["telemetry"]["retention_days"] == 30
     assert "embedding" not in status["retrieval"]
     assert resolved.settings.retrieval.execution.max_concurrency == 4
@@ -214,6 +215,27 @@ def test_registry_decodes_profiles_and_redacts_public_status(tmp_path: Path) -> 
         "mode": "off",
         "policy_version": "query-quality-policy-v0",
     }
+
+
+def test_removed_tool_profile_is_rejected_with_migration_guidance(tmp_path: Path) -> None:
+    vault = _make_vault(tmp_path / "vault")
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(yaml.safe_dump({
+        "schema_version": 1,
+        "default_vault": "primary",
+        "tool_profile": "core",
+        "vaults": {"primary": {"root": str(vault)}},
+    }), encoding="utf-8")
+
+    with pytest.raises(RuntimeConfigError) as exc_info:
+        ConfigRegistry.from_file(config_path)
+
+    assert exc_info.value.code == "invalid_config"
+    assert "remove it" in str(exc_info.value)
+    assert "all five public MCP tools" in str(exc_info.value)
+    assert "--profile" not in str(exc_info.value)
+    assert "LLM_WIKI_PROFILE" not in str(exc_info.value)
+    assert str(config_path) not in str(exc_info.value)
 
 
 def test_registry_decodes_quality_gate_into_immutable_snapshot(tmp_path: Path) -> None:

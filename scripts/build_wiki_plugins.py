@@ -19,7 +19,6 @@ from pathlib import Path
 from typing import Any, Sequence
 
 HOSTS = ("codex", "claude", "copilot", "antigravity", "dsh")
-HOOK_HOSTS = frozenset({"codex", "claude", "copilot", "antigravity"})
 OPENAI_AGENT_META_HOSTS = frozenset({"codex"})
 SHARED_README_HOSTS = frozenset({"codex", "claude", "copilot", "antigravity"})
 HOST_PLUGIN_ROOT_VARS = {
@@ -28,10 +27,7 @@ HOST_PLUGIN_ROOT_VARS = {
     "antigravity": "${PLUGIN_ROOT}",
     "dsh": "${PLUGIN_ROOT}",
 }
-# Codex 0.170+ hook loader ignores Agent Plugins root manifests, even when they
-# declare extensions.com.openai.hooks. A root plugin.json can also hide hooks
-# from a .codex-plugin overlay. Keep the Codex bundle on a native
-# .codex-plugin/plugin.json with top-level hooks (and no root plugin.json).
+# Keep Codex on its native .codex-plugin manifest, alongside mcp.json.
 HOST_MANIFEST_PATHS = {
     "codex": Path(".codex-plugin") / "plugin.json",
     "claude": Path(".claude-plugin") / "plugin.json",
@@ -43,7 +39,6 @@ DEFAULT_SERVER_COMMAND = "llm-wiki-mcp-server"
 CORE_TOOLS = frozenset({"wiki_recall", "wiki_get", "wiki_upsert", "wiki_list", "wiki_spec"})
 DIST_NAME = "llm_wiki_mcp"
 MCP_CONFIG_NAMES = {".mcp.json", "mcp.json", "mcp_config.json"}
-HOOK_GUIDANCE_MARKER = "SESSION_GUIDANCE: str | None = None  # build-time embed"
 SERVER_DIR_NAME = "server"
 CONSTRAINTS_FILENAME = "constraints.txt"
 PYTHON_SPEC = ">=3.11"
@@ -316,6 +311,11 @@ def _verify_stdio(bundle_root: Path) -> None:
                 raise BuildError("stdio initialize returned no server_info.name")
             listed = await session.list_tools()
             actual_tools = {tool.name for tool in listed.tools}
+            expected_instructions = (bundle_root / "dsh" / "instructions.txt").read_text(
+                encoding="utf-8"
+            )
+            if initialized.instructions != expected_instructions:
+                raise BuildError("stdio initialize instructions differ from the shared plugin pointer")
             if actual_tools != expected_tools:
                 raise BuildError(
                     "stdio tools/list mismatch "
@@ -405,14 +405,19 @@ def _render_readme(template: str, *, version: str, wheel_name: str) -> str:
     )
 
 
-def _embed_guidance(hook_source: str, guidance: str) -> str:
-    if hook_source.count(HOOK_GUIDANCE_MARKER) != 1:
-        raise BuildError("session_hook.py must contain exactly one guidance embed marker")
-    return hook_source.replace(
-        HOOK_GUIDANCE_MARKER,
-        f"SESSION_GUIDANCE: str | None = {guidance!r}",
-        1,
-    )
+def _server_instructions(root: Path) -> str:
+    source = (root / "src" / "app" / "instructions.py").read_text(encoding="utf-8")
+    tree = ast.parse(source, filename="instructions.py")
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == "SERVER_INSTRUCTIONS"
+            for target in node.targets
+        ):
+            value = ast.literal_eval(node.value)
+            if isinstance(value, str) and value:
+                return value
+            break
+    raise BuildError("src/app/instructions.py must define literal SERVER_INSTRUCTIONS")
 
 
 def _prune_non_codex_skill_metadata(skill_dest: Path) -> None:
@@ -422,6 +427,30 @@ def _prune_non_codex_skill_metadata(skill_dest: Path) -> None:
     agents_dir = skill_dest / "agents"
     if agents_dir.is_dir() and not any(agents_dir.iterdir()):
         agents_dir.rmdir()
+
+
+def _validate_host_template(host: str, template: Path) -> None:
+    reserved = (
+        template / "session-guidance.md",
+        template / "session-guidance-digest.md",
+        template / "session_hook.py",
+        template / "instructions.txt",
+        template / "skills" / "shared-spec-vault",
+        template / "skills" / "llm-wiki",
+        template / SERVER_DIR_NAME,
+    )
+    for path in reserved:
+        if path.exists():
+            raise BuildError(
+                f"host template {host} contains reserved shared output: {path.relative_to(template)}"
+            )
+    for path in template.rglob("*"):
+        if (path.name == "hooks" and path.is_dir()) or path.name in {
+            "hooks.json", "session_hook.py", "session-guidance.md", "session-guidance-digest.md",
+        }:
+            raise BuildError(
+                f"host template {host} contains forbidden hook asset: {path.relative_to(template)}"
+            )
 
 
 def _write_marketplaces(output_root: Path, *, version: str) -> None:
@@ -501,38 +530,21 @@ def build_plugins(
     if missing:
         raise BuildError(f"missing host templates: {', '.join(missing)}")
 
-    skill_source = root / "skills" / "shared-spec-vault"
-    guidance_source = root / "plugins" / "session-guidance.md"
-    digest_source = root / "plugins" / "session-guidance-digest.md"
-    hook_source_path = root / "plugins" / "session_hook.py"
+    skill_source = root / "skills" / "llm-wiki"
     shared_readme_source = root / "plugins" / "README.md"
-    for source in (skill_source, guidance_source, digest_source, hook_source_path, shared_readme_source):
+    for source in (skill_source, shared_readme_source):
         if not source.exists():
             raise BuildError(f"missing shared package source: {source.relative_to(root)}")
 
     for host, template in templates.items():
-        reserved_entries = [
-            template / "session-guidance.md",
-            template / "session_hook.py",
-            template / "skills" / "shared-spec-vault",
-            template / SERVER_DIR_NAME,
-        ]
-        if host in SHARED_README_HOSTS:
-            reserved_entries.append(template / "README.md")
-        for reserved in reserved_entries:
-            if reserved.exists():
-                raise BuildError(
-                    f"host template {host} contains reserved shared output: "
-                    f"{reserved.relative_to(template)}"
-                )
+        _validate_host_template(host, template)
+        if host in SHARED_README_HOSTS and (template / "README.md").exists():
+            raise BuildError(f"host template {host} contains reserved shared output: README.md")
 
     uv_exe = _require_uv()
     _check_working_tree(root, allow_dirty=allow_dirty)
 
-    guidance = guidance_source.read_text(encoding="utf-8")
-    digest = digest_source.read_text(encoding="utf-8")
-    hook_source = hook_source_path.read_text(encoding="utf-8")
-    packaged_hook = _embed_guidance(hook_source, digest)
+    instructions = _server_instructions(root)
     shared_readme_template = shared_readme_source.read_text(encoding="utf-8")
 
     with tempfile.TemporaryDirectory(prefix="llm-wiki-plugin-build-") as build_tmp:
@@ -557,7 +569,7 @@ def build_plugins(
                 ignore=shutil.ignore_patterns(*PACKAGE_IGNORE_PATTERNS),
             )
 
-            skill_dest = host_output / "skills" / "shared-spec-vault"
+            skill_dest = host_output / "skills" / "llm-wiki"
             shutil.copytree(
                 skill_source,
                 skill_dest,
@@ -566,15 +578,8 @@ def build_plugins(
             if host not in OPENAI_AGENT_META_HOSTS:
                 _prune_non_codex_skill_metadata(skill_dest)
 
-            # Full usage markdown is packaged for @-inclusion. SessionStart hooks
-            # embed only the shorter digest so the injected context stays small.
-            (host_output / "session-guidance.md").write_text(
-                guidance, encoding="utf-8"
-            )
-            if host in HOOK_HOSTS:
-                (host_output / "session_hook.py").write_text(
-                    packaged_hook, encoding="utf-8"
-                )
+            if host == "dsh":
+                (host_output / "instructions.txt").write_text(instructions, encoding="utf-8")
 
             readme_dest = host_output / "README.md"
             if host in SHARED_README_HOSTS:

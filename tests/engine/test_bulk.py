@@ -58,7 +58,7 @@ def test_search_fast_paths_skip_hit_preparation_scans():
 
     hit = {"path": "raw/sources/guide.md", "text": "reference", "tier": "fact"}
     assert _prepare_hits(NoScan(), [hit], "", (), lambda: None, "raw") == [hit]
-    assert hit["tier"] == "raw_fallback"
+    assert hit["tier"] == "raw"
     assert _prepare_hits(NoScan(), [], "", (), lambda: None, "active") == []
     active_hit = {"path": "wiki/global/guide.md", "text": "reference", "tier": "fact"}
     assert _prepare_hits(NoScan(), [active_hit], "", (), lambda: None, "active", {"contradicts": {}}) == [active_hit]
@@ -339,12 +339,14 @@ def test_raw_fallback_auto_promote_hint_and_zero_writes(tmp_path):
     after = _files(vault)
     assert first["scope"] == second["scope"] == "raw"
     assert "promote_hint" not in first["hits"][0]
-    assert second["hits"][0]["promote_hint"].startswith("PROMOTE_HINT: raw/sources/guide.md")
-    assert "PROMOTE_HINT: raw/sources/guide.md" in second["hits"][0]["text"]
+    assert "_promote_hint_reserve" not in first["hits"][0]
+    assert second["hits"][0]["promote_hint"] == "PROMOTE_HINT: hit >=2x; distill key facts via wiki_upsert"
+    assert second["hits"][0]["tier"] == "raw_fallback"
+    assert second["hits"][0]["promote_hint"] in second["hits"][0]["text"]
     assert before == after
 
 
-def test_raw_promotion_hint_does_not_change_hit_count_under_budget(tmp_path):
+def test_raw_promotion_hint_is_budgeted_only_when_shown(tmp_path):
     content = "# Xenon Note\n\nThe xenon marker is violet. " + "padding word with details. " * 90
     Store(tmp_path).execute([{
         "op": "ingest_raw", "path": f"raw/sources/note-{number}.md", "content": content,
@@ -352,11 +354,19 @@ def test_raw_promotion_hint_does_not_change_hit_count_under_budget(tmp_path):
     IndexStore(tmp_path).rebuild("active")
     search = SearchEngine(tmp_path)
 
-    first = search.recall("xenon marker violet", raw_fallback=True, limit=2, budget=3200)
-    second = search.recall("xenon marker violet", raw_fallback=True, limit=2, budget=3200)
+    first = search.recall("xenon marker violet", raw_fallback=True, limit=2, budget=1200)
+    second = search.recall("xenon marker violet", raw_fallback=True, limit=2, budget=1200)
 
-    assert [hit["path"] for hit in first["hits"]] == [hit["path"] for hit in second["hits"]]
-    assert second["hits"][0]["promote_hint"].startswith("PROMOTE_HINT:")
+    assert first["hits"] and second["hits"]
+    assert all("_promote_hint_reserve" not in hit for hit in first["hits"] + second["hits"])
+    assert all("promote_hint" not in hit for hit in first["hits"])
+    assert any(hit.get("promote_hint") for hit in second["hits"])
+    hinted = [hit for hit in second["hits"] if hit.get("promote_hint")]
+    assert len(hinted[0]["text"]) < len(content)
+    for hit in second["hits"]:
+        if hint := hit.get("promote_hint"):
+            assert hit["text"].endswith(f"\n\n{hint}")
+    assert len(json.dumps(second["hits"], ensure_ascii=False).encode()) <= 1200
 
 
 def test_raw_fallback_without_raw_index_returns_normal_no_match(tmp_path):

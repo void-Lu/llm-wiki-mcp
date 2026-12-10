@@ -1,4 +1,4 @@
-# LLM Wiki MCP 2.2.1
+# LLM Wiki MCP
 
 本地 MCP 知识库服务，以 Markdown 文件为事实源，用 `.llm-wiki/active.sqlite3`、`.llm-wiki/raw.sqlite3` 和 `.llm-wiki/archive.sqlite3` 三个 SQLite 投影库支持活动知识、Raw 来源与归档检索。检索使用本地词法与图索引，无模型依赖。
 
@@ -10,10 +10,8 @@
 
 ```bash
 uv sync --extra dev
-uv run llm-wiki-mcp-server --profile core
+uv run llm-wiki-mcp-server
 ```
-
-`--profile core` is the recommended daily profile. Use `--profile full` for maintenance tools; `LLM_WIKI_PROFILE=core` selects the same profile when starting through a host plugin.
 
 五宿主自包含插件、预热、验证和升级步骤见[插件安装说明](docs/wiki-plugin-installation.md)。
 

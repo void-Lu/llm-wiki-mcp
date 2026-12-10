@@ -177,19 +177,19 @@ def test_server_engine_uses_graph_expansion_from_config(tmp_path: Path, monkeypa
     assert "wiki/global/team.md" in with_graph
 
 
-def test_core_profile_filters_tools_and_rejects_non_core_ops(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(app_server, "_profile", "core")
-
+def test_server_instructions_and_tools_are_always_full(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert all(name in SERVER_INSTRUCTIONS for name in (
+        "wiki_recall", "wiki_get", "wiki_upsert", "wiki_list", "wiki_spec",
+    ))
+    assert "query=[...]" in SERVER_INSTRUCTIONS
+    assert "aliases and tier" in SERVER_INSTRUCTIONS
+    assert "only for complex writes, shared-spec, CLI, or recovery" in SERVER_INSTRUCTIONS
     async def exercise() -> None:
         tools = await app_server.mcp.list_tools()
-        assert {tool.name for tool in tools} == {"wiki_recall", "wiki_get", "wiki_upsert"}
-        upsert = next(tool for tool in tools if tool.name == "wiki_upsert")
-        assert upsert.description == app_server._CORE_UPSERT_DESCRIPTION
+        assert {tool.name for tool in tools} == {
+            "wiki_recall", "wiki_get", "wiki_upsert", "wiki_list", "wiki_spec",
+        }
         assert all(tool.input_schema["additionalProperties"] is False for tool in tools)
-        hidden = await app_server.mcp.call_tool("wiki_list", {"limit": 1})
-        assert hidden.structured_content["code"] == "unknown_tool"
-        forbidden_op = await app_server.mcp.call_tool("wiki_upsert", {"ops": [{"op": "archive", "paths": [PAGE]}]})
-        assert forbidden_op.structured_content["code"] == "invalid_operation"
 
     anyio.run(exercise)
 
@@ -268,6 +268,58 @@ def test_recall_brief_checks_io_path_before_reading_metadata(tmp_path: Path, mon
         app_server.wiki_recall(query="synthetic", include_brief=True)
     assert error.value.code == "path_escape"
     assert brief in paths
+
+
+def test_compact_long_paths_keep_a_readable_leading_snippet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    hits = [{
+        "path": f"raw/sources/{index}-" + "x" * (255 - len(f"raw/sources/{index}-.md")) + ".md",
+        "scope": "raw", "page_id": f"P-{index + 1}", "tier": "raw_fallback",
+        "text": "Evidence remains readable. " * 80,
+    } for index in range(6)]
+    assert all(len(hit["path"]) == 255 for hit in hits)
+    search = SimpleNamespace(
+        index=SimpleNamespace(root=tmp_path),
+        recall=lambda *_args, **_kwargs: {"ok": True, "scope": "raw", "hits": hits},
+    )
+    monkeypatch.setattr(app_server, "_engines", lambda _vault: (search, None))
+    original_text = [hit["text"] for hit in hits]
+    for hit in hits:
+        hit["text"] = ""
+    empty = app_server.wiki_recall(query="synthetic", format="compact", budget=1773)
+    assert app_server._bytes(empty) == 1773
+    for hit, text in zip(hits, original_text):
+        hit["text"] = text
+
+    response = app_server.wiki_recall(query="synthetic", format="compact", budget=1773)
+
+    assert not response.is_error
+    assert len(response.model_dump_json(by_alias=True, exclude_none=True).encode()) <= 1773
+    rows = [line.split(": ", 1)[1] for line in response.content[0].text.splitlines() if "raw/sources/" in line]
+    assert rows and all(len(row.encode()) >= 80 for row in rows)
+    assert len(rows) < len(hits)
+
+
+def test_compact_truncation_keeps_promote_hint_whole(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    hint = "PROMOTE_HINT: hit >=2x; distill key facts via wiki_upsert"
+    hits = [{
+        "path": "raw/sources/guide.md", "scope": "raw", "page_id": "P-1", "tier": "raw_fallback",
+        "promote_hint": hint, "text": "Evidence is useful. " * 100 + f"\n\n{hint}",
+    }]
+    search = SimpleNamespace(
+        index=SimpleNamespace(root=tmp_path),
+        recall=lambda *_args, **_kwargs: {"ok": True, "scope": "raw", "hits": hits},
+    )
+    monkeypatch.setattr(app_server, "_engines", lambda _vault: (search, None))
+
+    response = app_server.wiki_recall(query="synthetic", format="compact", budget=512)
+
+    assert not response.is_error
+    assert len(response.model_dump_json(by_alias=True, exclude_none=True).encode()) <= 512
+    text = response.content[0].text
+    assert text.count(hint) == 1
+    evidence_rows = [line for line in text.splitlines() if "Evidence" in line]
+    assert evidence_rows and len(evidence_rows[0].encode()) < len("Evidence is useful. " * 100)
+    assert all("PROMOTE_HINT" not in line for line in evidence_rows)
 
 
 def test_compact_recall_inlines_brief_without_structured_payload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -353,18 +405,12 @@ def test_stdio_tool_results_keep_json_text_for_empty_binary_and_errors(tmp_path:
     anyio.run(exercise)
 
 
-def test_server_profile_precedence_and_validation(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(app_server, "_profile", "full")
-    monkeypatch.setenv("LLM_WIKI_PROFILE", "core")
+def test_server_rejects_removed_profile_argument(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(app_server, "_initialize_config", lambda: None)
     monkeypatch.setattr(app_server.mcp, "run", lambda: None)
-    app_server.main("full", parse_cli=False)
-    assert app_server._profile == "full"
-    app_server.main(None, parse_cli=False)
-    assert app_server._profile == "core"
-    monkeypatch.setenv("LLM_WIKI_PROFILE", "invalid")
-    with pytest.raises(SystemExit, match="LLM_WIKI_PROFILE must be core or full"):
-        app_server.main(None, parse_cli=False)
+    monkeypatch.setattr("sys.argv", ["llm-wiki-mcp-server", "--profile", "core"])
+    with pytest.raises(SystemExit):
+        app_server.main()
 
 
 def test_call_tool_uses_selected_engine_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -500,6 +546,8 @@ def test_stdio_five_tools_conflicts_readback_and_strict_validation(tmp_path: Pat
                 "wiki_recall", "wiki_get", "wiki_list",
             ]
             list_tool = next(tool for tool in tools if tool.name == "wiki_list")
+            recall_tool = next(tool for tool in tools if tool.name == "wiki_recall")
+            assert "Active scope only" in recall_tool.input_schema["properties"]["raw_fallback"]["description"]
             assert "wiki/projects" in (list_tool.description or "")
             assert "project_index" in (list_tool.description or "")
             assert all(not tool.input_schema["additionalProperties"] for tool in tools)
@@ -520,6 +568,13 @@ def test_stdio_five_tools_conflicts_readback_and_strict_validation(tmp_path: Pat
                 result = await call(name, **kwargs)
                 assert isinstance(result.structured_content, dict), result
                 return result.structured_content
+
+            invalid_fallback = await payload("recall", query="Receiving", scope="raw", raw_fallback=True)
+            assert invalid_fallback["code"] == "validation_error"
+            assert invalid_fallback["message"] == "raw_fallback=true is only valid when scope='active'"
+            blank_query = await payload("recall", query=["Receiving", "  "])
+            assert blank_query["code"] == "validation_error"
+            assert blank_query["message"] == "query entries must contain non-whitespace text"
 
             before = _tree(root)
             for name, args in (
@@ -551,6 +606,7 @@ def test_stdio_five_tools_conflicts_readback_and_strict_validation(tmp_path: Pat
             assert catalog["items"][0]["tier"] == "observation"
             assert catalog["items"][0]["updated"] and catalog["items"][0]["status"] == "active"
             assert catalog["status"]["page_count"] == 1
+            assert catalog["status"]["index_fresh"] is True
             assert catalog["status"]["entity_categories"] == ["shared-specs", "systems", "tools", "vendors", "people"]
             assert catalog["status"]["server"]["version"]
             assert catalog["status"]["server"]["revision"]
