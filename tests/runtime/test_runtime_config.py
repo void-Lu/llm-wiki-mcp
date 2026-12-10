@@ -232,7 +232,9 @@ def test_removed_tool_profile_is_rejected_with_migration_guidance(tmp_path: Path
 
     assert exc_info.value.code == "invalid_config"
     assert "remove it" in str(exc_info.value)
-    assert "--profile or LLM_WIKI_PROFILE" in str(exc_info.value)
+    assert "all five public MCP tools" in str(exc_info.value)
+    assert "--profile" not in str(exc_info.value)
+    assert "LLM_WIKI_PROFILE" not in str(exc_info.value)
     assert str(config_path) not in str(exc_info.value)
 
 

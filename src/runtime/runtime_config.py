@@ -366,7 +366,7 @@ def decode_global_config(raw: object, config_path: str | Path | None = None) -> 
     root = _mapping(raw, "config", path)
     if "tool_profile" in root:
         raise RuntimeConfigError(
-            "tool_profile has been removed from config.yaml; remove it and use --profile or LLM_WIKI_PROFILE instead",
+            "tool_profile has been removed from config.yaml; remove it (all five public MCP tools are always exposed)",
             code="invalid_config", config_path=path,
         )
     _unknown_keys(root, {"schema_version", "default_vault", "vaults"}, "config", path)

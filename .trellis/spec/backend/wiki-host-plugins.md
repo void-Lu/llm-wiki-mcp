@@ -17,7 +17,7 @@ dsh plugin --profile <name> add "file:<assembled-dsh-directory>"
 ## 3. Host and instruction contracts
 
 - All host bundles include the complete `skills/llm-wiki/` directory, wheel, and constraints. No output contains `skills/shared-spec-vault`, `session_hook.py`, `session-guidance*`, or hook files.
-- `src/app/instructions.py` is the single source for the compact MCP `SERVER_INSTRUCTIONS`. It names the five public tools, states the evidence and Vault filesystem boundaries, and points to `llm-wiki` for details. DSH packages this exact text as `instructions.txt` and injects it on `agent/created`.
+- `src/app/instructions.py` is the single source for MCP `SERVER_INSTRUCTIONS`. It names the five public tools, states the evidence and Vault filesystem boundaries, gives 1-RTT fast-path guidance for multi-query recall plus write aliases/tier, and loads `llm-wiki` only for complex writes, shared-spec, CLI, or recovery. DSH packages this exact text as `instructions.txt` and injects it on `agent/created`.
 - The stdio command remains `llm-wiki-mcp-server`; generated host configs keep executable and arguments as separate fields. Codex resolves `cwd: "."` at the plugin root; Claude uses `${CLAUDE_PLUGIN_ROOT}`; Copilot, Antigravity, and DSH resolve `${PLUGIN_ROOT}`.
 - `--verify-stdio` initializes the generated Codex bundle, confirms initialize instructions match the DSH pointer, and verifies exactly `wiki_recall`, `wiki_get`, `wiki_upsert`, `wiki_list`, and `wiki_spec`.
 - `pyproject.toml` owns the version; all five manifests and generated wheel names use it.

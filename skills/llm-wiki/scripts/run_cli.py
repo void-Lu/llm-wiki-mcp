@@ -24,11 +24,11 @@ def _configured_vault_roots() -> list[Path]:
             raise ValueError("LLM_WIKI_DEFAULT_VAULT_ROOT must be an absolute path")
         return [root.resolve()]
     if os.name == "nt":
-        config_dir = Path(os.environ.get("APPDATA", Path.home() / "AppData/Roaming")) / "llm-wiki-mcp"
+        config_dir = Path(os.environ.get("APPDATA") or Path.home() / "AppData/Roaming") / "llm-wiki-mcp"
     elif sys.platform == "darwin":
         config_dir = Path.home() / "Library/Application Support/llm-wiki-mcp"
     else:
-        config_dir = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "llm-wiki-mcp"
+        config_dir = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "llm-wiki-mcp"
     config_override = os.environ.get("LLM_WIKI_CONFIG_DIR")
     config_dir = Path(config_override).expanduser() if config_override else config_dir
     config_path = config_dir / "config.yaml"

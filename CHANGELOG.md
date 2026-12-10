@@ -1,9 +1,16 @@
 # 变更记录
 
+## 2026-12-09 — v2.3.0：薄路由 Skill、移除 SessionStart Hooks 与 1-RTT 指令收口
+
+- 重构插件 Skill 为薄封装路由入口（`skills/llm-wiki/SKILL.md`，21 行），拆分 7 份按需加载的 `references/*.md` 指南，并内置零外部依赖的 `scripts/run_cli.py` 安全启动器。
+- 移除全部 5 个宿主插件（`antigravity`、`claude`、`codex`、`copilot`、`dsh`）的 `SessionStart` hooks 及旧会话引导文件，包与五宿主版本统一对齐 `2.3.0`。
+- 移除 `--profile core` 与 `LLM_WIKI_PROFILE` 分支，始终暴露全部 5 个公开 MCP 工具；升级超精简 `SERVER_INSTRUCTIONS`，内置 1-RTT 多查询与别名/tier fast-path 指引并同步 DSH `instructions.txt`；澄清 `SKILL.md` 常规写入一步提交边界。
+- 加固召回、运行时配置与 `run_cli.py` 跨平台配置目录回退逻辑，修复 Linux CI 下的路径回退测试失败。
+
 ## 2026-12-09 — v2.2.1：热态检索、MCP 输出兼容与 SQL 过滤修复
 
 - 热态检索按 SQLite `data_version` 复用文件鲜度校验；修复空 MCP 响应、compact/json 输出契约，并将页过滤下推 SQLite SQL。
-- 修复 `mypy src` 类型检查并同步包、五宿主插件版本；插件日常使用推荐 `core` profile。
+- 修复 `mypy src` 类型检查并同步包、五宿主插件版本。
 
 ## 2026-12-08 — v2.2.0：检索与布局优化
 

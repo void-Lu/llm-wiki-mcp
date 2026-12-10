@@ -177,19 +177,19 @@ def test_server_engine_uses_graph_expansion_from_config(tmp_path: Path, monkeypa
     assert "wiki/global/team.md" in with_graph
 
 
-def test_core_profile_filters_tools_and_rejects_non_core_ops(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(app_server, "_profile", "core")
-
+def test_server_instructions_and_tools_are_always_full(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert all(name in SERVER_INSTRUCTIONS for name in (
+        "wiki_recall", "wiki_get", "wiki_upsert", "wiki_list", "wiki_spec",
+    ))
+    assert "query=[...]" in SERVER_INSTRUCTIONS
+    assert "aliases and tier" in SERVER_INSTRUCTIONS
+    assert "only for complex writes, shared-spec, CLI, or recovery" in SERVER_INSTRUCTIONS
     async def exercise() -> None:
         tools = await app_server.mcp.list_tools()
-        assert {tool.name for tool in tools} == {"wiki_recall", "wiki_get", "wiki_upsert"}
-        upsert = next(tool for tool in tools if tool.name == "wiki_upsert")
-        assert upsert.description == app_server._CORE_UPSERT_DESCRIPTION
+        assert {tool.name for tool in tools} == {
+            "wiki_recall", "wiki_get", "wiki_upsert", "wiki_list", "wiki_spec",
+        }
         assert all(tool.input_schema["additionalProperties"] is False for tool in tools)
-        hidden = await app_server.mcp.call_tool("wiki_list", {"limit": 1})
-        assert hidden.structured_content["code"] == "unknown_tool"
-        forbidden_op = await app_server.mcp.call_tool("wiki_upsert", {"ops": [{"op": "archive", "paths": [PAGE]}]})
-        assert forbidden_op.structured_content["code"] == "invalid_operation"
 
     anyio.run(exercise)
 
@@ -405,18 +405,12 @@ def test_stdio_tool_results_keep_json_text_for_empty_binary_and_errors(tmp_path:
     anyio.run(exercise)
 
 
-def test_server_profile_precedence_and_validation(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(app_server, "_profile", "full")
-    monkeypatch.setenv("LLM_WIKI_PROFILE", "core")
+def test_server_rejects_removed_profile_argument(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(app_server, "_initialize_config", lambda: None)
     monkeypatch.setattr(app_server.mcp, "run", lambda: None)
-    app_server.main("full", parse_cli=False)
-    assert app_server._profile == "full"
-    app_server.main(None, parse_cli=False)
-    assert app_server._profile == "core"
-    monkeypatch.setenv("LLM_WIKI_PROFILE", "invalid")
-    with pytest.raises(SystemExit, match="LLM_WIKI_PROFILE must be core or full"):
-        app_server.main(None, parse_cli=False)
+    monkeypatch.setattr("sys.argv", ["llm-wiki-mcp-server", "--profile", "core"])
+    with pytest.raises(SystemExit):
+        app_server.main()
 
 
 def test_call_tool_uses_selected_engine_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

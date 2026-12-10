@@ -10,10 +10,8 @@
 
 ```bash
 uv sync --extra dev
-uv run llm-wiki-mcp-server --profile core
+uv run llm-wiki-mcp-server
 ```
-
-`--profile core` is the recommended daily profile. Use `--profile full` for maintenance tools; `LLM_WIKI_PROFILE=core` selects the same profile when starting through a host plugin.
 
 五宿主自包含插件、预热、验证和升级步骤见[插件安装说明](docs/wiki-plugin-installation.md)。
 

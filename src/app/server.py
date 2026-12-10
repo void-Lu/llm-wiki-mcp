@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import argparse
-import os
 import re
 import sqlite3
 from collections.abc import Callable
@@ -56,9 +55,6 @@ _request: ContextVar[tuple[float, Event, EngineConfig] | None] = ContextVar("wik
 _engine_lock = Lock()
 _config_lock = Lock()
 _config_snapshot: ConfigRegistry | None = None
-_profile = "full"
-_CORE_TOOLS = {"wiki_recall", "wiki_get", "wiki_upsert"}
-_CORE_OPS = {"upsert_fact", "supersede_fact", "deprecate_fact", "upsert_page", "append_bullet", "replace_section"}
 _ALIASES: dict[str, dict[str, tuple[str, ...]]] = {
     "wiki_recall": {"query": ("q", "queries", "keyword"), "limit": ("top_k", "max_results"),
                     "project": ("scope_project",), "budget": ("max_bytes",)},
@@ -66,7 +62,6 @@ _ALIASES: dict[str, dict[str, tuple[str, ...]]] = {
     "wiki_get": {"target": ("path", "id")},
     "wiki_list": {"page_size": ("limit",), "path_prefix": ("prefix",)},
 }
-_CORE_UPSERT_DESCRIPTION = "Atomic core ops: upsert_fact, supersede_fact, deprecate_fact, upsert_page, append_bullet, replace_section."
 
 
 def _normalize_arguments(name: str, arguments: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
@@ -125,19 +120,15 @@ def _bytes(result: CallToolResult) -> int:
 class StrictMCPServer(MCPServer):  # type: ignore[type-arg]
     async def list_tools(self) -> list[Tool]:
         tools = await super().list_tools()
-        if _profile == "core":
-            tools = [tool for tool in tools if tool.name in _CORE_TOOLS]
         for tool in tools:
             tool.input_schema["additionalProperties"] = False
             for field in tool.input_schema.get("properties", {}).values():
                 field.pop("title", None)
-            if _profile == "core" and tool.name == "wiki_upsert":
-                tool.description = _CORE_UPSERT_DESCRIPTION
         return tools
 
     async def call_tool(self, name: str, arguments: dict[str, Any], context: Any = None) -> CallToolResult:
         tool = self._tool_manager.get_tool(name)
-        if tool is None or _profile == "core" and name not in _CORE_TOOLS:
+        if tool is None:
             return _result(public_error("unknown_tool"))
         started = monotonic()
         try:
@@ -164,9 +155,6 @@ class StrictMCPServer(MCPServer):  # type: ignore[type-arg]
                     raise EngineError("invalid_spec_request")
             values = model.model_validate(arguments, strict=True)
             kwargs = {field: getattr(values, field) for field in model.model_fields}
-            if (_profile == "core" and name == "wiki_upsert" and kwargs.get("ops") is not None
-                    and any(op.get("op") not in _CORE_OPS for op in kwargs["ops"])):
-                raise EngineError("invalid_operation")
             config = _engine_config(kwargs.get("vault"))
             cancel = Event()
             token = _request.set((started, cancel, config))
@@ -736,16 +724,9 @@ def wiki_spec(
 _handlers.update((tool.__name__, tool) for tool in (wiki_recall, wiki_get, wiki_upsert, wiki_list, wiki_spec))
 
 
-def main(profile: str | None = None, *, parse_cli: bool = True) -> None:
-    global _profile
+def main(*, parse_cli: bool = True) -> None:
     if parse_cli:
-        parser = argparse.ArgumentParser(prog="llm-wiki-mcp-server")
-        parser.add_argument("--profile", choices=("core", "full"))
-        profile = parser.parse_args().profile if profile is None else profile
-    selected = profile if profile is not None else os.environ.get("LLM_WIKI_PROFILE", "full")
-    if selected not in {"core", "full"}:
-        raise SystemExit("LLM_WIKI_PROFILE must be core or full")
-    _profile = selected
+        argparse.ArgumentParser(prog="llm-wiki-mcp-server").parse_args()
     _initialize_config()
     mcp.run()
 

@@ -37,8 +37,7 @@ def _vault_option(parser: argparse.ArgumentParser) -> None:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="llm-wiki-mcp")
     commands = parser.add_subparsers(dest="command")
-    server = commands.add_parser("server", help="Serve MCP over stdio")
-    server.add_argument("--profile", choices=("core", "full"))
+    commands.add_parser("server", help="Serve MCP over stdio")
     init = commands.add_parser("init", help="Initialize a Vault and register it")
     init.add_argument("--vault", help="Logical name")
     init.add_argument("--root", type=Path)
@@ -238,7 +237,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command in {None, "server"}:
         from app.server import main as server_main
 
-        server_main(args.profile, parse_cli=False)
+        server_main(parse_cli=False)
         return 0
     try:
         result = _run(args)

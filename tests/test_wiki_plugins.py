@@ -358,7 +358,7 @@ def test_all_host_manifests_match_package_version() -> None:
 def test_skill_router_links_all_references_and_uses_one_2_3_0_entrypoint() -> None:
     skill_root = ROOT / "skills" / "llm-wiki"
     skill = (skill_root / "SKILL.md").read_text(encoding="utf-8")
-    assert len(skill.splitlines()) <= 35
+    assert len(skill.splitlines()) <= 25
     links = re.findall(r"\[[^]]+\]\(([^)]+)\)", skill)
     assert len(links) == 4
     assert all((skill_root / link).is_file() for link in links)
@@ -479,14 +479,50 @@ def test_run_cli_falls_back_when_script_path_is_too_shallow() -> None:
 def test_run_cli_uses_platform_config_fallback_when_config_dir_is_empty(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    appdata = tmp_path / "appdata"
-    config = appdata / "llm-wiki-mcp" / "config.yaml"
+    home = tmp_path / "home"
+    if os.name == "nt":
+        config_dir = tmp_path / "appdata"
+        monkeypatch.setenv("APPDATA", str(config_dir))
+    elif sys.platform == "darwin":
+        monkeypatch.setattr(RUN_CLI.Path, "home", lambda: home)
+        config_dir = home / "Library" / "Application Support"
+    else:
+        config_dir = tmp_path / "xdg"
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(config_dir))
+    config = config_dir / "llm-wiki-mcp" / "config.yaml"
     config.parent.mkdir(parents=True)
     vault = tmp_path / "configured-vault"
     config.write_text(f"vaults:\n  docs:\n    root: {vault}\n", encoding="utf-8")
     monkeypatch.delenv("LLM_WIKI_DEFAULT_VAULT_ROOT", raising=False)
-    monkeypatch.setenv("APPDATA", str(appdata))
     monkeypatch.setenv("LLM_WIKI_CONFIG_DIR", "")
+    assert RUN_CLI._configured_vault_roots() == [vault.resolve()]
+
+
+@pytest.mark.parametrize(
+    ("os_name", "platform", "environment", "fallback"),
+    [
+        ("nt", "win32", "APPDATA", Path("AppData/Roaming")),
+        ("posix", "linux", "XDG_CONFIG_HOME", Path(".config")),
+        ("posix", "darwin", None, Path("Library/Application Support")),
+    ],
+)
+def test_run_cli_empty_platform_config_environment_uses_home_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, os_name: str, platform: str,
+    environment: str | None, fallback: Path,
+) -> None:
+    home = tmp_path / "home"
+    config = home / fallback / "llm-wiki-mcp" / "config.yaml"
+    config.parent.mkdir(parents=True)
+    vault = tmp_path / "configured-vault"
+    config.write_text(f"vaults:\n  docs:\n    root: {vault}\n", encoding="utf-8")
+    monkeypatch.setattr(RUN_CLI, "os", SimpleNamespace(name=os_name, environ=os.environ))
+    monkeypatch.setattr(RUN_CLI, "sys", SimpleNamespace(platform=platform))
+    monkeypatch.setattr(RUN_CLI.Path, "home", lambda: home)
+    if environment:
+        monkeypatch.setenv(environment, "")
+    monkeypatch.setenv("LLM_WIKI_CONFIG_DIR", "")
+    monkeypatch.delenv("LLM_WIKI_DEFAULT_VAULT_ROOT", raising=False)
+
     assert RUN_CLI._configured_vault_roots() == [vault.resolve()]
 
 

@@ -20,8 +20,6 @@ router skill.
 
 ## Zero-config vault & optional setup
 
-The `core` profile is recommended for daily use. Set `LLM_WIKI_PROFILE=core` in the host environment; use `full` when maintenance tools are needed.
-
 - **Fresh machine (no manual `init` required)**: when no default Vault is
   configured, the MCP server uses `%USERPROFILE%\Documents\llm-wiki-vault` (or
   `~/Documents/llm-wiki-vault` on macOS/Linux).
