@@ -80,8 +80,12 @@ def _parser() -> argparse.ArgumentParser:
     evaluation.add_argument("--baseline-report", type=Path)
     evaluation.add_argument("--output-dir", type=Path)
     evaluation.add_argument("--repeats", type=int, default=3)
+    evaluation.add_argument("--raw-fallback", action="store_true",
+                             help="Include raw corpus fallback; default evaluates active Wiki only")
     evaluation.add_argument("--measurement", choices=("cold-first-pass", "stdio-warm-steady-state"),
                             default="cold-first-pass")
+    evaluation.add_argument("--diagnostics", action="store_true",
+                            help="Include the top five false positives, misses, and slowest cases")
     evaluation.add_argument("--tune", action="store_true", help="Run a read-only local retrieval parameter grid")
     evaluation.add_argument("--no-graph-expansion", action="store_true")
     evaluation.add_argument("--baseline-pythonpath", type=Path, help="Source directory of an isolated v1 checkout")

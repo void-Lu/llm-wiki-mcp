@@ -10,7 +10,7 @@ import yaml
 
 from common.content_redaction import redact_for_index
 
-PAGE_ID = re.compile(r"P-[0-9]{3,}")
+PAGE_ID = re.compile(r"P-[0-9]+")
 FACT_ID = re.compile(r"M-[0-9]{3,}")
 _HEADING = re.compile(r" {0,3}(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$")
 _FENCE = re.compile(r" {0,3}(\x60{3,}|~{3,})(.*)")

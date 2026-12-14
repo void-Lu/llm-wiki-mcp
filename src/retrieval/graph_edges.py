@@ -124,7 +124,7 @@ def resolve_wikilink(link: PageLink, by_rel: Mapping[str, object], by_stem: Mapp
     the current candidates.
     """
 
-    if re.fullmatch(r"P-[0-9]{3,}", link.dst):
+    if re.fullmatch(r"P-[0-9]+", link.dst):
         for rel, candidate in by_rel.items():
             if getattr(candidate, "frontmatter", {}).get("id") == link.dst:
                 return rel

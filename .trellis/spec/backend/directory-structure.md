@@ -25,7 +25,7 @@ Every importable directory has an `__init__.py`. `pyproject.toml` discovers pack
 - `engine/store.py` owns write preflight, locking, commit, recovery, operation receipts and projection scheduling.
 - `engine/reorganize.py` owns deterministic page moves, merges and full-vault link rewriting.
 - `engine/markdown.py` owns page and Fact parsing/rendering. `engine/files.py` owns safe paths, atomic staging and vault locking.
-- `engine/index.py` owns the schema version 3 SQLite projections; `engine/search.py` owns recall and exact reads.
+- `engine/index.py` owns the schema version 4 SQLite projections; `engine/search.py` owns recall and exact reads.
 - `engine/bulk.py` owns raw Markdown index-first import and offline distillation; `engine/lint.py` owns read-only Vault health checks.
 - `engine/archive.py` validates the existing `archives/bundles/YYYY/MM/<id>/manifest.yaml` format.
 - `eval/bench.py` evaluates the v2 stdio surface. It reads prebuilt indexes and never mutates the measured Vault.

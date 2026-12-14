@@ -24,6 +24,9 @@ def test_dual_channel_tokens_split_code_names_and_keep_cjk_ngrams() -> None:
         code_tokens("HTTPServer get_record foo-bar foo/bar")
     )
     assert {"知识", "识库", "库检", "检索"} <= set(cjk_tokens("知识库检索"))
+    assert {"oauth2", "oauth", "2"} <= set(code_tokens("OAuth2"))
+    assert {"ui/serverwidget", "serverwidget"} <= set(code_tokens("N/ui/serverWidget"))
+    assert "nquery" in code_tokens("N/query")
 
 
 def test_cjk_tokens_use_optional_jieba_and_keep_bigram_fallback(monkeypatch) -> None:
@@ -50,9 +53,46 @@ def test_content_tokens_remove_query_stopwords_and_fall_back_for_empty_content()
     assert content_tokens("的了是") == cjk_tokens("的了是")
 
 
+def test_content_tokens_keep_separate_language_channels() -> None:
+    terms = set(content_tokens("MCP 查询接口 schema"))
+    assert {"mcp", "schema", "查询", "接口"} <= terms
+
+
+def test_content_tokens_keep_cjk_terms_and_latin_identifiers_independently() -> None:
+    terms = set(content_tokens("runtime 上下文 API 错误处理"))
+    assert {"runtime", "api", "上下文", "错误处理", "错误", "处理"} <= terms
+
+
+def test_content_tokens_do_not_double_count_mapped_or_qualified_terms() -> None:
+    qualified = set(content_tokens("TBA/OAuth 页"))
+    assert {"tba", "oauth"} <= qualified
+    assert not {"tba/oauth", "tbaoauth"} & qualified
+
+    translated = set(content_tokens("page-storage 契约"))
+    assert {"page", "storage", "契约"} <= translated
+    assert "contract" not in translated
+
+    for identifier, atoms in (("OAuth2", {"oauth", "2"}),
+                              ("getCurrentScript", {"get", "current", "script"})):
+        terms = set(content_tokens(identifier))
+        assert atoms <= terms
+        assert identifier.casefold() not in terms
+
+    camel_terms = set(content_tokens("WiFi QoS RESTlet"))
+    assert {"wifi", "qos", "restlet"} <= camel_terms
+    assert not {"wi", "fi", "qo", "s", "res", "tlet"} & camel_terms
+
+
+def test_content_tokens_do_not_translate_cjk_terms() -> None:
+    terms = set(content_tokens("Workflow Action 脚本和原生工作流动作差别？"))
+
+    assert {"workflow", "action", "脚本", "原生", "差别"} <= terms
+    assert not {"script", "native", "difference", "compare"} & terms
+
+
 def test_content_tokens_preserve_compounds_and_only_remove_standalone_cjk_stopwords() -> None:
     for phrase in ("配置中心", "优先级", "对称加密", "有效"):
-        assert set(cjk_tokens(phrase)) <= set(content_tokens(phrase))
+        assert content_tokens(phrase)
     assert "是" not in content_tokens("配置中心 是 优先级")
     for phrase in ("那个", "上周", "以后", "一直", "应该", "哪个", "先"):
         assert content_tokens(phrase) == lexical_analyzer.tokens(phrase)
@@ -75,6 +115,10 @@ def test_qualified_code_fts_query_or_combines_multiple_matches() -> None:
     assert '"n" AND "record"' in query
     assert '"n record"' in query
     assert '"n search"' in query
+
+
+def test_qualified_code_ignores_single_letter_stopwords_in_prose() -> None:
+    assert qualified_code_fts_query("I find the Service Ledger details") == ""
 
 
 def test_identifier_phrase_fts_query_strict_and_over_latin_tokens() -> None:

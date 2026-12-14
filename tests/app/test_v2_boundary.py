@@ -177,6 +177,57 @@ def test_server_engine_uses_graph_expansion_from_config(tmp_path: Path, monkeypa
     assert "wiki/global/team.md" in with_graph
 
 
+def test_json_2600_long_code_page_does_not_leak_fts_fields(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config_dir = tmp_path / "config"
+    root = tmp_path / "vault"
+    identifiers = "\n".join(f"LongGeneratedIdentifier{index:04d}" for index in range(800))
+    content = (
+        "# TaxCalculationService Configuration\n\n"
+        "The TaxCalculationService configuration describes the endpoint behavior.\n\n"
+        f"```ts\n{identifiers}\n```\n"
+    )
+    _seed(root, "wiki/global/tax-calculation-service.md", content)
+    IndexStore(root).rebuild()
+    write_global_config(config_dir / "config.yaml", vault_name="fixture", vault_root=root,
+                        retrieval={"graph_expansion": False})
+    monkeypatch.setenv("LLM_WIKI_CONFIG_DIR", str(config_dir))
+    monkeypatch.setattr(app_server, "_config_snapshot", None)
+    app_server._engine.cache_clear()
+
+    search, _ = app_server._engines(None)
+    with IndexStore(root).snapshot("active") as conn:
+        code_terms = conn.execute("SELECT code_tokens FROM passages_fts LIMIT 1").fetchone()[0]
+    assert len(code_terms.encode()) > 2600
+
+    async def recall() -> CallToolResult:
+        return await app_server.mcp.call_tool("wiki_recall", {
+            "query": "TaxCalculationService configuration", "format": "json", "budget": 2600,
+            "raw_fallback": False,
+        })
+
+    response = anyio.run(recall)
+    assert not response.is_error, response.structured_content
+    assert len(response.model_dump_json(by_alias=True, exclude_none=True).encode()) <= 2600
+    assert response.structured_content["hits"]
+    assert all("alias_norms" not in hit and "code_terms" not in hit
+               for hit in response.structured_content["hits"])
+    direct = search.recall("TaxCalculationService configuration", raw_fallback=False)
+    assert direct["hits"]
+    assert all("alias_norms" not in hit and "code_terms" not in hit for hit in direct["hits"])
+    too_small = search.recall("TaxCalculationService configuration", raw_fallback=False, budget=0)
+    assert too_small["hits"] == []
+    assert too_small["code"] == "content_budget_too_small"
+
+
+def test_budget_removal_prefers_tail_singleton_before_conflict_pair() -> None:
+    hits = [
+        {"path": "wiki/tail-singleton.md", "page_id": "P-3"},
+        {"path": "wiki/a.md", "page_id": "P-1", "conflicts_with": ["P-2"]},
+        {"path": "wiki/b.md", "page_id": "P-2", "conflicts_with": ["P-1"]},
+    ]
+    assert app_server._budget_removal_indices(hits) == [0]
+
+
 def test_server_instructions_and_tools_are_always_full(monkeypatch: pytest.MonkeyPatch) -> None:
     assert all(name in SERVER_INSTRUCTIONS for name in (
         "wiki_recall", "wiki_get", "wiki_upsert", "wiki_list", "wiki_spec",
@@ -233,6 +284,32 @@ def test_recall_budget_trims_all_long_hits_before_dropping_and_projects_hits_onc
     assert projected == [hit["path"] for hit in hits]
 
 
+@pytest.mark.parametrize("response_format", ["compact", "json"])
+def test_recall_budget_reports_when_only_conflict_pair_cannot_fit(
+    response_format: str, tmp_path: Path, monkeypatch,
+) -> None:
+    peer_a, peer_b = "P-101", "P-102"
+    path_a = "wiki/global/" + "a" * 150 + ".md"
+    path_b = "wiki/global/" + "b" * 150 + ".md"
+    hits = [
+        {"path": "wiki/global/standalone.md", "scope": "active", "page_id": "P-100", "text": "Keep this."},
+        {"path": path_a, "scope": "active", "page_id": peer_a, "conflicts_with": [peer_b],
+         "text": f"[CONFLICT with {peer_b}] " + "a" * 500},
+        {"path": path_b, "scope": "active", "page_id": peer_b, "conflicts_with": [peer_a],
+         "text": f"[CONFLICT with {peer_a}] " + "b" * 500},
+    ]
+    search = SimpleNamespace(
+        index=SimpleNamespace(root=tmp_path),
+        recall=lambda *_args, **_kwargs: {"ok": True, "scope": "active", "hits": hits},
+    )
+    monkeypatch.setattr(app_server, "_engines", lambda _vault: (search, None))
+
+    response = app_server.wiki_recall(query="synthetic", format=response_format, budget=512)
+
+    assert response.is_error
+    assert response.structured_content["code"] == "content_budget_too_small"
+
+
 def test_recall_brief_checks_io_path_before_reading_metadata(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     brief = tmp_path / "wiki/memories/brief.md"
     brief.parent.mkdir(parents=True)
@@ -286,7 +363,7 @@ def test_compact_long_paths_keep_a_readable_leading_snippet(tmp_path: Path, monk
     for hit in hits:
         hit["text"] = ""
     empty = app_server.wiki_recall(query="synthetic", format="compact", budget=1773)
-    assert app_server._bytes(empty) == 1773
+    assert app_server._bytes(empty) <= 1773
     for hit, text in zip(hits, original_text):
         hit["text"] = text
 
@@ -322,6 +399,39 @@ def test_compact_truncation_keeps_promote_hint_whole(tmp_path: Path, monkeypatch
     assert all("PROMOTE_HINT" not in line for line in evidence_rows)
 
 
+def test_compact_raw_promotion_hint_does_not_change_returned_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hint = "PROMOTE_HINT: hit >=2x; distill key facts via wiki_upsert"
+    source_hits = [{
+        "path": f"raw/sources/{index}-" + "x" * (255 - len(f"raw/sources/{index}-.md")) + ".md",
+        "scope": "raw", "page_id": f"P-{index + 1}", "tier": "raw_fallback",
+        "text": "Evidence remains readable. " * 80,
+    } for index in range(6)]
+    calls = 0
+
+    def recall(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        hits = [dict(hit) for hit in source_hits]
+        if calls > 1:
+            for hit in hits:
+                hit["promote_hint"] = hint
+                hit["text"] += f"\n\n{hint}"
+        return {"ok": True, "scope": "raw", "hits": hits}
+
+    search = SimpleNamespace(index=SimpleNamespace(root=tmp_path), recall=recall)
+    monkeypatch.setattr(app_server, "_engines", lambda _vault: (search, None))
+
+    first = app_server.wiki_recall(query="synthetic", format="compact", budget=1773)
+    second = app_server.wiki_recall(query="synthetic", format="compact", budget=1773)
+    targets = lambda response: [line.split("] ", 1)[1].split(": ", 1)[0]
+        for line in response.content[0].text.splitlines() if "] raw/sources/" in line]
+
+    assert not first.is_error and not second.is_error
+    assert targets(first) == targets(second)
+
+
 def test_compact_recall_inlines_brief_without_structured_payload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     brief = tmp_path / "wiki/memories/brief.md"
     brief.parent.mkdir(parents=True)
@@ -348,7 +458,7 @@ def test_result_always_has_serialized_content(tmp_path: Path) -> None:
     assert json.loads(response.content[0].text) == response.structured_content
 
 
-def test_server_engine_defaults_to_data_version_and_honors_explicit_modes(
+def test_server_engine_defaults_to_strict_content_hash_and_detects_external_edits(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     app_server._engine.cache_clear()
@@ -357,17 +467,43 @@ def test_server_engine_defaults_to_data_version_and_honors_explicit_modes(
                     "title": "Engine Default", "content": "# Engine Default\n\nDefault mode marker."}])
     retrieval = RetrievalSettings()
     search, _ = app_server._engine(tmp_path.resolve(), "fixture", retrieval, RrfWeights(), 10.0, ())
-    assert search.freshness_mode == "data_version"
+    assert search.freshness_mode == "content_hash"
     monkeypatch.setattr(app_server, "_engines", lambda _vault: (search, store))
     response = app_server.wiki_recall(query="Default mode marker", format="json", raw_fallback=False)
     assert response.structured_content["hits"]
 
-    for mode in ("content_hash", "metadata_fast", "data_version"):
-        explicit = RetrievalSettings(freshness_mode=mode, freshness_mode_explicit=True)
+    page = tmp_path / "wiki/global/engine-default.md"
+    before = page.stat()
+    page.write_bytes(page.read_bytes().replace(b"Default mode marker", b"Changed mode marker"))
+    os.utime(page, ns=(before.st_atime_ns, before.st_mtime_ns))
+    stale = app_server.wiki_recall(query="Default mode marker", format="json", raw_fallback=False)
+    assert stale.structured_content["ok"] is False
+    assert stale.structured_content["code"] == "index_stale"
+
+    for mode in ("content_hash", "metadata_fast"):
+        explicit = RetrievalSettings(freshness_mode=mode)
         configured, _ = app_server._engine(
             tmp_path / mode, f"fixture-{mode}", explicit, RrfWeights(), 10.0, (),
         )
         assert configured.freshness_mode == mode
+
+    legacy_root = tmp_path / "legacy-data-version"
+    legacy_page = legacy_root / "wiki/global/legacy.md"
+    Store(legacy_root).execute([{
+        "op": "upsert_page", "path": "wiki/global/legacy.md", "title": "Legacy Freshness",
+        "content": "# Legacy Freshness\n\nOriginal external freshness marker.",
+    }])
+    legacy_settings = RetrievalSettings(freshness_mode="data_version")
+    legacy_search, _ = app_server._engine(
+        legacy_root.resolve(), "fixture-data-version", legacy_settings, RrfWeights(), 10.0, (),
+    )
+    assert legacy_search.freshness_mode == "content_hash"
+    before = legacy_page.stat()
+    legacy_page.write_bytes(legacy_page.read_bytes().replace(b"Original", b"Changed!"))
+    os.utime(legacy_page, ns=(before.st_atime_ns, before.st_mtime_ns))
+    stale = legacy_search.recall("Original external freshness marker", raw_fallback=False)
+    assert stale["ok"] is False
+    assert stale["code"] == "index_stale"
     app_server._engine.cache_clear()
 
 

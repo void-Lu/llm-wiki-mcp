@@ -3,7 +3,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import platform
 import sqlite3
+import sys
 import time
 from pathlib import Path
 
@@ -12,6 +14,7 @@ import pytest
 
 import engine.bulk as bulk
 import engine.index as index_module
+import engine.search as search_module
 from common.privacy import io_path
 from engine.bulk import (
     _read_markdown,
@@ -325,6 +328,37 @@ def test_page_status_controls_distilled_raw_sources_after_write_and_rebuild(tmp_
         assert distilled == expected
 
 
+def test_distilled_source_projection_cache_tracks_source_set_changes(tmp_path):
+    vault = tmp_path / "vault"
+    raw = vault / "raw/sources/guide.md"
+    raw.parent.mkdir(parents=True)
+    raw.write_text("# Guide\n\nThe original source.", encoding="utf-8")
+    bulk_import_index_first(raw.parent, vault, copy_files=False)
+    store = Store(vault)
+
+    def upsert(path: str, content: str) -> None:
+        assert store.execute([{
+            "op": "upsert_page", "path": path, "content": content,
+            "title": "Summary" if path.endswith("summary.md") else "Unrelated",
+        }])["ok"]
+
+    upsert("wiki/global/summary.md", "---\nsources: [raw/sources/guide.md]\n---\n# Summary\n\nEvidence.")
+    raw_index = vault / ".llm-wiki/raw.sqlite3"
+    with sqlite3.connect(raw_index) as conn:
+        initial_epoch = int(conn.execute("SELECT val FROM meta_state WHERE key='write_epoch'").fetchone()[0])
+        initial_hash = conn.execute("SELECT val FROM meta_state WHERE key='distilled_sources_hash'").fetchone()[0]
+        assert conn.execute("SELECT distilled FROM pages WHERE page_path='raw/sources/guide.md'").fetchone()[0] == 1
+
+    upsert("wiki/global/unrelated.md", "# Unrelated\n\nNo source link.")
+    with sqlite3.connect(raw_index) as conn:
+        assert int(conn.execute("SELECT val FROM meta_state WHERE key='write_epoch'").fetchone()[0]) == initial_epoch
+
+    upsert("wiki/global/summary.md", "---\nstatus: superseded\nsources: [raw/sources/guide.md]\n---\n# Summary\n\nEvidence.")
+    with sqlite3.connect(raw_index) as conn:
+        assert conn.execute("SELECT val FROM meta_state WHERE key='distilled_sources_hash'").fetchone()[0] != initial_hash
+        assert conn.execute("SELECT distilled FROM pages WHERE page_path='raw/sources/guide.md'").fetchone()[0] == 0
+
+
 def test_raw_fallback_auto_promote_hint_and_zero_writes(tmp_path):
     vault = tmp_path / "vault"
     (vault / "raw/sources").mkdir(parents=True)
@@ -344,6 +378,107 @@ def test_raw_fallback_auto_promote_hint_and_zero_writes(tmp_path):
     assert second["hits"][0]["tier"] == "raw_fallback"
     assert second["hits"][0]["promote_hint"] in second["hits"][0]["text"]
     assert before == after
+
+
+def test_raw_fallback_rejects_partial_common_term_matches(tmp_path):
+    Store(tmp_path).execute([{
+        "op": "ingest_raw", "path": "raw/sources/manufacturing.md",
+        "content": "# Manufacturing Preferences\n\nConfigure work center capacity for manufacturing.",
+    }])
+    IndexStore(tmp_path).rebuild("active")
+    search = SearchEngine(tmp_path)
+
+    result = search.recall("manufacturing capacity planning", raw_fallback=True)
+
+    assert result["hits"] == []
+
+
+def test_raw_projection_caches_page_term_frequencies(tmp_path, monkeypatch):
+    raw = tmp_path / "raw/sources"
+    raw.mkdir(parents=True)
+    (raw / "a.md").write_text("# Xenon Guide\n\nShared violet marker.", encoding="utf-8")
+    (raw / "b.md").write_text("# Other Guide\n\nShared amber marker.", encoding="utf-8")
+    index = IndexStore(tmp_path)
+    index.rebuild("raw")
+
+    with index.snapshot("raw") as conn:
+        projection = index.projection("raw", conn)
+        assert index.projection("raw", conn) is projection
+
+    assert projection["page_count"] == 2
+    assert projection["term_df"]["shared"] == 2
+    assert projection["term_df"]["xenon"] == 1
+    assert projection["term_df"].get("missing", 0) == 0
+
+    monkeypatch.setattr(search_module, "_query_term_df", lambda *_: pytest.fail("raw term_df cache was bypassed"))
+    search = SearchEngine(tmp_path)
+    assert search.recall("shared violet marker", scope="raw", raw_fallback=False)["hits"]
+
+    (tmp_path / "raw/sources/a.md").write_text(
+        "# Xenon Guide\n\nFresh orange marker.", encoding="utf-8")
+    (tmp_path / "raw/sources/b.md").unlink()
+    (tmp_path / "raw/sources/c.md").write_text(
+        "# Other Guide\n\nShared amber marker.", encoding="utf-8")
+    index.rebuild("raw", force=False)
+    with index.snapshot("raw") as conn:
+        projection = index.projection("raw", conn)
+    assert projection["page_count"] == 2
+    assert projection["term_df"].get("shared", 0) == 1
+    assert projection["term_df"]["xenon"] == 1
+    assert projection["term_df"]["fresh"] == 1
+
+    with sqlite3.connect(index.path("raw")) as conn:
+        conn.execute("DELETE FROM meta_state WHERE key='raw_term_df'")
+    index.rebuild("raw", force=False)
+    with index.snapshot("raw") as conn:
+        projection = index.projection("raw", conn)
+    assert projection["term_df_cached"] is True
+    assert projection["term_df"]["shared"] == 1
+
+
+def test_raw_skips_relaxed_query_after_sufficient_precise_hits(tmp_path, monkeypatch):
+    raw = tmp_path / "raw/sources"
+    raw.mkdir(parents=True)
+    (raw / "guide.md").write_text(
+        "# Violet Marker Guide\n\nThe violet marker guide is the precise source.", encoding="utf-8")
+    IndexStore(tmp_path).rebuild("raw")
+
+    monkeypatch.setattr(
+        search_module, "relaxed_fts_query",
+        lambda _query: pytest.fail("sufficient precise raw hits should skip relaxed OR search"),
+    )
+    result = SearchEngine(tmp_path).recall(
+        "violet marker guide", scope="raw", raw_fallback=False, limit=1)
+
+    assert [hit["path"] for hit in result["hits"]] == ["raw/sources/guide.md"]
+
+
+def test_raw_skips_relaxed_query_after_confident_identifier_match(tmp_path, monkeypatch):
+    raw = tmp_path / "raw/sources/guide.md"
+    raw.parent.mkdir(parents=True)
+    raw.write_text(
+        "# Ticket Reference\n\nCASE-824 is the ticket marker for these details.", encoding="utf-8")
+    IndexStore(tmp_path).rebuild("raw")
+
+    monkeypatch.setattr(
+        search_module, "relaxed_fts_query",
+        lambda _query: pytest.fail("a high-confidence raw identifier hit should skip relaxed OR search"),
+    )
+    result = SearchEngine(tmp_path).recall(
+        "CASE-824 ticket marker details", scope="raw", raw_fallback=False, limit=1)
+
+    assert [hit["path"] for hit in result["hits"]] == ["raw/sources/guide.md"]
+
+
+def test_recall_rejects_candidates_missing_most_rare_query_terms(tmp_path):
+    Store(tmp_path).execute([{
+        "op": "upsert_page", "path": "wiki/global/xenon-guide.md", "title": "Xenon Guide",
+        "content": "# Xenon Guide\n\nThe xenon marker is visible.",
+    }])
+    search = SearchEngine(tmp_path)
+    result = search.recall("xenon marker missingtoken", raw_fallback=False)
+
+    assert result["hits"] == []
 
 
 def test_raw_promotion_hint_is_budgeted_only_when_shown(tmp_path):
@@ -431,7 +566,7 @@ def test_v4_incomplete_index_is_rejected_then_rebuilt_without_stale_aliases(tmp_
         store.index.status("active")
     store.index.rebuild("active", force=False)
     with store.index.snapshot("active") as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
         assert not conn.execute("SELECT 1 FROM entity_aliases WHERE alias_norm='stale alias'").fetchone()
         assert any(row[2] == "pages" for row in conn.execute("PRAGMA foreign_key_list(facts)"))
 
@@ -469,6 +604,8 @@ def test_10k_raw_recall_and_upsert_p95_engine_and_stdio(tmp_path, record_propert
     page = {"op": "upsert_page", "path": "wiki/global/latency-probe.md", "title": "Latency Probe",
             "content": "# Latency Probe\n\nActive query probe."}
     assert store.execute([page])["ok"]
+    cold_queries = [f"Commonarchive itemnumber{number:05} archived research" for number in range(50)]
+    assert len(set(cold_queries)) == 50
     search = SearchEngine(vault)
     freshness_samples = []
     scandir_samples = []
@@ -485,11 +622,12 @@ def test_10k_raw_recall_and_upsert_p95_engine_and_stdio(tmp_path, record_propert
         assert sum(entry.stat(follow_symlinks=False).st_size for entry in children) > 0
         stat_samples.append((time.perf_counter() - started) * 1000)
     recall_samples = []
-    for _ in range(50):
+    for query in cold_queries:
         started = time.perf_counter()
-        result = search.recall("quasartoken", limit=1)
+        result = search.recall(query, limit=1)
         recall_samples.append((time.perf_counter() - started) * 1000)
         assert result["scope"] == "raw" and result["hits"]
+    assert len(search._recall_cache) == 100
     upsert_samples = []
     for number in range(50):
         started = time.perf_counter()
@@ -500,10 +638,10 @@ def test_10k_raw_recall_and_upsert_p95_engine_and_stdio(tmp_path, record_propert
     async def stdio_samples():
         async with stdio_session(vault) as (session, _):
             recalls = []
-            for _ in range(50):
+            for query in cold_queries:
                 started = time.perf_counter()
                 result = await session.call_tool("wiki_recall", {
-                    "query": "quasartoken", "limit": 1, "format": "json",
+                    "query": query, "limit": 1, "format": "json",
                 }, read_timeout_seconds=45)
                 recalls.append((time.perf_counter() - started) * 1000)
                 assert not result.is_error and result.structured_content["hits"]
@@ -529,13 +667,27 @@ def test_10k_raw_recall_and_upsert_p95_engine_and_stdio(tmp_path, record_propert
     }
     for key, value in metrics.items():
         record_property(key, value)
+    engine_worst = max(enumerate(recall_samples), key=lambda item: item[1])
+    stdio_worst = max(enumerate(stdio_recall), key=lambda item: item[1])
+    environment = f"{platform.platform()} | Python {sys.version.split()[0]} | SQLite {sqlite3.sqlite_version}"
+    record_property("cold_multiterm_environment", environment)
+    record_property("engine_recall_worst_sample", engine_worst[0])
+    record_property("engine_recall_worst_ms", engine_worst[1])
+    record_property("stdio_recall_worst_sample", stdio_worst[0])
+    record_property("stdio_recall_worst_ms", stdio_worst[1])
     print("10k raw P95 n=50: " + "; ".join(f"{key}={value:.3f}ms" for key, value in metrics.items()))
+    print(f"cold multi-term engine worst sample={engine_worst[0]} {engine_worst[1]:.3f}ms; "
+          f"stdio worst sample={stdio_worst[0]} {stdio_worst[1]:.3f}ms; {environment}")
     assert all(value > 0 for value in metrics.values())
+    assert metrics["engine_recall_p95_ms"] <= 64
+    assert metrics["stdio_recall_p95_ms"] <= 70
+    assert metrics["engine_upsert_p95_ms"] <= 36
+    assert metrics["stdio_upsert_p95_ms"] <= 44
 
 
 @pytest.mark.slow
 @pytest.mark.benchmark
-def test_10k_active_data_version_hot_recall_has_zero_scans_under_15ms(tmp_path, monkeypatch, record_property):
+def test_10k_active_metadata_fast_hot_recall_has_zero_scans_under_15ms(tmp_path, monkeypatch, record_property):
     vault = tmp_path / "active-10k"
     pages = vault / "wiki/global"
     pages.mkdir(parents=True)
@@ -546,7 +698,7 @@ def test_10k_active_data_version_hot_recall_has_zero_scans_under_15ms(tmp_path, 
     raw.parent.mkdir(parents=True)
     raw.write_text("# Raw source\n\nRawmarker content.", encoding="utf-8")
     IndexStore(vault).rebuild("active", "raw")
-    search = SearchEngine(vault, freshness_mode="data_version")
+    search = SearchEngine(vault, freshness_mode="metadata_fast")
     assert search.recall("hotmarker", limit=1, raw_fallback=False)["hits"]
     assert search.recall("rawmarker", scope="raw", raw_fallback=False)["hits"]
 

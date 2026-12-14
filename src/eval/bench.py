@@ -7,6 +7,7 @@ import hashlib
 import itertools
 import json
 import os
+import re
 import sys
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
@@ -16,18 +17,20 @@ from statistics import mean
 from tempfile import TemporaryDirectory
 from time import perf_counter
 from typing import Any
+from types import SimpleNamespace
 
 import anyio
 from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
-from mcp.types import CallToolResult
+from mcp.types import CallToolResult, TextContent
 
-from app.server import DEFAULT_BUDGET, DEFAULT_LIMIT
+from app.server import DEFAULT_BUDGET, DEFAULT_LIMIT, DEFAULT_RECALL_BUDGET
 from common.privacy import Privacy
 from engine.files import EngineError, scan
 from engine.index import Scope
 from engine.markdown import parse
 from engine.search import DEFAULT_ADAPTIVE_THRESHOLDS, DEFAULT_BM25_WEIGHTS, SearchEngine
+from retrieval.graph_edges import extract_page_links, resolve_wikilink
 from retrieval.metadata_filters import page_matches_filters
 from retrieval.retrieval_eval_dataset import (
     RetrievalEvalCase, RetrievalEvalDataset, load_retrieval_dataset, normalize_evaluation_filter_contract,
@@ -125,7 +128,9 @@ async def _call(session: ClientSession, tool: str, args: dict[str, Any]) -> tupl
     return result, (perf_counter() - started) * 1000
 
 
-def _arguments(case: RetrievalEvalCase, legacy: bool) -> tuple[str, dict[str, Any]]:
+def _arguments(
+    case: RetrievalEvalCase, legacy: bool, compact: bool, *, raw_fallback: bool = False,
+) -> tuple[str, dict[str, Any]]:
     filters = dict(normalize_evaluation_filter_contract(case.filters).query)
     project = filters.pop("project", None)
     query = list(case.query) if isinstance(case.query, tuple) else case.query
@@ -135,15 +140,120 @@ def _arguments(case: RetrievalEvalCase, legacy: bool) -> tuple[str, dict[str, An
                               "filters": filters, **({"project": project} if project else {})}
     scope = case.scope if case.scope in {"raw", "archive"} else "active"
     return "wiki_recall", {"query": query, "scope": scope, "limit": DEFAULT_LIMIT,
-                           "budget": DEFAULT_BUDGET, "format": "json", **filters,
+                           "raw_fallback": raw_fallback and scope == "active",
+                           **({} if compact else {"budget": DEFAULT_BUDGET, "format": "json"}), **filters,
                            **({"project": project} if project else {})}
 
 
+def _compact_entries(response: CallToolResult) -> list[dict[str, Any]]:
+    if len(response.content) != 1 or not isinstance(response.content[0], TextContent):
+        raise EngineError("unexpected_tool_response")
+    text = response.content[0].text
+    if text == "STATUS: NO_MEMORY_FOUND":
+        return []
+    header, _, body = text.partition("\n")
+    count = re.fullmatch(r"STATUS: OK \((\d+) hits, (\d+)B\)", header)
+    if not count or len(body.encode()) != int(count[2]):
+        raise EngineError("unexpected_tool_response")
+    # Fact rows expose a short ID instead of a path. Snippets can span several lines.
+    matches = list(re.finditer(
+        r"^(?:\[(?P<fact>M-\d+)(?:\|[^\]\n]*)?\] |"
+        r"(?:\[[^\]\n]*\] )?(?P<path>(?:wiki|raw)/[^\n]+?): )", body, re.MULTILINE,
+    ))
+    if not matches or len(matches) != int(count[1]):
+        raise EngineError("unexpected_tool_response")
+    entries = []
+    for index, match in enumerate(matches):
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(body)
+        entries.append({
+            "target": match["fact"] or match["path"],
+            "conflict_marker": bool(re.search(r"^\[CONFLICT(?:\s|:)", body[match.end():end], re.MULTILINE)),
+        })
+    return entries
+
+
+def _compact_targets(response: CallToolResult) -> list[str]:
+    return [entry["target"] for entry in _compact_entries(response)]
+
+
+def _raw_promotion_transition(
+    before_paths: list[str], after_paths: list[str], before_scope: str, after_scope: str,
+    before_hint: bool, after_hint: bool,
+) -> bool:
+    return (
+        before_scope == after_scope == "raw" and not before_hint and after_hint
+        and (before_paths[:len(after_paths)] == after_paths or after_paths[:len(before_paths)] == before_paths)
+    )
+
+
+def _json_conflict_markers(response: CallToolResult, hits: Sequence[dict[str, Any]]) -> list[bool]:
+    try:
+        rendered = json.loads(response.content[0].text) if len(response.content) == 1 and isinstance(
+            response.content[0], TextContent,
+        ) else {}
+    except json.JSONDecodeError:
+        rendered = {}
+    rendered_hits = rendered.get("hits", []) if isinstance(rendered, dict) else []
+    text_by_path = {
+        str(hit.get("path")): str(hit.get("text") or "") for hit in rendered_hits
+        if isinstance(hit, dict) and hit.get("path")
+    } if isinstance(rendered_hits, list) else {}
+    return [
+        bool(hit.get("conflicts_with") and "[CONFLICT" in text_by_path.get(str(hit.get("path")), ""))
+        for hit in hits
+    ]
+
+
 def _superseded_paths(root: Path) -> set[str]:
-    return {
-        file.relative_to(root).as_posix()
+    pages = {
+        file.relative_to(root).as_posix(): parse(file.read_text(encoding="utf-8"))
         for file in scan(root, "wiki", "*.md")
-        if parse(file.read_text(encoding="utf-8")).metadata.get("status") == "superseded"
+    }
+    candidates = {
+        path: SimpleNamespace(rel=path, frontmatter={"id": page.page_id}) for path, page in pages.items()
+    }
+    stems: dict[str, list[str]] = {}
+    for path in pages:
+        stems.setdefault(Path(path).stem.casefold(), []).append(path)
+    superseded = {
+        path for path, page in pages.items()
+        if str(page.metadata.get("status") or "").casefold() in {"superseded", "deprecated"}
+        or str(page.metadata.get("superseded_by") or "").strip()
+    }
+    supersedes: dict[str, set[str]] = {}
+    seeds: set[str] = set()
+    for path, page in pages.items():
+        for edge in extract_page_links(path, page.body, page.metadata, root=root):
+            if edge.kind != "supersedes":
+                continue
+            target = resolve_wikilink(edge, candidates, stems)
+            if target and target != path:
+                supersedes.setdefault(path, set()).add(target)
+                if str(page.metadata.get("status") or "").casefold() not in {"superseded", "deprecated"}:
+                    superseded.add(target)
+                    seeds.add(target)
+    pending = list(seeds)
+    while pending:
+        current = pending.pop()
+        for older in supersedes.get(current, ()):
+            if older not in superseded:
+                superseded.add(older)
+                pending.append(older)
+    return superseded
+
+
+async def _compact_hit(session: ClientSession, target: str, scope: str, corpus: dict[str, str]) -> dict[str, Any]:
+    response, _ = await _call(session, "wiki_get", {"target": target, "scope": scope})
+    exact = response.structured_content or {}
+    path = exact.get("path")
+    # Compact exposes no content hash. Verify the visible locator against the frozen corpus.
+    locator = exact.get("short_id") if target.startswith("M-") else path
+    if (response.is_error or not path or locator != target or not exact.get("content_hash")
+            or scope != "archive" and exact["content_hash"] != corpus.get(path)):
+        raise EngineError("unexpected_tool_response")
+    return {
+        "path": path, "scope": scope, "archive_id": exact.get("archive_id"),
+        "page_id": exact.get("page_id"), "short_id": exact.get("short_id"),
     }
 
 
@@ -184,6 +294,16 @@ def _mean(items: Sequence[float | int | None]) -> float | None:
     return mean(values) if values else None
 
 
+def _forbidden_hits(case: RetrievalEvalCase, hits: Sequence[dict[str, Any]]) -> list[str]:
+    identifiers = {
+        str(value).upper() for hit in hits for value in (hit.get("page_id"), hit.get("short_id")) if value
+    }
+    paths = {str(hit["path"]) for hit in hits if hit.get("path")}
+    return [item for item in case.forbidden if (
+        item.upper() in identifiers if re.fullmatch(r"[PM]-[0-9]+", item, re.IGNORECASE) else item in paths
+    )]
+
+
 def _stats(rows: list[dict[str, Any]]) -> dict[str, Any]:
     answered = [row for row in rows if row["answerable"]]
     negatives = [row for row in rows if not row["answerable"]]
@@ -203,20 +323,64 @@ def _stats(rows: list[dict[str, Any]]) -> dict[str, Any]:
             sum(row["superseded_hits"] for row in rows) / sum(row["retrieved_count"] for row in rows)
             if sum(row["retrieved_count"] for row in rows) else 0.0
         ),
+        "forbidden_false_recall_rate": (
+            sum(len(row["forbidden_hits"]) for row in rows) / sum(row["forbidden_count"] for row in rows)
+            if sum(row["forbidden_count"] for row in rows) else 0.0
+        ),
         "contradicts_paired_rate": _mean([row["contradicts_paired"] for row in rows
                                             if row["contradicts_paired"] is not None]),
         "tier_order_ok": _mean([row["tier_order_ok"] for row in rows if row["tier_order_ok"] is not None]),
         "false_stop_rate": _mean([row["abstained"] for row in answered]),
+        "multi_hop_complete_at_3": _mean([row["ranking"]["3"]["recall"] == 1 for row in answered
+                                         if "multi_hop_1hop" in row["tags"]]),
         "abstention_rate": _mean([row["abstained"] for row in rows]),
         "execution_errors": sum(not row["ok"] for row in rows),
         "budget_violations": sum(not row["budget_ok"] for row in rows),
     }
 
 
+def _diagnostics(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    false_positives = [row for row in rows if not row["answerable"] and row["ranked_paths"]]
+    missed = []
+    for row in rows:
+        if not row["answerable"]:
+            continue
+        absent = sorted(set(row["relevant_paths"]) - set(row["ranked_paths"]))
+        if absent:
+            missed.append({**row, "missing_relevant": absent})
+    slowest = sorted(rows, key=lambda row: (-mean(row["latency_ms"]), row["id"]))[:5]
+    return {
+        "false_positives": {
+            "case_count": len(false_positives),
+            "retrieved_hit_count": sum(row["retrieved_count"] for row in false_positives),
+            "top": [{"id": row["id"], "retrieved_count": row["retrieved_count"],
+                     "ranked_paths": row["ranked_paths"]} for row in sorted(
+                         false_positives, key=lambda row: (-row["retrieved_count"], row["id"]),
+                     )[:5]],
+        },
+        "missed_positives": {
+            "case_count": len(missed),
+            "missing_relevant_count": sum(len(row["missing_relevant"]) for row in missed),
+            "top": [{"id": row["id"], "missing_relevant": row["missing_relevant"],
+                     "recall_at_5": row["ranking"]["5"]["recall"], "ranked_paths": row["ranked_paths"]}
+                    for row in sorted(missed, key=lambda row: (-len(row["missing_relevant"]), row["id"]))[:5]],
+        },
+        "slowest": {
+            "case_count": len(rows),
+            "mean_case_latency_ms": _mean([mean(row["latency_ms"]) for row in rows]),
+            "top": [{"id": row["id"], "mean_latency_ms": mean(row["latency_ms"]),
+                     "max_latency_ms": max(row["latency_ms"]), "samples": len(row["latency_ms"])}
+                    for row in slowest],
+        },
+    }
+
+
 async def _measure(
     root: Path, src: Path, dataset: RetrievalEvalDataset, repeats: int, graph: bool, *, legacy: bool = False,
-    measurement: str = "cold-first-pass",
+    measurement: str = "cold-first-pass", compact: bool = False, raw_fallback: bool = False,
+    diagnostics: bool = False,
 ) -> dict[str, Any]:
+    budget = DEFAULT_RECALL_BUDGET if compact else DEFAULT_BUDGET
     before = _tree(root)
     corp = _corpus(root)
     superseded_paths = _superseded_paths(root)
@@ -227,44 +391,84 @@ async def _measure(
     async with stdio_session(root, src, graph=graph, legacy=legacy) as (session, handshake):
         rows: dict[str, dict[str, Any]] = {}
         locators: set[tuple[str, str, str, str]] = set()
+        compact_reads: dict[tuple[str, str], dict[str, Any]] = {}
         if measurement == "stdio-warm-steady-state":
             for case in dataset.cases:
-                tool, arguments = _arguments(case, legacy)
+                tool, arguments = _arguments(case, legacy, compact, raw_fallback=raw_fallback)
                 response, _ = await _call(session, tool, arguments)
-                if not isinstance(response.structured_content, dict):
+                if compact and response.structured_content is None:
+                    _compact_targets(response)
+                elif not isinstance(response.structured_content, dict):
                     raise EngineError("unexpected_tool_response")
         for repeat in range(repeats):
             for case in dataset.cases:
-                tool, arguments = _arguments(case, legacy)
+                tool, arguments = _arguments(case, legacy, compact, raw_fallback=raw_fallback)
                 response, elapsed = await _call(session, tool, arguments)
                 payload = response.structured_content
-                if not isinstance(payload, dict):
+                if compact and not response.is_error and payload is None:
+                    entries = _compact_entries(response)
+                    payload = {"ok": True, "code": None if entries else "NO_MEMORY_FOUND"}
+                    hits = []
+                    for entry in entries:
+                        target = entry["target"]
+                        scope = "archive" if case.scope == "archive" else (
+                            "raw" if case.scope == "raw" or target.startswith("raw/") else "active")
+                        key = (scope, target)
+                        if key not in compact_reads:
+                            compact_reads[key] = await _compact_hit(session, target, scope, corp)
+                        hits.append({**compact_reads[key], "_conflict_marker": entry["conflict_marker"]})
+                elif isinstance(payload, dict) and (not compact or response.is_error or payload.get("ok") is False):
+                    hits = [hit for hit in payload.get("results" if legacy else "hits", []) if hit.get("path")]
+                    markers = _json_conflict_markers(response, hits) if not legacy else [False] * len(hits)
+                    hits = [{**hit, "_conflict_marker": markers[index]} for index, hit in enumerate(hits)]
+                else:
                     raise EngineError("unexpected_tool_response")
-                hits = [hit for hit in payload.get("results" if legacy else "hits", []) if hit.get("path")]
-                if not legacy:
+                promotion_hint = any(hit.get("promote_hint") for hit in hits)
+                if compact and len(response.content) == 1 and isinstance(response.content[0], TextContent):
+                    promotion_hint = promotion_hint or "PROMOTE_HINT:" in response.content[0].text
+                effective_scope = "raw" if any(
+                    hit.get("scope") == "raw" or str(hit.get("path", "")).startswith("raw/")
+                    for hit in hits
+                ) else case.scope
+                if not legacy and not compact:
                     locators.update((hit.get("short_id") or hit["path"], hit["scope"], hit.get("archive_id") or "",
                                      hit["content_hash"]) for hit in hits)
                 paths = list(dict.fromkeys(hit["path"] for hit in hits))
+                conflict_paths = {hit["path"] for hit in hits if hit.get("_conflict_marker")}
                 encoded = response.model_dump_json(by_alias=True, exclude_none=True)
                 size = len(encoded.encode())
                 if repeat:
                     row = rows[case.id]
-                    if row["ranked_paths"] != paths or row["code"] != payload.get("code"):
+                    changed = row["ranked_paths"] != paths
+                    allowed_hint_transition = _raw_promotion_transition(
+                        row["ranked_paths"], paths, row["effective_scope"], effective_scope,
+                        row["_promotion_hint"], promotion_hint,
+                    )
+                    if ((changed and not allowed_hint_transition) or row["code"] != payload.get("code")
+                            or row["conflict_paths"] != sorted(conflict_paths)):
                         raise EngineError("non_deterministic_ranking")
+                    row["_promotion_hint"] = row["_promotion_hint"] or promotion_hint
                     row["latency_ms"].append(elapsed)
                     row["max_output_bytes"] = max(row["max_output_bytes"], size)
-                    row["budget_ok"] &= legacy or size <= DEFAULT_BUDGET
+                    row["budget_ok"] &= legacy or size <= budget
                     continue
                 ok = payload.get("ok", True) and not response.is_error
+                forbidden_hits = _forbidden_hits(case, hits)
+                conflict_tags = {"contradicts-paired", "contradiction_pair"}
                 rows[case.id] = {
                     "id": case.id, "tags": case.tags, "scope": case.scope, "answerable": case.answerable,
+                    "effective_scope": effective_scope, "_promotion_hint": promotion_hint,
                     "code": payload.get("code"), "ok": bool(ok), "ranked_paths": paths,
+                    "relevant_paths": [item.path for item in case.relevant],
+                    "conflict_paths": sorted(conflict_paths),
                     "abstained": bool(ok and not hits), "filters_ok": _filters_ok(root, case, hits),
                     "retrieved_count": len(paths),
                     "superseded_hits": sum(path in superseded_paths for path in paths),
+                    "forbidden_hits": forbidden_hits, "forbidden_count": len(case.forbidden),
                     "contradicts_paired": (
-                        float(len(case.relevant) >= 2 and all(item.path in paths for item in case.relevant))
-                        if "contradicts-paired" in case.tags else None
+                        float(len(case.relevant) >= 2 and all(
+                            item.path in paths and item.path in conflict_paths for item in case.relevant
+                        )) if conflict_tags.intersection(case.tags) else None
                     ),
                     "tier_order_ok": (
                         float([next((item.grade for item in case.relevant if item.path == path), 0) for path in paths
@@ -274,7 +478,7 @@ async def _measure(
                     ),
                     "ranking": {str(k): calculate_ranking_metrics(paths, case.relevant, top_k=k) for k in K_VALUES},
                     "latency_ms": [elapsed], "max_output_bytes": size, "output_tokens": _tokens(encoded),
-                    "budget_ok": legacy or size <= DEFAULT_BUDGET,
+                    "budget_ok": legacy or size <= budget,
                 }
         readback_failures = 0
         for target, scope, archive_id, content_hash in sorted(locators):
@@ -285,20 +489,28 @@ async def _measure(
             readback_failures += bool(response.is_error or not isinstance(response.structured_content, dict)
                                       or response.structured_content.get("content_hash") != content_hash)
     cases = list(rows.values())
+    for row in cases:
+        row.pop("_promotion_hint", None)
     slices = sorted({tag for case in dataset.cases for tag in case.tags} |
                     {f"scope:{case.scope}" for case in dataset.cases})
-    return {
+    report = {
         "measurement": MEASUREMENTS[measurement],
         "identity": {"dataset": asdict(dataset.manifest), "dataset_sha256": _sha(asdict(dataset)),
                      "vault_fingerprint": _sha(corp), "graph": graph, "repeats": repeats,
-                     "measurement": MEASUREMENTS[measurement], "limit": DEFAULT_LIMIT},
+                     "retrieval_scope": "active+raw" if raw_fallback else "active-only",
+                     "measurement": MEASUREMENTS[measurement], "limit": DEFAULT_LIMIT,
+                     **({"format": "compact", "budget": budget} if compact else {})},
         "handshake": handshake, "metrics": _stats(cases), "cases": cases,
         "zero_writes": before == _tree(root),
-        "readback": {"distinct_hits": len(locators), "failed": readback_failures} if not legacy else None,
+        "readback": {"distinct_hits": len(compact_reads) + len(locators), "failed": readback_failures}
+                    if not legacy else None,
         "scenarios": {tag: _stats([row for row in cases if tag in row["tags"] or tag == f"scope:{row['scope']}"])
                       for tag in slices},
-        "budget": {"limit": None if legacy else DEFAULT_BUDGET, "unit": BUDGET_UNIT},
+        "budget": {"limit": None if legacy else budget, "unit": BUDGET_UNIT},
     }
+    if diagnostics:
+        report["diagnostics"] = _diagnostics(cases)
+    return report
 
 
 def _gate(current: dict[str, Any], baseline: dict[str, Any] | None) -> dict[str, Any]:
@@ -392,7 +604,12 @@ async def _write_samples(src: Path, samples: int, *, legacy: bool = False) -> di
 async def _run(args: argparse.Namespace, root: Path, dataset: RetrievalEvalDataset) -> dict[str, Any]:
     graph = not args.no_graph_expansion
     measurement = getattr(args, "measurement", "cold-first-pass")
-    current = await _measure(root, CANDIDATE_SRC, dataset, args.repeats, graph, measurement=measurement)
+    raw_fallback = getattr(args, "raw_fallback", False)
+    diagnostics = getattr(args, "diagnostics", False)
+    current = await _measure(root, CANDIDATE_SRC, dataset, args.repeats, graph, measurement=measurement,
+                             raw_fallback=raw_fallback, diagnostics=diagnostics)
+    compact = await _measure(root, CANDIDATE_SRC, dataset, args.repeats, graph, measurement=measurement,
+                             compact=True, raw_fallback=raw_fallback, diagnostics=diagnostics)
     baseline = None
     if args.baseline_pythonpath:
         baseline = await _measure(args.baseline_root.resolve(), args.baseline_pythonpath.resolve(),
@@ -404,8 +621,11 @@ async def _run(args: argparse.Namespace, root: Path, dataset: RetrievalEvalDatas
     gate = _gate(current, baseline)
     result = {"ok": gate["status"] != "failed" and current["metrics"]["execution_errors"] == 0
               and current["readback"]["failed"] == 0 and current["zero_writes"]
+              and not compact["metrics"]["execution_errors"] and not compact["metrics"]["budget_violations"]
+              and not compact["readback"]["failed"] and compact["zero_writes"]
               and (baseline is None or "checks" in gate),
-              "candidate": current, "baseline": baseline, "gate": gate}
+              "retrieval_scope": "active+raw" if getattr(args, "raw_fallback", False) else "active-only",
+              "candidate": current, "compact": compact, "baseline": baseline, "gate": gate}
     if args.write_samples:
         candidate_write = await _write_samples(CANDIDATE_SRC, args.write_samples)
         legacy_write = (await _write_samples(args.baseline_pythonpath.resolve(), args.write_samples, legacy=True)
@@ -423,7 +643,7 @@ async def _run(args: argparse.Namespace, root: Path, dataset: RetrievalEvalDatas
 
 def _tune(root: Path, dataset: RetrievalEvalDataset, *, graph: bool) -> dict[str, Any]:
     before = _tree(root)
-    thresholds = (DEFAULT_ADAPTIVE_THRESHOLDS, (0.75, 0.50, 0.30))
+    thresholds = (DEFAULT_ADAPTIVE_THRESHOLDS, (0.75, 0.45, 0.20), (0.80, 0.55, 0.35))
     bm25_weights = (DEFAULT_BM25_WEIGHTS, (10.0, 8.0, 3.0, 1.0))
     grid: list[dict[str, Any]] = []
     for adaptive, weights, rrf_k, decay_days in itertools.product(thresholds, bm25_weights, (30, 60), (90, 365)):
@@ -472,27 +692,42 @@ def _tune(root: Path, dataset: RetrievalEvalDataset, *, graph: bool) -> dict[str
 def _markdown(report: dict[str, Any]) -> str:
     gate = report["gate"]
     lines = ["# Retrieval and stdio latency", "", f"Gate **{gate['status']}**", "",
+             f"Retrieval scope **{report.get('retrieval_scope', 'active-only')}**", "",
              f"Release evidence **{gate.get('release_evidence', 'unproven')}**", "",
-             "| Metric | Baseline | Candidate |", "|---|---:|---:|"]
+             f"| Metric | Baseline | JSON/{DEFAULT_BUDGET} | compact/{DEFAULT_RECALL_BUDGET} |", "|---|---:|---:|---:|"]
     candidate = report["candidate"]["metrics"]
+    compact = report["compact"]["metrics"]
     baseline = (report["baseline"] or {}).get("metrics", {})
     for key in ("cases", "sample_count", "p95_ms", "first_pass_p95_ms", "warm_p95_ms", "filter_accuracy",
-                "false_positive_rate", "superseded_false_recall_rate", "contradicts_paired_rate", "tier_order_ok",
-                "false_stop_rate", "abstention_rate", "execution_errors", "budget_violations"):
-        lines.append(f"| {key} | {baseline.get(key, '')} | {candidate[key]} |")
+                "false_positive_rate", "superseded_false_recall_rate", "forbidden_false_recall_rate",
+                "contradicts_paired_rate", "tier_order_ok",
+                "false_stop_rate", "abstention_rate", "multi_hop_complete_at_3", "execution_errors", "budget_violations"):
+        lines.append(f"| {key} | {baseline.get(key, '')} | {candidate[key]} | {compact[key]} |")
     for k in K_VALUES:
         for key in ("recall", "mrr", "ndcg"):
             previous = baseline.get("ranking", {}).get(str(k), {}).get(key, "")
-            lines.append(f"| {key}@{k} | {previous} | {candidate['ranking'][str(k)][key]} |")
+            lines.append(f"| {key}@{k} | {previous} | {candidate['ranking'][str(k)][key]} | {compact['ranking'][str(k)][key]} |")
     if writes := report.get("write_benchmark"):
         old = writes["baseline"] or {}
-        lines.append(f"| Write P95 ms | {old.get('p95_ms', '')} | {writes['candidate']['p95_ms']} |")
+        lines.append(f"| Write P95 ms | {old.get('p95_ms', '')} | {writes['candidate']['p95_ms']} | |")
+    for section_name, section in (("JSON/2600", report["candidate"]), ("compact/1800", report["compact"])):
+        diagnostics = section.get("diagnostics")
+        if diagnostics is None:
+            continue
+        lines.extend(("", f"## Diagnostics: {section_name}", ""))
+        for label, key in (("False positives", "false_positives"), ("Missed positives", "missed_positives"),
+                           ("Slowest cases", "slowest")):
+            summary = diagnostics[key]
+            lines.append(f"{label}: {summary['case_count']} cases")
+            for case in summary["top"]:
+                evidence = {name: value for name, value in case.items() if name != "id"}
+                lines.append(f"- `{case['id']}`: `{json.dumps(evidence, ensure_ascii=False, sort_keys=True)}`")
     return "\n".join(lines) + "\n"
 
 
 def run(args: argparse.Namespace, root: Path) -> dict[str, Any]:
     if args.tune:
-        if (args.baseline_pythonpath or args.baseline_root or args.baseline_report or args.write_samples
+        if (getattr(args, "diagnostics", False) or args.baseline_pythonpath or args.baseline_root or args.baseline_report or args.write_samples
                 or args.output_dir):
             raise EngineError("invalid_tune_options")
         dataset = load_retrieval_dataset(args.dataset, args.manifest)

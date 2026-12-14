@@ -1,5 +1,12 @@
 # 变更记录
 
+## 2026-12-10 — v2.4.0：检索召回、取代门控与冲突保留
+
+- 加入 jieba CJK 搜索词、扩展代码标识符切分，并升级 schema v4 索引以支持 IDF 门控、取代关系闭包和对称冲突投影。
+- 改进多变体融合、图扩展与导航页排序；在预算截断时将冲突页作为一组保留，并在 compact/JSON 响应中展示 `[CONFLICT]` 标记。
+- 扩展离线评测以断言 `forbidden_ids` / `forbidden_paths`，严格核对矛盾对的成对召回和双方冲突标记；新增取代与冲突专项夹具。
+- 将包及五宿主插件清单统一升至 **2.4.0**。
+
 ## 2026-12-09 — v2.3.0：薄路由 Skill、移除 SessionStart Hooks 与 1-RTT 指令收口
 
 - 重构插件 Skill 为薄封装路由入口（`skills/llm-wiki/SKILL.md`，21 行），拆分 7 份按需加载的 `references/*.md` 指南，并内置零外部依赖的 `scripts/run_cli.py` 安全启动器。

@@ -2,7 +2,7 @@
 
 本地 MCP 知识库服务，以 Markdown 文件为事实源，用 `.llm-wiki/active.sqlite3`、`.llm-wiki/raw.sqlite3` 和 `.llm-wiki/archive.sqlite3` 三个 SQLite 投影库支持活动知识、Raw 来源与归档检索。检索使用本地词法与图索引，无模型依赖。
 
-升级到 2.1 前，请从全局 `config.yaml` 删除 `retrieval.embedding` 和 `retrieval.ranking.rrf_weights.vector`。含旧字段的配置会按未知字段拒绝；索引使用 `PRAGMA user_version=3`，重建时从 Markdown 文件生成投影。2.1 移除全部向量/ML 依赖和配置，并新增只读离线 `lint`；批量 Markdown 导入使用 `bulk-import`。2.2 增加 `layout.entity_categories`、实体目录确认与跨目录别名去重，并提供只读 `lint --emit-repair-plan`。存量嵌套页面仍可读写，Vault 不会自动生成 `wiki/_index.md`。
+升级到 2.1 前，请从全局 `config.yaml` 删除 `retrieval.embedding` 和 `retrieval.ranking.rrf_weights.vector`。含旧字段的配置会按未知字段拒绝；当前索引使用 `PRAGMA user_version=4`，旧投影会从 Markdown 重建。2.1 移除全部向量/ML 依赖和配置，并新增只读离线 `lint`；批量 Markdown 导入使用 `bulk-import`。2.2 增加 `layout.entity_categories`、实体目录确认与跨目录别名去重，并提供只读 `lint --emit-repair-plan`。存量嵌套页面仍可读写，Vault 不会自动生成 `wiki/_index.md`。
 
 2.0.0 是破坏性升级：MCP 默认面收敛为五个工具，旧写入/查询/生命周期工具需迁移到 `wiki_upsert`、`wiki_recall` 与 `wiki_spec`。v2 不迁移或删除 Vault 中的旧 Markdown 路径；旧页面可读，更新时保留原路径。
 
