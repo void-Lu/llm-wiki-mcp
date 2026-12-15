@@ -30,6 +30,18 @@ RAW_HINT = "raw/sources/undistilled.md"
 BODY = "## Checklist\n" + "Inspect receiving manifests and dispatch receipts. 中文配送\n" * 30
 
 
+def test_server_warmup_and_cli_import_do_not_write_to_stdout():
+    result = subprocess.run(
+        [sys.executable, "-c", "import app.server; app.server.warmup(); import app.cli"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout == ""
+    assert "Building prefix dict" not in result.stderr
+    assert "Loading model" not in result.stderr
+
+
 def test_reorganization_operations_have_strict_boundary_validation():
     app_server._validate_ops([{"op": "move_page", "page_id": "P-001",
                                "target_path": "wiki/concepts/topic/page.md", "project": ""}])

@@ -126,15 +126,12 @@ def state_path(root: Path, target: str) -> Path:
 
 def validate_record(root: Path, record: Data) -> None:
     meta = record.get("sync")
-    check(
-        record.get("entry") == "raw_sync"
-        and isinstance(meta, dict)
-        and set(meta) in (
-            {"files", "hash", "outside", "previous", "staged", "target"},
-            {"backup", "files", "hash", "outside", "previous", "staged", "target"},
-        ),
-        "invalid_commit_manifest",
-    )
+    if (record.get("entry") != "raw_sync" or not isinstance(meta, dict)
+            or set(meta) not in (
+                {"files", "hash", "outside", "previous", "staged", "target"},
+                {"backup", "files", "hash", "outside", "previous", "staged", "target"},
+            )):
+        raise EngineError("invalid_commit_manifest")
     target = meta["target"]
     current = state_path(root, target)
     staged = Privacy.path(root, meta["staged"])
@@ -189,7 +186,7 @@ def _hash(value: object) -> bool:
 
 
 def registry(root: Path) -> dict[str, Data]:
-    result = {}
+    result: dict[str, Data] = {}
     for path in scan(root, DIRECTORY, "current.json"):
         data = json.loads(io_path(path).read_bytes())
         value = data["state"]
@@ -226,7 +223,7 @@ def tree(
     *, reject_hidden_directories: bool = False,
 ) -> dict[str, bytes]:
     base = root if directory == "." else Privacy.path(root, directory)
-    result = {}
+    result: dict[str, bytes] = {}
     pending = [base]
     while pending:
         folder = pending.pop()
@@ -404,7 +401,9 @@ def _backup_path(root: Path, target: str, archive_hash: str) -> Path:
 
 def _read_undo(root: Path, target: str, undo: Data) -> dict[str, bytes]:
     members = undo.get("members")
-    check(isinstance(members, dict) and all(
+    if not isinstance(members, dict):
+        raise EngineError("invalid_mirror")
+    check(all(
         isinstance(name, str) and (value is None or _hash(value))
         for name, value in members.items()
     ))
@@ -434,8 +433,8 @@ def publish_backup(root: Path, record: Data) -> None:
     target, operation_id = record["sync"]["target"], record["operation_id"]
     final = _backup_path(root, target, backup["hash"])
     staged = Privacy.path(root, backup["staged"])
-    check(staged.parent == final.parent and STAGED.fullmatch(staged.name)
-          and STAGED.fullmatch(staged.name)[1] == operation_id)
+    match = STAGED.fullmatch(staged.name)
+    check(staged.parent == final.parent and match is not None and match[1] == operation_id)
     if digest(read(final)) == backup["hash"]:
         io_path(staged).unlink(missing_ok=True)
         return
@@ -491,7 +490,7 @@ def plan(
     old = hashes(current)
     if base and base["files"] != old:
         drift = difference(base["files"], old)
-        conflicts = [
+        drift_conflicts = [
             dict(path=name, reason="target_drift", expected=values["old"], actual=values["new"])
             for name, values in drift.items()
         ]
@@ -506,8 +505,8 @@ def plan(
                 groups={},
                 changes=[],
                 counts=dict(before=len(old), after=len(base["files"]), unchanged=0,
-                            conflicts=len(conflicts)),
-                conflicts=conflicts,
+                            conflicts=len(drift_conflicts)),
+                conflicts=drift_conflicts,
             ),
             Batch(),
             {},
@@ -594,6 +593,8 @@ def plan(
     changes = difference(old, new)
     conflicts.extend(references_to(root, target, changes))
     scope = after or base
+    if scope is None:
+        raise EngineError("invalid_mirror")
     moves = {
         v: n for n, v in (base or {}).get("ids", adoption_ids).items()
     }

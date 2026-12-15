@@ -15,6 +15,8 @@ Use `init` only when the user requests Vault initialization. Never use the launc
 
 Use `raw sync` for a complete local Markdown export or a validated NetSuite Help export. Targets must be dedicated child directories under `raw/sources/file/`.
 
+`raw/sources/file/<name>` is reserved for directory mirrors managed by `raw sync`. A registered mirror is updated in place after preview confirmation and rejects overlapping controlled writes; unregistered children keep read-only append-only snapshot semantics. Store ordinary reference originals and `bulk-import` input without `--project` under `raw/sources/references/`. Store project originals and `bulk-import` input with `--project` under `raw/sources/projects/<project>/`. Both snapshot locations remain immutable append-only sources.
+
 ```text
 llm-wiki-mcp raw sync --root <vault> --source <directory> --target raw/sources/file/<name> [--profile markdown|netsuite-help] [--adopt] --dry-run
 llm-wiki-mcp raw sync --root <vault> --source <directory> --target raw/sources/file/<name> [--profile markdown|netsuite-help] [--adopt] --apply <plan_hash>

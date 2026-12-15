@@ -368,14 +368,14 @@ class Store:
                 raw_sync.guard(self.root, list(batch.changes))
             for relative, data in batch.changes.items():
                 target = Privacy.path(self.root, relative)
-                temporary = stage(target, data, record["operation_id"]) if data is not None else None
-                if temporary is not None:
-                    staged.append(temporary)
+                staged_file = stage(target, data, record["operation_id"]) if data is not None else None
+                if staged_file is not None:
+                    staged.append(staged_file)
                 base = batch.read_set[relative]
                 record["files"].append({
                     "path": relative, "base_hash": base, "expected_absent": base is None,
                     "intended_hash": digest(data),
-                    "staged": temporary.relative_to(self.root).as_posix() if temporary is not None else None,
+                    "staged": staged_file.relative_to(self.root).as_posix() if staged_file is not None else None,
                 })
             self._verify_reads(batch)
             self.fault("before_manifest")

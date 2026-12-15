@@ -2,23 +2,67 @@
 
 from __future__ import annotations
 
-import re
+import io
 import logging
+import re
+import warnings
 from collections.abc import Iterable
+from contextlib import contextmanager, redirect_stdout
 from dataclasses import dataclass
 from importlib import import_module
-from typing import Any
+from threading import Lock
+from typing import Any, Iterator
 
-try:
-    _jieba: Any | None = import_module("jieba")
-except ImportError:
-    _jieba = None
+_UNLOADED = object()
+_jieba: Any = _UNLOADED
+_initialized_module: Any | None = None
+_JIEBA_LOCK = Lock()
+
+
+@contextmanager
+def _quiet_jieba() -> Iterator[None]:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        warnings.filterwarnings("ignore", message=r".*pkg_resources.*", category=Warning)
+        with redirect_stdout(io.StringIO()):
+            yield
+
+
+def _get_jieba() -> Any | None:
+    global _jieba
+    if _jieba is _UNLOADED:
+        with _JIEBA_LOCK:
+            if _jieba is _UNLOADED:
+                with _quiet_jieba():
+                    try:
+                        _jieba = import_module("jieba")
+                    except ImportError:
+                        _jieba = None
+    module = _jieba
+    if module is not None:
+        _ensure_jieba_initialized(module)
+    return module
+
+
+def _ensure_jieba_initialized(module: Any) -> None:
+    global _initialized_module
+    if _initialized_module is module:
+        return
+    with _JIEBA_LOCK:
+        if _initialized_module is module:
+            return
+        with _quiet_jieba():
+            set_log_level = getattr(module, "setLogLevel", None)
+            if set_log_level is not None:
+                set_log_level(logging.ERROR)
+            initialize = getattr(module, "initialize", None)
+            if initialize is not None:
+                initialize()
+        _initialized_module = module
 
 
 def warmup() -> None:
-    if _jieba is not None:
-        _jieba.setLogLevel(logging.ERROR)
-        _jieba.initialize()
+    _get_jieba()
 
 _LATIN_OR_CODE = re.compile(r"[a-z0-9_]+")
 _CJK_RUN = re.compile(r"[一-鿿]+")
@@ -318,11 +362,14 @@ def code_tokens(text: str) -> list[str]:
 
 def cjk_tokens(text: str) -> list[str]:
     """Use optional jieba terms plus deterministic CJK bigrams."""
+    if not _CJK_RUN.search(text):
+        return []
     values: list[str] = []
-    if _jieba is not None:
+    module = _get_jieba()
+    if module is not None:
         values.extend(
             token.casefold()
-            for token in _jieba.cut_for_search(text)
+            for token in module.cut_for_search(text)
             if isinstance(token, str) and _CJK_RUN.fullmatch(token)
         )
     for run in _CJK_RUN.findall(text.casefold()):
@@ -375,10 +422,16 @@ def content_tokens(text: str) -> list[str]:
     """Return tokens used for coverage, excluding common CN/EN query words."""
     redundant = _redundant_content_terms(text)
     short_fragments = _short_camel_fragments(text)
-    if _jieba is not None:
-        cjk = [token.casefold() for token in _jieba.cut(text) if isinstance(token, str)
+    has_cjk = bool(_CJK_RUN.search(text))
+    if not has_cjk:
+        latin = code_tokens(text)
+        selected = [token for token in latin if token not in redundant and token not in short_fragments]
+        return selected or tokens(text)
+    module = _get_jieba()
+    if module is not None:
+        cjk = [token.casefold() for token in module.cut(text) if isinstance(token, str)
                and _CJK_RUN.fullmatch(token) and len(token) > 1 and token not in _CJK_STOPWORDS]
-        cjk.extend(token.casefold() for token in _jieba.cut_for_search(text) if isinstance(token, str)
+        cjk.extend(token.casefold() for token in module.cut_for_search(text) if isinstance(token, str)
                    and _CJK_RUN.fullmatch(token) and len(token) > 1 and token not in _CJK_STOPWORDS)
         latin = code_tokens(re.sub(r"[\u4e00-\u9fff]+", " ", text))
         values = list(dict.fromkeys((*latin, *cjk)))

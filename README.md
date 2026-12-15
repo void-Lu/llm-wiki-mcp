@@ -75,7 +75,9 @@ llm-wiki-mcp archive verify|purge ...
 llm-wiki-mcp config show|validate|rename-vault
 ```
 
-`eval` 只读已构建索引并输出 Recall、MRR、nDCG、过滤准确率、误命中和 P95；比较基线须保证相同语料、数据集版本与图配置。仓库 fixture 只用于验证运行链路，不代表真实 reviewed 语料质量。真实语料对比当前标记为 **unproven**。
+`raw sync` 仅将 `raw/sources/file/<directory>` 下已登记的专用目录作为托管镜像层级；登记目录按预览确认原地同步，并拒绝其他受控写入重叠，未登记子目录仍是只读追加快照。常规参考原件及无 `--project` 的 `bulk-import` 使用 `raw/sources/references/`；项目原件及带 `--project` 的 `bulk-import` 使用 `raw/sources/projects/<project>/`，两者都保持不可变追加快照语义。
+
+`eval` 只读已构建索引并输出 Recall、MRR、nDCG、过滤准确率、误命中和 P95；比较基线须保证相同语料、数据集版本与图配置。仓库 fixture 只用于验证运行链路，不代表真实 reviewed 语料质量。
 
 `lint` 直接只读扫描 Markdown，报告事实冲突、未解决矛盾边、近重复页、断裂 wikilink 与悬空替代；`--contradictions` 只输出事实冲突和矛盾边。`--emit-repair-plan` 增加布局警告和可审阅的 `wiki_upsert` 草案；`--out` 只能写到 Vault 之外。事实冲突与矛盾边需要人工裁定。五段 SimHash 桶无漏检地召回 Hamming 距离不超过 4 的候选，再精确筛选。
 

@@ -1,3 +1,5 @@
+import subprocess
+import sys
 from types import SimpleNamespace
 
 from retrieval import lexical_analyzer
@@ -44,6 +46,92 @@ def test_cjk_tokens_fall_back_to_deterministic_bigrams_without_jieba(monkeypatch
     monkeypatch.setattr(lexical_analyzer, "_jieba", None)
 
     assert cjk_tokens("知识库检索") == ["知识", "识库", "库检", "检索"]
+
+
+def test_jieba_is_not_loaded_for_module_import_or_latin_only_text() -> None:
+    result = subprocess.run(
+        [sys.executable, "-c", "\n".join((
+            "import sys",
+            "import retrieval.lexical_analyzer as la",
+            "assert 'jieba' not in sys.modules",
+            "la.cjk_tokens('hello world')",
+            "la.content_tokens('HTTPServer OAuth2 N/record')",
+            "assert 'jieba' not in sys.modules",
+        ))],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout == ""
+    assert result.stderr == ""
+
+
+def test_jieba_initialization_and_cjk_calls_are_silent() -> None:
+    result = subprocess.run(
+        [sys.executable, "-c", "\n".join((
+            "from retrieval.lexical_analyzer import cjk_tokens, warmup",
+            "cjk_tokens('知识库检索')",
+            "warmup()",
+        ))],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout == ""
+    assert "Building prefix dict" not in result.stderr
+    assert "Loading model" not in result.stderr
+
+
+def test_first_cjk_calls_silence_and_initialize_jieba_once_without_warmup() -> None:
+    script = "\n".join((
+        "import sys, warnings",
+        "from retrieval import lexical_analyzer as la",
+        "import jieba",
+        "initializations = 0",
+        "original_initialize = jieba.initialize",
+        "def noisy_initialize():",
+        "    global initializations",
+        "    initializations += 1",
+        "    print('INITIALIZATION_STDOUT')",
+        "    warnings.warn('pkg_resources initialization warning', UserWarning)",
+        "    original_initialize()",
+        "jieba.initialize = noisy_initialize",
+        "la._jieba = jieba",
+        "first, second = sys.argv[1:]",
+        "getattr(la, first)('知识库检索')",
+        "getattr(la, second)('知识库检索')",
+        "assert initializations == 1, initializations",
+    ))
+    for first, second in (("cjk_tokens", "content_tokens"), ("content_tokens", "cjk_tokens")):
+        result = subprocess.run(
+            [sys.executable, "-c", script, first, second],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert result.stdout == ""
+        assert result.stderr == ""
+
+
+def test_concurrent_cjk_calls_do_not_replace_process_stdout() -> None:
+    script = "\n".join((
+        "import sys",
+        "from concurrent.futures import ThreadPoolExecutor",
+        "from retrieval.lexical_analyzer import cjk_tokens",
+        "original_stdout = sys.stdout",
+        "with ThreadPoolExecutor(max_workers=8) as pool:",
+        "    results = list(pool.map(cjk_tokens, ['知识库检索'] * 64))",
+        "assert all(results)",
+        "assert sys.stdout is original_stdout",
+    ))
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout == ""
+    assert result.stderr == ""
 
 
 def test_content_tokens_remove_query_stopwords_and_fall_back_for_empty_content() -> None:

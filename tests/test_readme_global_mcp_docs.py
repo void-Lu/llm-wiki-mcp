@@ -15,7 +15,10 @@ def test_readme_documents_v2_tools_migration_and_rollback():
     assert "wiki/global/" in text and "wiki/projects/<project>/" in text
     assert "active.sqlite3" in text and "raw.sqlite3" in text and "archive.sqlite3" in text
     assert "先停止 v2 写者" in text and "逐笔对账" in text
-    assert "unproven" in text
+    assert "unproven" not in text
+    assert "raw/sources/file/" in text
+    assert "raw/sources/references/" in text
+    assert "raw/sources/projects/" in text
 
 
 def test_v22_layout_and_repair_plan_contracts_are_documented():
