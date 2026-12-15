@@ -19,7 +19,7 @@ from engine.index import IndexStore
 from engine.raw_sync import DIRECTORY, encode, fingerprint, references_to, snapshot, state_path, sync
 from engine.search import SearchEngine
 from engine.store import Store
-from engine.netsuite_help import inventory
+from engine.crawler_manifest import inventory
 
 TARGET = "raw/sources/file/示例"
 
@@ -320,9 +320,9 @@ def test_source_hash_matching_is_case_insensitive_and_fact_conflicts_name_fact(t
     assert conflicts and conflicts[0]["short_id"] == "M-007"
 
 
-def _netsuite_files(pages: dict[str, str], *, depth: int = 50, root_name: str = "NetSuite Help Docs",
+def _crawler_files(pages: dict[str, str], *, depth: int = 50, root_name: str = "Docs Mirror",
                     deprecated: list[dict[str, object]] | None = None) -> dict[str, bytes]:
-    root_url = "https://docs.oracle.com/root.html"
+    root_url = "https://docs.example.com/root.html"
     urls = list(pages.values())
     tree = {
         url: {"depth": 0 if url == root_url else 1,
@@ -360,7 +360,7 @@ def _write_tree(root: Path, files: dict[str, bytes]) -> None:
         io_path(path).write_bytes(data)
 
 
-def _add_netsuite_root(files: dict[str, bytes], folder: str, root_url: str, depth: int = 50) -> None:
+def _add_crawler_root(files: dict[str, bytes], folder: str, root_url: str, depth: int = 50) -> None:
     toc = {
         "manifest_schema": 1, "crawler_version": 13, "root_url": root_url,
         "max_depth": depth, "total_pages": 1,
@@ -379,17 +379,17 @@ def _add_netsuite_root(files: dict[str, bytes], folder: str, root_url: str, dept
     files[f"{folder}/home.md"] = f"---\nsource: {root_url}\n---\n# {folder}\n".encode()
 
 
-def test_netsuite_adopt_cleans_only_proven_legacy_and_supports_verified_old_snapshot(tmp_path):
+def test_manifest_adopt_cleans_only_proven_legacy_and_supports_verified_old_snapshot(tmp_path):
     vault = tmp_path / "vault"
     source = tmp_path / "Docs Mirror"
-    retired_url = "https://docs.oracle.com/retired.html"
+    retired_url = "https://docs.example.com/retired.html"
     pages = {
-        "root/home.md": "https://docs.oracle.com/root.html",
-        **{f"root/reuse-{i}.md": f"https://docs.oracle.com/reuse-{i}.html" for i in range(4)},
+        "root/home.md": "https://docs.example.com/root.html",
+        **{f"root/reuse-{i}.md": f"https://docs.example.com/reuse-{i}.html" for i in range(4)},
     }
     retired = [{"path": "C:\\crawl\\Docs Mirror\\root\\retired.md",
                 "url": retired_url, "archived": False}]
-    files = _netsuite_files(pages, deprecated=retired)
+    files = _crawler_files(pages, deprecated=retired)
     files["root/retired.md"] = f"---\nsource: {retired_url}\n---\n# retired\n".encode()
     _write_tree(source, files)
     root = "raw/sources/file/Docs Mirror"
@@ -405,7 +405,7 @@ def test_netsuite_adopt_cleans_only_proven_legacy_and_supports_verified_old_snap
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
     store = Store(vault)
-    opts = dict(target=root, source=source, profile="netsuite-help", adopt=True)
+    opts = dict(target=root, source=source, profile="manifest", adopt=True)
     plan = sync(store, **opts)
     assert plan["status"] == "preview"
     assert any(row["reason"] == "deprecated" for row in plan["changes"])
@@ -417,15 +417,15 @@ def test_netsuite_adopt_cleans_only_proven_legacy_and_supports_verified_old_snap
     moved_pages = dict(pages)
     moved_pages["root/reuse-moved.md"] = moved_pages.pop("root/reuse-0.md")
     shutil.rmtree(source)
-    _write_tree(source, _netsuite_files(moved_pages))
+    _write_tree(source, _crawler_files(moved_pages))
     updated = sync(store, **dict(opts, adopt=False))
     assert updated["status"] == "preview"
     assert any(item.get("moved_from") == "root/reuse-0.md" for item in updated["changes"])
     assert sync(store, **dict(opts, adopt=False), apply=updated["plan_hash"])["ok"]
 
-    old = _netsuite_files({"root/home.md": pages["root/home.md"], "root/old.md": "https://docs.oracle.com/old.html"})
-    new_pages = {"root/home.md": pages["root/home.md"], "root/new.md": "https://docs.oracle.com/old.html"}
-    new = _netsuite_files(new_pages)
+    old = _crawler_files({"root/home.md": pages["root/home.md"], "root/old.md": "https://docs.example.com/old.html"})
+    new_pages = {"root/home.md": pages["root/home.md"], "root/new.md": "https://docs.example.com/old.html"}
+    new = _crawler_files(new_pages)
     fallback_vault = tmp_path / "fallback-vault"
     fallback_vault.mkdir()
     fallback_destination = fallback_vault / root
@@ -433,7 +433,7 @@ def test_netsuite_adopt_cleans_only_proven_legacy_and_supports_verified_old_snap
     (fallback_destination / "root" / "unknown.md").write_bytes(b"unknown local file")
     fallback_source = tmp_path / "fallback-source" / "Docs Mirror"
     _write_tree(fallback_source, new)
-    fallback_opts = dict(target=root, source=fallback_source, profile="netsuite-help", adopt=True)
+    fallback_opts = dict(target=root, source=fallback_source, profile="manifest", adopt=True)
     fallback_store = Store(fallback_vault)
     assert sync(fallback_store, **fallback_opts)["code"] == "mirror_conflict"
     (fallback_destination / "root" / "unknown.md").unlink()
@@ -443,37 +443,37 @@ def test_netsuite_adopt_cleans_only_proven_legacy_and_supports_verified_old_snap
     )
 
 
-def test_netsuite_structural_errors_are_incomplete_snapshot():
+def test_manifest_structural_errors_are_incomplete_snapshot():
     with pytest.raises(EngineError, match="incomplete_snapshot"):
         inventory({"manifest/root/_manifest.json": b"{}"})
 
 
-def test_netsuite_root_set_depth_and_duplicate_url_changes_block(tmp_path):
-    vault, source = tmp_path / "vault", tmp_path / "NetSuite Help Docs"
+def test_manifest_root_set_depth_and_duplicate_url_changes_block(tmp_path):
+    vault, source = tmp_path / "vault", tmp_path / "Docs Mirror"
     vault.mkdir()
-    pages = {"root/home.md": "https://docs.oracle.com/root.html",
-             "root/a.md": "https://docs.oracle.com/a.html"}
-    full = _netsuite_files(pages)
-    _add_netsuite_root(full, "second", "https://docs.oracle.com/second.html")
+    pages = {"root/home.md": "https://docs.example.com/root.html",
+             "root/a.md": "https://docs.example.com/a.html"}
+    full = _crawler_files(pages)
+    _add_crawler_root(full, "second", "https://developer.acme.dev/second.html")
     _write_tree(source, full)
-    opts = dict(target="raw/sources/file/NetSuite Help Docs", source=source, profile="netsuite-help")
+    opts = dict(target="raw/sources/file/Docs Mirror", source=source, profile="manifest")
     store = Store(vault)
     commit(store, opts)
     target = vault / opts["target"]
     before = {p.relative_to(target).as_posix(): p.read_bytes() for p in target.rglob("*") if p.is_file()}
 
     shutil.rmtree(source)
-    _write_tree(source, _netsuite_files(pages))
+    _write_tree(source, _crawler_files(pages))
     assert sync(store, **opts)["code"] == "incomplete_snapshot"
     assert {p.relative_to(target).as_posix(): p.read_bytes() for p in target.rglob("*") if p.is_file()} == before
 
-    reduced = _netsuite_files(pages, depth=6)
-    _add_netsuite_root(reduced, "second", "https://docs.oracle.com/second.html")
+    reduced = _crawler_files(pages, depth=6)
+    _add_crawler_root(reduced, "second", "https://developer.acme.dev/second.html")
     shutil.rmtree(source)
     _write_tree(source, reduced)
     assert sync(store, **opts)["code"] == "incomplete_snapshot"
 
-    duplicate = _netsuite_files({"root/home.md": pages["root/home.md"],
+    duplicate = _crawler_files({"root/home.md": pages["root/home.md"],
                                  "root/a.md": pages["root/a.md"],
                                  "root/b.md": pages["root/a.md"]})
     shutil.rmtree(source)
@@ -581,9 +581,9 @@ def test_windows_extended_path_containment_and_long_registry(tmp_path):
     assert sync(store, **opts)["code"] == "invalid_mirror"
 
 
-def test_netsuite_complete_manifest():
-    root = "https://docs.oracle.com/root.html"
-    page = "https://docs.oracle.com/page.html"
+def test_manifest_complete_manifest():
+    root = "https://docs.example.com/root.html"
+    page = "https://developer.acme.dev/page.html"
     tree = {root: {"depth": 0, "children": [page]}, page: {"depth": 1, "children": []}}
     toc = {
         "manifest_schema": 1,
@@ -631,3 +631,104 @@ def test_netsuite_complete_manifest():
                 "manifest/root/_manifest.json": json.dumps(failed).encode(),
             }
         )
+
+
+@pytest.mark.parametrize(
+    ("toc_version", "report_version"),
+    [(14, 14), (1, 1), (None, None), (14, None), (None, 9)],
+)
+def test_manifest_accepts_positive_or_omitted_crawler_versions(toc_version, report_version):
+    files = _crawler_files({"root/home.md": "https://docs.example.com/root.html"})
+    for name, version in (("_toc_manifest.json", toc_version), ("_manifest.json", report_version)):
+        key = f"manifest/root/{name}"
+        manifest = json.loads(files[key])
+        if version is None:
+            manifest.pop("crawler_version", None)
+        else:
+            manifest["crawler_version"] = version
+        files[key] = json.dumps(manifest).encode()
+    assert set(inventory(files)[0]) == {"root/home.md"}
+
+
+@pytest.mark.parametrize(
+    ("toc_version", "report_version"),
+    [(0, 13), (-1, 13), (True, 13), (False, 13), ("13", 13), (13, 14)],
+)
+def test_manifest_rejects_invalid_crawler_versions(toc_version, report_version):
+    files = _crawler_files({"root/home.md": "https://docs.example.com/root.html"})
+    for name, version in (("_toc_manifest.json", toc_version), ("_manifest.json", report_version)):
+        key = f"manifest/root/{name}"
+        manifest = json.loads(files[key])
+        manifest["crawler_version"] = version
+        files[key] = json.dumps(manifest).encode()
+    with pytest.raises(EngineError, match="incomplete_snapshot"):
+        inventory(files)
+
+
+@pytest.mark.parametrize("schema", [True, 2])
+def test_manifest_rejects_unsupported_schema(schema):
+    files = _crawler_files({"root/home.md": "https://docs.example.com/root.html"})
+    toc_key = "manifest/root/_toc_manifest.json"
+    toc = json.loads(files[toc_key])
+    toc["manifest_schema"] = schema
+    files[toc_key] = json.dumps(toc).encode()
+    with pytest.raises(EngineError, match="incomplete_snapshot"):
+        inventory(files)
+
+
+@pytest.mark.parametrize(
+    "url", ["ftp://docs.example.com/page", "file:///page", "https:///page", "https://docs.example.com/a\nb"],
+)
+def test_manifest_rejects_non_http_or_malformed_page_urls(url):
+    files = _crawler_files({
+        "root/home.md": "https://docs.example.com/root.html",
+        "root/page.md": "https://docs.example.com/page.html",
+    })
+    toc_key, report_key = "manifest/root/_toc_manifest.json", "manifest/root/_manifest.json"
+    toc, report = json.loads(files[toc_key]), json.loads(files[report_key])
+    tree = toc["tree"]
+    page = "https://docs.example.com/page.html"
+    node = tree.pop(page)
+    tree[url] = node
+    tree[toc["root_url"]]["children"] = [url]
+    report["stats"]["successful_urls"] = [toc["root_url"], url]
+    files[toc_key], files[report_key] = json.dumps(toc).encode(), json.dumps(report).encode()
+    with pytest.raises(EngineError, match="incomplete_snapshot"):
+        inventory(files)
+
+
+@pytest.mark.parametrize(
+    ("raw_path", "archived", "expected"),
+    [
+        (r"C:\crawl\Docs Mirror\root\retired.md", False, "root/retired.md"),
+        (r"/crawl/Docs Mirror/root/retired.md", False, "root/retired.md"),
+        (r"raw\Docs Mirror\_deprecated_archive\root\retired.md", True,
+         "_deprecated_archive/root/retired.md"),
+        ("raw/Docs Mirror/_deprecated_archive/root/retired.md", True,
+         "_deprecated_archive/root/retired.md"),
+    ],
+)
+def test_manifest_deprecated_paths_accept_windows_and_posix_forms(raw_path, archived, expected):
+    retired_url = "https://docs.example.com/retired.html"
+    retired_file = expected
+    files = _crawler_files(
+        {"root/home.md": "https://docs.example.com/root.html"},
+        deprecated=[{"path": raw_path, "url": retired_url, "archived": archived}],
+    )
+    files[retired_file] = f"---\nsource: {retired_url}\n---\n# retired\n".encode()
+    _, _, legacy = inventory(files, source_root_name="Docs Mirror")
+    assert legacy[retired_file] == "deprecated"
+
+
+@pytest.mark.parametrize(
+    "raw_path",
+    [r"C:\crawl\Docs Mirror\root\..\retired.md", "/crawl/Docs Mirror/root/./retired.md",
+     "/crawl//Docs Mirror/root/retired.md", "/crawl/Docs Mirror/root/retired.md/"],
+)
+def test_manifest_deprecated_paths_reject_traversal_and_empty_segments(raw_path):
+    files = _crawler_files(
+        {"root/home.md": "https://docs.example.com/root.html"},
+        deprecated=[{"path": raw_path, "url": "https://docs.example.com/retired.html"}],
+    )
+    with pytest.raises(EngineError, match="incomplete_snapshot"):
+        inventory(files, source_root_name="Docs Mirror")

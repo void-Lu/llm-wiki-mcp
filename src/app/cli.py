@@ -19,7 +19,7 @@ from engine.bulk import bulk_import_distill_commit, bulk_import_distill_prepare,
 from engine.files import EngineError, PENDING, replace, stage, vault_lock
 from engine.index import SCOPES, IndexStore, Scope
 from engine.lint import lint_vault
-from engine.raw_sync import sync
+from engine.raw_sync import SYNC_PROFILES, sync
 from engine.store import Store
 from runtime.config import EngineConfig
 from runtime.platform_paths import default_vault_root
@@ -98,7 +98,12 @@ def _parser() -> argparse.ArgumentParser:
     origin = raw.add_mutually_exclusive_group(required=True)
     origin.add_argument("--source", type=Path)
     origin.add_argument("--restore")
-    raw.add_argument("--profile", choices=("markdown", "netsuite-help"))
+    raw.add_argument(
+        "--profile",
+        choices=SYNC_PROFILES,
+        help=("source format: markdown (default) or manifest (manifest_schema: 1, "
+              "complete crawler export with URL-based move tracking)"),
+    )
     raw.add_argument("--adopt", action="store_true")
     mode = raw.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true")

@@ -11,9 +11,9 @@ Raw sources normally preserve immutable versions because pages and Facts can cit
 
 ## Decision
 
-- Add a local `raw sync` CLI for complete Markdown trees and validated NetSuite Help exports. The MCP tool set remains unchanged, and crawler output is read-only input.
+- Add a local `raw sync` CLI for complete Markdown trees and complete manifest-backed crawler exports. The MCP tool set remains unchanged, and crawler output is read-only input.
 - Register only `raw/sources/file/<directory-name>`. Preview binds source identity, the full target baseline, source hashes, references, and exact file operations. Apply recomputes these facts under the Vault lock.
-- Require explicit adoption for a non-empty target. NetSuite cleanup is limited to manifest and retired paths proven by the crawler metadata. A validated old crawler snapshot may supply the adoption baseline when the crawler has already advanced; unknown files remain a hard conflict.
+- Require explicit adoption for a non-empty target. Cleanup is limited to manifest and retired paths proven by the crawler metadata. A validated old crawler snapshot may supply the adoption baseline when the crawler has already advanced; unknown files remain a hard conflict.
 - Keep Raw snapshots immutable outside the registered subtree. Store rejects other writes, archive, and restore operations that overlap a managed mirror. References and restorable archive members protect old bytes from removal or replacement.
 - Publish through the existing pending and recovery state machine. Rebuild and verify the Raw index once after file changes. Keep one generation of undo metadata in `current.json` and the prior bytes in a separate hash-verified archive under `.llm-wiki/raw-sync/`.
 - Return the standard public error envelope. A recovery-pending result names the failed stage and says disk files may already have changed.
@@ -24,4 +24,4 @@ The dedicated mirror path can follow a complete source export while ordinary Raw
 
 ## Anchors
 
-`src/engine/raw_sync.py`, `src/engine/netsuite_help.py`, `src/engine/store.py`, `src/engine/index.py`, `tests/engine/test_raw_sync.py`, `tests/app/test_cli.py`.
+`src/engine/raw_sync.py`, `src/engine/crawler_manifest.py`, `src/engine/store.py`, `src/engine/index.py`, `tests/engine/test_raw_sync.py`, `tests/app/test_cli.py`.

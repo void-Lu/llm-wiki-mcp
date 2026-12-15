@@ -40,12 +40,13 @@ from engine.files import (
 from engine.index import documents, _raw_ignored
 from engine.markdown import parse
 from engine.mutations import Batch, references, source_list
-from engine.netsuite_help import inventory
+from engine.crawler_manifest import inventory
 
 if TYPE_CHECKING:
     from engine.store import Store
 
 DIRECTORY = STATE + "/raw-sync"
+SYNC_PROFILES: tuple[str, ...] = ("markdown", "manifest")
 Data = dict[str, Any]
 
 
@@ -293,10 +294,10 @@ def snapshot(
     validate_names(set(files))
     roots: Data = {}
     legacy: Data = {}
-    if profile == "netsuite-help":
+    if profile == "manifest":
         ids, roots, legacy = inventory(files, source_root_name=source.name)
     else:
-        check(profile == "markdown")
+        check(profile in SYNC_PROFILES and profile == "markdown")
         ids = {}
         for name, data in files.items():
             check(
@@ -566,7 +567,7 @@ def plan(
             check(not current or adopt, "adoption_required")
             known_legacy: Data = {}
             adopted_old = False
-            if current and adopt and profile == "netsuite-help":
+            if current and adopt and profile == "manifest":
                 try:
                     old_ids, old_roots, known_legacy = inventory(
                         current, source_root_name=target.split("/")[-1]
