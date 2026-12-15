@@ -42,6 +42,206 @@ def commit(store, opts):
     return result
 
 
+@pytest.mark.parametrize("dest", [None, "root/new.md"])
+def test_manifest_rebind_review_and_recovery(tmp_path, dest):
+    from engine.markdown import parse
+
+    vault, source = tmp_path / "vault", tmp_path / "Docs Mirror"
+    target = "raw/sources/file/Docs Mirror"
+    store = Store(vault)
+    home, old = "root/home.md", "root/old.md"
+    pages = {home: "https://docs.example.com/root.html", old: "https://docs.example.com/old.html",
+             "root/free.md": "https://docs.example.com/free.html"}
+    files = _crawler_files(pages)
+    _write_tree(vault / target, files)
+    next_files = _crawler_files({home: pages[home], "root/new.md": pages[old]})
+    next_files[home] += b"updated"
+    _write_tree(source, next_files)
+    path = "wiki/review.md"
+    original = (f"---\nsources: [{target}/{home}, {target}/{old}]\n---\n# Test\n\n"
+                f"## References\n- {target}/{home}\n- [old]({target}/{old})\n").encode()
+    _write_tree(vault, {path: original})
+    opts = dict(target=target, source=source, profile="manifest", adopt=True)
+    blocked = sync(store, **opts)
+    assert {c["path"] for c in blocked["conflicts"]} == {home, old}, blocked
+    decisions = [dict(page=path, path=home, to=home), dict(page=path, path=old, to=dest)]
+    assert sync(store, **opts, rebind=decisions[:1])["code"] == "mirror_conflict"
+    opts["rebind"] = decisions
+    preview = sync(store, **opts)
+    assert preview["status"] == "preview", preview
+    assert [d["action"] for d in preview["rebindings"][path]["decisions"]] == [
+        "refresh", "move" if dest else "detach"
+    ]
+    page = vault / path
+    assert page.read_bytes() == original
+    page.write_bytes(original + b"\n## Edit\n")
+    assert sync(store, apply=preview["plan_hash"], **opts)["code"] == "plan_base_mismatch"
+    page.write_bytes(original)
+
+    def stop(stage):
+        if stage == "after_replace":
+            raise OSError("interrupted")
+
+    pending = sync(Store(vault, fault=stop), apply=preview["plan_hash"], **opts)
+    assert pending["status"] == "recovery_pending", pending
+    assert pending["affected_scopes"] == ["active", "raw"]
+    staged = page.read_bytes()
+    page.write_bytes(b"external")
+    assert not store.recover()["ok"] and page.read_bytes() == b"external"
+    page.write_bytes(staged)
+    assert store.recover()["ok"]
+    result = parse(page.read_text(encoding="utf8"))
+    assert old not in result.body and not (vault / target / old).exists()
+    assert not (vault / target / "root/free.md").exists()
+    assert (vault / target / home).read_bytes() == next_files[home]
+    assert result.metadata["source_hashes"] == {
+        f"{target}/{n}": hashlib.sha256(next_files[n]).hexdigest() for n in [home, dest] if n
+    }
+    if dest:
+        assert f"[old]({target.replace(' ', '%20')}/{dest})" in result.body
+    else:
+        assert result.metadata["review_required"]
+
+
+def test_rebind_rejects_stale_hash_fact_and_unreviewed_target(mirror):
+    from engine.markdown import render, render_fact
+
+    store, opts = mirror
+    commit(store, opts)
+    for name in ("a.md", "b.md"):
+        (opts["source"] / name).write_bytes(b"changed")
+    page = "wiki/review.md"
+    a, b = f"{TARGET}/a.md", f"{TARGET}/b.md"
+    review = [dict(page=page, path="a.md", to="a.md")]
+    _write_tree(store.root, {page: render({"sources": [a], "source_hashes": {a: "0" * 64}}, "# Test")})
+    assert sync(store, **opts, rebind=review)["code"] == "invalid_sources"
+    fact = render_fact("M-001", dict(entity="test", fact_key="source", value=a))
+    _write_tree(store.root, {page: render({"sources": [a]}, "## Facts\n\n" + fact)})
+    assert sync(store, **opts, rebind=review)["conflicts"][0]["short_id"] == "M-001"
+    _write_tree(store.root, {page: render({"sources": [a, b]}, "# Test")})
+    review[0]["to"] = "b.md"
+    assert sync(store, **opts, rebind=review)["code"] == "invalid_sources"
+
+
+def test_recovery_rejects_malformed_rebinding_map(mirror):
+    store, opts = mirror
+    commit(store, opts)
+    (opts["source"] / "a.md").write_bytes(b"updated")
+    page = "wiki/review.md"
+    _write_tree(store.root, {page: f"---\nsources: [{TARGET}/a.md]\n---\n# Review\n".encode()})
+    decisions = [dict(page=page, path="a.md", to="a.md")]
+    preview = sync(store, **opts, rebind=decisions)
+
+    def stop(stage):
+        if stage == "after_replace":
+            raise OSError("interrupt")
+
+    pending = sync(Store(store.root, fault=stop), **opts, rebind=decisions, apply=preview["plan_hash"])
+    assert pending["status"] == "recovery_pending"
+    pending_path = io_path(store.root / PENDING)
+    record = json.loads(pending_path.read_bytes())
+    staged = store.root / record["sync"]["staged"]
+    staged = io_path(staged)
+    state_payload = json.loads(staged.read_bytes())
+    original_state = json.loads(json.dumps(state_payload["state"]))
+    state_payload["state"]["rebindings"] = []
+    state_payload["hash"] = fingerprint(state_payload["state"])
+    staged.write_bytes(json.dumps(state_payload, separators=(",", ":")).encode())
+    record["sync"]["hash"] = str(hashlib.sha256(staged.read_bytes()).hexdigest())
+    pending_path.write_text(json.dumps(record), encoding="utf-8")
+    recovered = store.recover()
+    assert not recovered["ok"] and recovered["code"] == "invalid_commit_manifest"
+
+    state_payload["state"] = {**original_state, "undo": None, "ignore_archive_references": True}
+    state_payload["hash"] = fingerprint(state_payload["state"])
+    staged.write_bytes(json.dumps(state_payload, separators=(",", ":")).encode())
+    record["sync"]["hash"] = hashlib.sha256(staged.read_bytes()).hexdigest()
+    pending_path.write_text(json.dumps(record), encoding="utf-8")
+    recovered = store.recover()
+    assert not recovered["ok"] and recovered["code"] == "invalid_commit_manifest"
+
+
+def test_restore_rebind_options_fail_before_vault_reads(tmp_path):
+    from engine.raw_sync import plan
+
+    with pytest.raises(EngineError, match="invalid_command"):
+        plan(tmp_path / "missing", "invalid", None, None, False, "operation", rebind=[{}])
+    with pytest.raises(EngineError, match="invalid_command"):
+        plan(tmp_path / "missing", "invalid", None, None, False, "operation",
+             ignore_archive_references=True)
+
+
+def test_rebind_keeps_both_archive_dependencies(mirror):
+    store, opts = mirror
+    commit(store, opts)
+    for i, name in enumerate(("a.md", "b.md"), 1):
+        path = "wiki/global/" + name
+        _write_tree(store.root, {path: f"---\nid: P-00{i}\ntitle: History {i}\nsources: [{TARGET}/{name}]\n---\n# History\n".encode()})
+        plan = store.execute([dict(op="archive", paths=[path], reason="deprecated")])
+        assert "plan_id" in plan, plan
+        assert store.execute(confirm_plan_id=plan["plan_id"])["ok"]
+        (opts["source"] / name).write_bytes(b"updated")
+    _write_tree(store.root, {"wiki/live.md": f"## References\n- {TARGET}/a.md\n".encode()})
+    result = sync(store, **opts, rebind=[dict(page="wiki/live.md", path="a.md", to="a.md")],
+                  ignore_archive_references=False)
+    assert result["code"] == "mirror_conflict" and "plan_hash" not in result
+    assert len({c["page"] for c in result["conflicts"] if c["page"].startswith("archives/")}) == 2
+
+
+def test_ignore_archive_references_is_explicit_and_survives_recovery(mirror):
+    from engine.markdown import parse
+
+    store, opts = mirror
+    commit(store, opts)
+    for i, name in enumerate(("a.md", "b.md"), 1):
+        page_path = f"wiki/global/history-{i}.md"
+        page = f"---\nid: P-00{i}\ntitle: History {i}\nsources: [{TARGET}/{name}]\n---\n# History\n"
+        _write_tree(store.root, {page_path: page.encode()})
+        plan = store.execute([dict(op="archive", paths=[page_path], reason="deprecated")])
+        assert "plan_id" in plan, plan
+        assert store.execute(confirm_plan_id=plan["plan_id"])["ok"]
+    (opts["source"] / "a.md").write_bytes(b"updated")
+    live = "wiki/live.md"
+    content = f"---\nsources: [{TARGET}/a.md]\n---\n# Live\n\n## References\n- {TARGET}/a.md\n"
+    _write_tree(store.root, {live: content.encode()})
+    decisions = [dict(page=live, path="a.md", to="a.md")]
+    assert sync(store, **opts, rebind=decisions, ignore_archive_references=False)["code"] == "mirror_conflict"
+
+    preview = sync(store, **opts, rebind=decisions, ignore_archive_references=True)
+    assert preview["status"] == "preview" and preview["archive_references_skipped"], preview
+    assert not preview["conflicts"]
+    assert sync(store, **opts, rebind=decisions, ignore_archive_references=False,
+                apply=preview["plan_hash"])["code"] == "plan_base_mismatch"
+
+    archives = {
+        path.relative_to(store.root).as_posix(): hashlib.sha256(io_path(path).read_bytes()).hexdigest()
+        for path in (store.root / "archives").rglob("*")
+        if io_path(path).is_file()
+    }
+
+    def stop(stage):
+        if stage == "after_replace":
+            raise OSError("interrupted")
+
+    pending = sync(
+        Store(store.root, fault=stop),
+        **opts,
+        rebind=decisions,
+        ignore_archive_references=True,
+        apply=preview["plan_hash"],
+    )
+    assert pending["status"] == "recovery_pending", pending
+    assert store.recover()["ok"]
+    page = parse((store.root / live).read_text(encoding="utf-8"))
+    assert page.metadata["source_hashes"][f"{TARGET}/a.md"] == hashlib.sha256(b"updated").hexdigest()
+    assert (store.root / TARGET / "a.md").read_bytes() == b"updated"
+    assert archives == {
+        path.relative_to(store.root).as_posix(): hashlib.sha256(io_path(path).read_bytes()).hexdigest()
+        for path in (store.root / "archives").rglob("*")
+        if io_path(path).is_file()
+    }
+
+
 def test_round_trip(mirror):
     store, opts = mirror
     root, source = store.root, opts["source"]
@@ -178,6 +378,20 @@ def test_cli(mirror):
 
     plan = run()
     assert run("--apply", plan["plan_hash"])["ok"]
+    citation = f"- {TARGET}/a.md\n"
+    sample = f"```\n{citation}```\n"
+    page = "wiki/example.md"
+    _write_tree(store.root, {page: ("## References\n" + citation + sample).encode()})
+    (opts["source"] / "a.md").unlink()
+    review = store.root.parent / "review.json"
+    decision = dict(page=page, path="a.md", to=None)
+    review.write_text(json.dumps([decision, decision]))
+    assert run("--rebind", review)["code"] == "invalid_sources"
+    review.write_text(json.dumps([decision]))
+    preview = run("--rebind", review, "--dry-run")
+    assert preview["rebindings"][page]["decisions"] == [{"path": "a.md", "action": "detach"}]
+    assert run("--rebind", review, "--apply", preview["plan_hash"])["ok"]
+    assert (store.root / page).read_text(encoding="utf8").endswith("## References\n" + sample)
     assert (
         io_path(store.root / TARGET / p.relative_to(opts["source"])).read_bytes()
         == b"long"
@@ -318,6 +532,20 @@ def test_source_hash_matching_is_case_insensitive_and_fact_conflicts_name_fact(t
     )
     conflicts = references_to(root, target, {"a.md": {"old": content_hash, "new": None}})
     assert conflicts and conflicts[0]["short_id"] == "M-007"
+
+
+def test_default_skips_archive_scan_but_keeps_active_reference_conflicts(mirror):
+    store, opts = mirror
+    commit(store, opts)
+    (opts["source"] / "a.md").write_bytes(b"updated source")
+    page = "wiki/global/live.md"
+    _write_tree(store.root, {page: f"---\nsources: [{TARGET}/a.md]\n---\n# Live\n".encode()})
+
+    result = sync(store, **opts)
+
+    assert result["code"] == "mirror_conflict"
+    assert result["archive_references_skipped"] is True
+    assert any(row["page"] == page and row["reason"] == "referenced" for row in result["conflicts"])
 
 
 def _crawler_files(pages: dict[str, str], *, depth: int = 50, root_name: str = "Docs Mirror",
@@ -504,7 +732,38 @@ def test_restore_archive_and_same_name_target_are_blocked_for_mirror(mirror):
     assert archive_plan["status"] == "confirmation_required"
     assert store.execute(confirm_plan_id=archive_plan["plan_id"])["code"] == "managed_raw_path"
     (opts["source"] / "a.md").write_bytes(b"archived raw")
-    assert sync(store, **opts)["code"] == "mirror_conflict"
+    assert sync(store, **opts, ignore_archive_references=False)["code"] == "mirror_conflict"
+
+
+def test_restore_marks_pages_with_missing_raw_dependencies(tmp_path):
+    from engine.markdown import parse
+
+    root = tmp_path / "vault"
+    root.mkdir()
+    page = "wiki/global/history.md"
+    dependency = "raw/sources/file/docs/old.md"
+    (root / "wiki/global").mkdir(parents=True)
+    (root / page).write_text(
+        f"---\nid: P-001\ntitle: History\nsources: [{dependency}]\nunknown_key: retained\n---\n# History\n",
+        encoding="utf-8",
+    )
+    store = Store(root)
+    plan = store.execute([{"op": "archive", "paths": [page], "reason": "deprecated"}])
+    assert plan["status"] == "confirmation_required"
+    archived = store.execute(confirm_plan_id=plan["plan_id"])
+    assert archived["ok"]
+    from engine.archive import bundles
+    archive_id = next(bundles(root))[1].manifest.archive_id
+
+    restore = store.execute([{"op": "restore", "archive_id": archive_id}])
+    assert restore["status"] == "confirmation_required"
+    assert restore["missing_raw_dependencies"] == [dependency]
+    assert restore["flagged_review_pages"] == [page]
+    applied = store.execute(confirm_plan_id=restore["plan_id"])
+    assert applied["missing_raw_dependencies"] == [dependency]
+    restored = parse((root / page).read_text(encoding="utf-8"))
+    assert restored.metadata["review_required"] is True
+    assert restored.metadata["unknown_key"] == "retained"
 
 
 def test_raw_consumers_observe_committed_refresh(mirror, monkeypatch):
@@ -631,6 +890,82 @@ def test_manifest_complete_manifest():
                 "manifest/root/_manifest.json": json.dumps(failed).encode(),
             }
         )
+
+
+def test_manifest_url_path_contract_and_change_metadata():
+    from engine.crawler_manifest import change_metadata
+
+    url = "https://docs.example.com/root.html"
+    files = _crawler_files({"root/home.md": url})
+    body_hash = hashlib.sha256(b"# root/home.md").hexdigest()
+    files["manifest/root/_url_paths.json"] = json.dumps({
+        "manifest_schema": 1, "root_url": url, "updated_at": "2026-12-15T18:00:00+08:00",
+        "entries": {url: {"path": "root/home.md", "body_sha256": body_hash}},
+        "moved_from": {"root/new.md": "root/old.md"},
+    }).encode()
+    _, _, legacy = inventory(files, source_root_name="Docs Mirror")
+    assert "manifest/root/_url_paths.json" in legacy
+    moved, bodies = change_metadata(files)
+    assert moved == {"root/new.md": "root/old.md"}
+    assert bodies["root/home.md"] == body_hash
+
+    manifest = json.loads(files["manifest/root/_url_paths.json"])
+    manifest["moved_from"] = {"../outside.md": "root/old.md"}
+    files["manifest/root/_url_paths.json"] = json.dumps(manifest).encode()
+    with pytest.raises(EngineError, match="incomplete_snapshot"):
+        inventory(files, source_root_name="Docs Mirror")
+
+
+@pytest.mark.parametrize("bad_path", [
+    "/root/home.md", r"root\home.md", "root//home.md", "root/./home.md", "root/../home.md",
+    "C:root/home.md", "root/\x00home.md", "other/home.md",
+])
+def test_url_paths_and_moved_from_require_safe_posix_paths(bad_path):
+    url = "https://docs.example.com/root.html"
+    base = _crawler_files({"root/home.md": url})
+    path_key = "manifest/root/_url_paths.json"
+    manifest = {
+        "manifest_schema": 1, "root_url": url, "entries": {url: {"path": "root/home.md"}},
+        "moved_from": {"root/new.md": "root/old.md"},
+    }
+    for invalid in (
+        {**manifest, "entries": {url: {"path": bad_path}}},
+        {**manifest, "moved_from": {bad_path: "root/old.md"}},
+        {**manifest, "moved_from": {"root/new.md": bad_path}},
+    ):
+        with pytest.raises(EngineError, match="incomplete_snapshot"):
+            inventory({**base, path_key: json.dumps(invalid).encode()}, source_root_name="Docs Mirror")
+
+
+def test_body_sha256_is_shared_and_handles_unclosed_frontmatter_and_tail_delimiter(tmp_path):
+    from engine.crawler_manifest import body_sha256
+
+    unclosed = b"---\r\ntitle: Open\r\n# body\r\n"
+    expected = hashlib.sha256(unclosed.replace(b"\r\n", b"\n").strip()).hexdigest()
+    assert body_sha256(unclosed) == expected
+    assert body_sha256(b"---\ntitle: Closed\n---") == hashlib.sha256(b"").hexdigest()
+    assert body_sha256(b"---\ntitle: Closed\n---\nBody\n") == hashlib.sha256(b"Body").hexdigest()
+
+    source = tmp_path / "source"
+    root = tmp_path / "vault"
+    source.mkdir()
+    root.mkdir()
+    page = source / "UPPER.MD"
+    page.write_bytes(unclosed)
+    _, state, _ = snapshot(source, root, "markdown")
+    assert state["body_sha256"]["UPPER.MD"] == expected
+
+
+def test_adopt_reports_unknown_binary_file_as_mirror_conflict(mirror):
+    store, opts = mirror
+    destination = store.root / TARGET
+    io_path(destination).mkdir(parents=True)
+    io_path(destination / "a.md").write_bytes(b"\xff\xfeunknown")
+
+    result = sync(store, **opts, adopt=True)
+
+    assert result["code"] == "mirror_conflict"
+    assert any(row["path"] == "a.md" and row["reason"] == "unknown_owner" for row in result["conflicts"])
 
 
 @pytest.mark.parametrize(

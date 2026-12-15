@@ -34,17 +34,19 @@ from engine.files import EngineError
 from engine.index import Scope
 from engine.markdown import parse, timestamp
 from engine.search import RAW_PROMOTION_HINT, SearchEngine
+from engine.specs import export_specs
 from engine.store import Store
 from retrieval.lexical_analyzer import warmup
 from runtime.config import EngineConfig
 from runtime.runtime_config import ConfigRegistry, RetrievalSettings, RrfWeights, RuntimeConfigError
-from runtime.runtime_provenance import RUNTIME_PROVENANCE
+from runtime.runtime_provenance import RUNTIME_PROVENANCE, SERVER_CAPABILITIES
 
-DEFAULT_BUDGET = 2600
-DEFAULT_RECALL_BUDGET = 1800
+DEFAULT_GET_BUDGET = 12_000
+DEFAULT_RECALL_BUDGET = 1_800
+DEFAULT_RECALL_JSON_BUDGET = 4_000
 DEFAULT_LIMIT = 10
 MIN_COMPACT_SNIPPET_BYTES = 80
-Budget = Annotated[int, Field(ge=512, le=16_000)]
+Budget = Annotated[int, Field(ge=512, le=64_000)]
 Offset = Annotated[int, Field(ge=0, le=2**53 - 1)]
 Identifier = Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")]
 ContentHash = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
@@ -147,6 +149,11 @@ class StrictMCPServer(MCPServer):  # type: ignore[type-arg]
                 if action == "preview":
                     allowed |= {"source_root", "exclude_paths"}
                     allowed.add("skip_placeholders")
+                    allowed |= {"target_path", "content", "preserve_unknown_frontmatter", "remove_frontmatter_keys"}
+                    if arguments.get("mode") == "sync":
+                        allowed.add("project")
+                elif action == "export":
+                    allowed |= {"target_path", "output_root", "scope"}
                     if arguments.get("mode") == "sync":
                         allowed.add("project")
                 else:
@@ -263,7 +270,7 @@ def wiki_recall(
     )] = "auto",
     include_brief: bool = False,
 ) -> CallToolResult:
-    budget = budget if budget is not None else DEFAULT_BUDGET if format == "json" else DEFAULT_RECALL_BUDGET
+    budget = budget if budget is not None else DEFAULT_RECALL_JSON_BUDGET if format == "json" else DEFAULT_RECALL_BUDGET
     queries = [query] if isinstance(query, str) else query
     if raw_fallback is True and scope != "active":
         return _result(raw_fallback_scope_error())
@@ -453,7 +460,7 @@ def wiki_get(
     archive_id: str | None = None,
     content_hash: ContentHash | None = None,
     offset: Offset = 0,
-    budget: Budget = DEFAULT_BUDGET,
+    budget: Budget = DEFAULT_GET_BUDGET,
 ) -> CallToolResult:
     if not _ID.fullmatch(target):
         target = normalize_vault_relative(target)
@@ -676,6 +683,7 @@ def _server_provenance() -> dict[str, object]:
         "revision": RUNTIME_PROVENANCE.revision or "unknown",
         "dirty": RUNTIME_PROVENANCE.dirty,
         "revision_source": RUNTIME_PROVENANCE.revision_source,
+        "capabilities": list(SERVER_CAPABILITIES),
     }
 
 
@@ -708,13 +716,19 @@ def wiki_list(
     return _result(payload, store.root)
 
 
-@mcp.tool(description="Preview a spec mirror (sync needs project), apply an authorized plan, or discard it.")
+@mcp.tool(description="Preview or apply a spec mirror, export shared specs, or update one shared spec page.")
 def wiki_spec(
     mode: Mode,
-    action: Literal["preview", "apply", "discard"],
+    action: Literal["preview", "apply", "discard", "export"],
     vault: Vault = None,
     source_root: str | None = None,
     project: str | None = None,
+    target_path: str | None = None,
+    content: Annotated[str, Field(max_length=200_000)] | None = None,
+    preserve_unknown_frontmatter: bool = True,
+    remove_frontmatter_keys: Annotated[list[str], Field(max_length=100)] | None = None,
+    output_root: str | None = None,
+    scope: str | None = None,
     exclude_paths: Annotated[list[str], Field(max_length=200)] | None = None,
     skip_placeholders: Annotated[
         bool | None,
@@ -725,18 +739,39 @@ def wiki_spec(
 ) -> CallToolResult:
     present = {key for key, value in locals().items() if value is not None}
     if action == "preview":
-        if present & {"confirm_plan_id", "request_id"} or not source_root or not Path(source_root).expanduser().is_absolute():
+        if present & {"confirm_plan_id", "request_id", "output_root", "scope"}:
             raise EngineError("invalid_spec_request")
-        if (mode == "sync" and not project) or (mode == "shared" and "project" in present):
-            raise EngineError("invalid_spec_request")
-        ops = [{"op": "spec", "mode": mode, "source_root": source_root,
-                "exclude_paths": [path.rstrip("/\\") for path in exclude_paths or []],
-                "skip_placeholders": bool(skip_placeholders),
-                **({"project": project} if project else {})}]
+        if target_path is not None:
+            if (mode != "shared" or source_root is not None or content is None or project is not None
+                    or exclude_paths is not None or skip_placeholders is not None):
+                raise EngineError("invalid_spec_request")
+            ops = [{"op": "spec", "mode": mode, "target_path": target_path, "content": content,
+                    "preserve_unknown_frontmatter": preserve_unknown_frontmatter,
+                    "remove_frontmatter_keys": remove_frontmatter_keys or []}]
+        else:
+            if content is not None or remove_frontmatter_keys is not None or not source_root or not Path(source_root).expanduser().is_absolute():
+                raise EngineError("invalid_spec_request")
+            if (mode == "sync" and not project) or (mode == "shared" and project is not None):
+                raise EngineError("invalid_spec_request")
+            ops = [{"op": "spec", "mode": mode, "source_root": source_root,
+                    "exclude_paths": [path.rstrip("/\\") for path in exclude_paths or []],
+                    "skip_placeholders": bool(skip_placeholders),
+                    **({"project": project} if project else {})}]
         if len(_json(ops).encode()) > 2_000_000:
             raise EngineError("invalid_operations")
+    elif action == "export":
+        if present & {"source_root", "confirm_plan_id", "request_id", "exclude_paths", "skip_placeholders", "content", "remove_frontmatter_keys"}:
+            raise EngineError("invalid_spec_request")
+        if (mode == "shared" and project is not None) or (mode == "sync" and not project):
+            raise EngineError("invalid_spec_request")
+        if output_root is None and target_path is None:
+            raise EngineError("invalid_spec_request")
+        _, store = _engines(vault)
+        result = export_specs(store.root, mode=mode, project=project or "", target_path=target_path,
+                              scope=scope, output_root=Path(output_root) if output_root else None)
+        return _result(result, store.root)
     else:
-        if (present & {"source_root", "project", "exclude_paths", "skip_placeholders"} or confirm_plan_id is None
+        if (present & {"source_root", "project", "exclude_paths", "skip_placeholders", "target_path", "content", "output_root", "scope", "remove_frontmatter_keys"} or confirm_plan_id is None
                 or (action == "discard" and "request_id" in present)):
             raise EngineError("invalid_spec_request")
         ops = None

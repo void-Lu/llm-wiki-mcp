@@ -75,6 +75,7 @@ class Batch:
     conflict_details: list[dict[str, Any]] = field(default_factory=list)
     skipped_placeholders: list[str] = field(default_factory=list)
     unresolved_spec_references: list[dict[str, str]] = field(default_factory=list)
+    details: dict[str, Any] = field(default_factory=dict)
 
 
 def prepare(

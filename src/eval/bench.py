@@ -24,7 +24,7 @@ from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.types import CallToolResult, TextContent
 
-from app.server import DEFAULT_BUDGET, DEFAULT_LIMIT, DEFAULT_RECALL_BUDGET
+from app.server import DEFAULT_LIMIT
 from common.privacy import Privacy
 from engine.files import EngineError, scan
 from engine.index import Scope
@@ -44,6 +44,8 @@ MEASUREMENTS = {
     "stdio-warm-steady-state": "stdio-warm-steady-state-v1",
 }
 BUDGET_UNIT = "serialized_call_result_utf8_bytes"
+EVAL_RECALL_COMPACT_BUDGET = 1800
+EVAL_RECALL_JSON_BUDGET = 2600
 CANDIDATE_SRC = Path(__file__).resolve().parents[1]
 
 
@@ -141,7 +143,7 @@ def _arguments(
     scope = case.scope if case.scope in {"raw", "archive"} else "active"
     return "wiki_recall", {"query": query, "scope": scope, "limit": DEFAULT_LIMIT,
                            "raw_fallback": raw_fallback and scope == "active",
-                           **({} if compact else {"budget": DEFAULT_BUDGET, "format": "json"}), **filters,
+                           **({} if compact else {"budget": EVAL_RECALL_JSON_BUDGET, "format": "json"}), **filters,
                            **({"project": project} if project else {})}
 
 
@@ -380,7 +382,7 @@ async def _measure(
     measurement: str = "cold-first-pass", compact: bool = False, raw_fallback: bool = False,
     diagnostics: bool = False,
 ) -> dict[str, Any]:
-    budget = DEFAULT_RECALL_BUDGET if compact else DEFAULT_BUDGET
+    budget = EVAL_RECALL_COMPACT_BUDGET if compact else EVAL_RECALL_JSON_BUDGET
     before = _tree(root)
     corp = _corpus(root)
     superseded_paths = _superseded_paths(root)
@@ -694,7 +696,7 @@ def _markdown(report: dict[str, Any]) -> str:
     lines = ["# Retrieval and stdio latency", "", f"Gate **{gate['status']}**", "",
              f"Retrieval scope **{report.get('retrieval_scope', 'active-only')}**", "",
              f"Release evidence **{gate.get('release_evidence', 'unproven')}**", "",
-             f"| Metric | Baseline | JSON/{DEFAULT_BUDGET} | compact/{DEFAULT_RECALL_BUDGET} |", "|---|---:|---:|---:|"]
+             f"| Metric | Baseline | JSON/{EVAL_RECALL_JSON_BUDGET} | compact/{EVAL_RECALL_COMPACT_BUDGET} |", "|---|---:|---:|---:|"]
     candidate = report["candidate"]["metrics"]
     compact = report["compact"]["metrics"]
     baseline = (report["baseline"] or {}).get("metrics", {})

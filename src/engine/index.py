@@ -452,24 +452,29 @@ class IndexStore:
             raise EngineError("invalid_scope")
         return Privacy.path(self.root, f"{STATE}/{scope}.sqlite3")
 
-    def _check_pending(self, scope: Scope) -> None:
+    def _check_pending(self, scope: Scope, operation_id: str | None = None) -> None:
         pending = read(Privacy.path(self.root, PENDING))
         if pending is None:
             return
         try:
-            scopes = json.loads(pending)["affected_scopes"]
+            record = json.loads(pending)
+            scopes = record["affected_scopes"]
         except (ValueError, TypeError, KeyError) as exc:
             raise EngineError("recovery_pending") from exc
+        if (operation_id is not None and record.get("operation_id") == operation_id
+                and isinstance(scopes, list) and scope in scopes
+                and all(item in SCOPES for item in scopes)):
+            return
         if not isinstance(scopes, list) or scope in scopes or any(item not in SCOPES for item in scopes):
             raise EngineError("recovery_pending")
 
     @contextmanager
-    def snapshot(self, scope: Scope) -> Iterator[sqlite3.Connection]:
+    def snapshot(self, scope: Scope, *, operation_id: str | None = None) -> Iterator[sqlite3.Connection]:
         path = self.path(scope)
         pending_path = Privacy.path(self.root, PENDING)
         if io_path(pending_path).exists():
             self._discard_snapshot(scope)
-        self._check_pending(scope)
+        self._check_pending(scope, operation_id)
         if not io_path(path).is_file():
             raise EngineError("index_missing")
         wal = path.with_name(path.name + "-wal")
@@ -536,7 +541,7 @@ class IndexStore:
                         self._schema_cache = {item for item in self._schema_cache if item[0] != db_path}
                         self._schema_cache.add(schema_key)
             yield conn
-            self._check_pending(scope)
+            self._check_pending(scope, operation_id)
         finally:
             try:
                 conn.set_progress_handler(None, 0)
@@ -804,13 +809,13 @@ class IndexStore:
             return fresh, fingerprint_value
         return stored is not None and stored[0] == current, current
 
-    def verify_raw(self, expected: dict[str, str]) -> None:
-        conn = sqlite3.connect(io_path(self.path("raw")))
-        try:
-            if dict(conn.execute("SELECT page_path,content_hash FROM pages")) != expected:
-                raise EngineError("raw_index_mismatch")
-        finally:
-            conn.close()
+    def verify_raw(self, expected: dict[str, str], *, operation_id: str | None = None) -> None:
+        if self.raw_index_contents(operation_id=operation_id) != expected:
+            raise EngineError("raw_index_mismatch")
+
+    def raw_index_contents(self, *, operation_id: str | None = None) -> dict[str, str]:
+        with self.snapshot("raw", operation_id=operation_id) as conn:
+            return dict(conn.execute("SELECT page_path,content_hash FROM pages"))
 
     def publish(
         self,

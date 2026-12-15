@@ -21,7 +21,7 @@ from archive.archive_models import ArchiveAttachment, ArchiveItem, ArchiveManife
 from common.privacy import Privacy, io_path
 from common.privacy_policy import LocatorError
 from engine.archive import bundles
-from engine.files import EngineError, read, replace, scan, stage
+from engine.files import EngineError, PENDING, read, replace, scan, stage
 from engine import index as index_module
 from engine.index import INDEX_SCHEMA_VERSION, SCOPES, IndexStore, tree_fingerprint
 from engine.markdown import parse, render
@@ -30,7 +30,7 @@ from engine.search import (
     _exact_code_expression, _has_structured_query_match, _structured_code_rank,
     _has_strong_query_identifier_match,
 )
-from engine.specs import is_placeholder_spec
+from engine.specs import export_specs, is_placeholder_spec, plan_spec_page, plan_specs
 import engine.search as search_module
 from engine.store import Store
 from runtime.config import EngineConfig
@@ -38,6 +38,207 @@ from app.server import _validate_ops
 
 PAGE = {"op": "upsert_page", "path": "wiki/global/receiving-procedure.md", "title": "Receiving Procedure",
         "content": "# Receiving Procedure\n\n## Checklist\n\nCheck the dispatch evidence."}
+
+
+def test_shared_spec_single_page_update_preserves_unknown_fields_and_export_bytes(tmp_path: Path) -> None:
+    root = tmp_path / "vault"
+    page = root / "wiki/entities/shared-specs/general/specs/common/rule.md"
+    page.parent.mkdir(parents=True)
+    original = b"---\ntitle: Old\ncustom_field: keep\n---\n# Old\n\nOld body.\n"
+    page.write_bytes(original)
+    sidecar = page.with_suffix(".yaml")
+    sidecar.write_bytes(b"custom: value\n")
+    neighbor = page.with_name("other.md")
+    neighbor.write_text("# Other\n", encoding="utf-8")
+
+    store = Store(root)
+    preview = store.execute([{
+        "op": "spec", "mode": "shared", "target_path": "wiki/entities/shared-specs/general/specs/common/rule.md",
+        "content": "---\ntitle: Updated\n---\n# Updated\n\nNew body.\n",
+        "preserve_unknown_frontmatter": True, "remove_frontmatter_keys": [],
+    }], entry="wiki_spec:shared", preview=True)
+    assert preview["status"] == "confirmation_required"
+    applied = store.execute(confirm_plan_id=preview["plan_id"], entry="wiki_spec:shared")
+    assert applied["ok"]
+    result = parse(page.read_text(encoding="utf-8"))
+    assert result.metadata["custom_field"] == "keep"
+    assert result.metadata["title"] == "Updated"
+    assert neighbor.read_text(encoding="utf-8") == "# Other\n"
+    assert sidecar.read_bytes() == b"custom: value\n"
+
+    output = tmp_path / "export"
+    exported = export_specs(root, output_root=output)
+    assert exported["ok"]
+    assert (output / "general/specs/common/rule.md").read_bytes() == page.read_bytes()
+    assert (output / "general/specs/common/rule.yaml").read_bytes() == sidecar.read_bytes()
+
+
+def test_shared_spec_inline_export_rejects_content_over_limit(tmp_path: Path) -> None:
+    target_path = "wiki/entities/shared-specs/general/specs/common/large.md"
+    page = tmp_path / target_path
+    page.parent.mkdir(parents=True)
+    page.write_bytes(b"x" * 64_001)
+
+    with pytest.raises(EngineError, match="spec_export_too_large"):
+        export_specs(tmp_path, target_path=target_path)
+
+
+def test_shared_spec_page_accepts_custom_scope(tmp_path: Path) -> None:
+    target = "wiki/entities/shared-specs/python/specs/common/style.md"
+    batch = plan_spec_page(tmp_path, target, "---\ntitle: Style\ncustom: keep\n---\n# Style\n")
+
+    assert batch.changes[target].startswith(b"---\n")
+    assert b"custom: keep" in batch.changes[target]
+
+
+@pytest.mark.parametrize("target", [
+    "wiki/entities/shared-specs/general/specs/../outside.md",
+    "wiki\\entities\\shared-specs\\general\\specs\\common\\rule.md",
+    "C:/vault/wiki/entities/shared-specs/general/specs/common/rule.md",
+])
+def test_shared_spec_page_rejects_noncanonical_targets(tmp_path: Path, target: str) -> None:
+    with pytest.raises(EngineError, match="invalid_spec_request"):
+        plan_spec_page(tmp_path, target, "# Rule\n")
+
+
+def test_shared_spec_export_rejects_invalid_targets_and_sidecar_only_pages(tmp_path: Path) -> None:
+    base = "wiki/entities/shared-specs/general/specs/common"
+    with pytest.raises(EngineError, match="invalid_spec_request"):
+        export_specs(tmp_path, target_path="wiki/entities/shared-specs/../../outside.md")
+
+    sidecar = tmp_path / base / "ghost.yaml"
+    sidecar.parent.mkdir(parents=True)
+    sidecar.write_bytes(b"key: value\n")
+    with pytest.raises(EngineError, match="content_not_found"):
+        export_specs(tmp_path, target_path=f"{base}/ghost.md")
+
+    page = tmp_path / base / "rule.md"
+    page.write_bytes(b"# Rule\n")
+    page.with_suffix(".yaml").write_bytes(b"\xff")
+    with pytest.raises(EngineError, match="invalid_spec_encoding"):
+        export_specs(tmp_path, target_path=f"{base}/rule.md")
+
+
+def test_shared_spec_export_has_no_host_path_and_rejects_symlink_escapes(tmp_path: Path) -> None:
+    root = tmp_path / "vault"
+    root.mkdir()
+    output = tmp_path / "outside"
+    result = export_specs(root, output_root=output)
+    assert str(tmp_path) not in repr(Privacy.project_public_result(result))
+    assert "output_root" not in result
+
+    inside_link = root / "export-link"
+    dangling_link = tmp_path / "dangling-export"
+    try:
+        inside_link.symlink_to(tmp_path / "outside-target", target_is_directory=True)
+        dangling_link.symlink_to(root / "not-yet-created", target_is_directory=True)
+    except OSError:
+        pytest.skip("symlink creation is unavailable")
+    for destination in (inside_link, dangling_link):
+        with pytest.raises(EngineError, match="invalid_output_path"):
+            export_specs(root, output_root=destination)
+
+
+def test_plan_specs_syncs_utf8_sidecars_and_preserves_unmanaged_sidecars(tmp_path: Path) -> None:
+    root, source = tmp_path / "vault", tmp_path / "spec-source"
+    root.mkdir()
+    page = b"---\ntitle: Rule\nunknown_field: retained\n---\n# Rule\n"
+    source_page = source / "general/specs/common/rule.md"
+    source_page.parent.mkdir(parents=True)
+    source_page.write_bytes(page)
+    source_sidecar = source_page.with_suffix(".yaml")
+    source_sidecar.write_bytes(b"constraints:\n  type: string\n")
+    existing_sidecar = root / "wiki/entities/shared-specs/general/specs/common/manual.json"
+    existing_sidecar.parent.mkdir(parents=True)
+    existing_sidecar.write_bytes(b"keep me\n")
+
+    batch = plan_specs(root, source, mode="shared")
+
+    assert batch.changes["wiki/entities/shared-specs/general/specs/common/rule.md"] == page
+    assert batch.changes["wiki/entities/shared-specs/general/specs/common/rule.yaml"] == source_sidecar.read_bytes()
+    assert "wiki/entities/shared-specs/general/specs/common/manual.json" not in batch.changes
+
+
+@pytest.mark.parametrize(
+    ("data", "code"),
+    [(b"\xef\xbb\xbfkey: value", "invalid_spec_encoding"),
+     (b"\xff", "invalid_spec_encoding"), (b"x" * 200_001, "spec_sidecar_too_large")],
+    ids=["bom", "invalid-utf8", "too-large"],
+)
+def test_plan_specs_rejects_invalid_utf8_or_oversized_sidecars(tmp_path: Path, data: bytes, code: str) -> None:
+    source = tmp_path / "spec-source"
+    sidecar = source / "general/specs/common/rule.yaml"
+    sidecar.parent.mkdir(parents=True)
+    sidecar.write_bytes(data)
+
+    with pytest.raises(EngineError, match=code):
+        plan_specs(tmp_path / "vault", source, mode="shared")
+
+
+def test_restore_flags_only_pages_missing_their_own_raw_dependencies(tmp_path: Path) -> None:
+    root = tmp_path / "vault"
+    root.mkdir()
+    included_raw = "raw/sources/file/docs/included.md"
+    missing_raw = "raw/sources/file/docs/missing.md"
+    page_one = "wiki/global/with-dependencies.md"
+    page_two = "wiki/assets/catalog.json"
+    for path, content in (
+        (included_raw, b"included raw"),
+        (page_one, f"---\nsources: [{included_raw}, {missing_raw}]\n---\n# Page one\n".encode()),
+        (page_two, b'{"kind":"catalog"}'),
+    ):
+        target = root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+    store = Store(root)
+    archive_plan = store.execute([{"op": "archive", "paths": [included_raw, page_one, page_two],
+                                   "reason": "deprecated"}])
+    assert store.execute(confirm_plan_id=archive_plan["plan_id"])["ok"]
+    from engine.archive import bundles
+
+    archive_id = next(bundles(root))[1].manifest.archive_id
+    restore = store.execute([{"op": "restore", "archive_id": archive_id}])
+
+    assert restore["missing_raw_dependencies"] == [missing_raw]
+    assert restore["flagged_review_pages"] == [page_one]
+    applied = store.execute(confirm_plan_id=restore["plan_id"])
+    assert applied["ok"]
+    assert (root / included_raw).read_bytes() == b"included raw"
+    assert (root / page_two).read_bytes() == b'{"kind":"catalog"}'
+
+
+def test_raw_index_contents_reuses_schema_checked_snapshot(tmp_path: Path) -> None:
+    index = IndexStore(tmp_path)
+    index.rebuild("raw")
+    assert index.raw_index_contents() == {}
+    index.close()
+    with sqlite3.connect(index.path("raw")) as connection:
+        connection.execute("PRAGMA user_version = 3")
+    with pytest.raises(EngineError, match="index_incompatible"):
+        index.raw_index_contents()
+
+
+def test_raw_index_contents_rejects_orphan_wal(tmp_path: Path) -> None:
+    index = IndexStore(tmp_path)
+    index.rebuild("raw")
+    index.close()
+    path = index.path("raw")
+    io_path(path.with_name(path.name + "-wal")).write_bytes(b"orphan")
+
+    with pytest.raises(EngineError, match="index_unavailable"):
+        index.raw_index_contents()
+
+
+def test_raw_index_contents_only_allows_matching_pending_operation(tmp_path: Path) -> None:
+    index = IndexStore(tmp_path)
+    index.rebuild("raw")
+    pending = Privacy.path(tmp_path, PENDING)
+    io_path(pending.parent).mkdir(parents=True, exist_ok=True)
+    io_path(pending).write_text('{"operation_id":"expected","affected_scopes":["raw"]}', encoding="utf-8")
+
+    assert index.raw_index_contents(operation_id="expected") == {}
+    with pytest.raises(EngineError, match="recovery_pending"):
+        index.raw_index_contents(operation_id="other")
 FACT = {"op": "upsert_fact", "title": "Receiving Procedure", "entity": "receiving",
         "fact_key": "approval", "value": "quicksilver threshold", "evidence": "manual"}
 PAGE_PATH = "wiki/global/receiving-procedure.md"

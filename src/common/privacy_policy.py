@@ -44,6 +44,8 @@ _INTERNAL_FIELDS = frozenset(
 _LOCATOR_FIELDS = frozenset(
     {
         "archive_path",
+        "flagged_review_pages",
+        "missing_raw_dependencies",
         "original_path",
         "page_path",
         "path",
@@ -55,6 +57,7 @@ _LOCATOR_FIELDS = frozenset(
         "source",
         "sources",
         "target",
+        "target_path",
         "identity",
         "link_suggestions",
         "unresolved_spec_references",

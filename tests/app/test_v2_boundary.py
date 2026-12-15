@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from time import sleep
+from pydantic import ValidationError
 
 import anyio
 import pytest
@@ -28,6 +29,19 @@ PAGE = "wiki/projects/plant/reference/receiving.md"
 RAW = "raw/sources/reference.md"
 RAW_HINT = "raw/sources/undistilled.md"
 BODY = "## Checklist\n" + "Inspect receiving manifests and dispatch receipts. 中文配送\n" * 30
+
+
+def test_runtime_budgets_and_eval_budgets_are_independent() -> None:
+    from eval.bench import EVAL_RECALL_COMPACT_BUDGET, EVAL_RECALL_JSON_BUDGET
+
+    assert app_server.DEFAULT_GET_BUDGET == 12_000
+    assert app_server.DEFAULT_RECALL_BUDGET == 1_800
+    assert app_server.DEFAULT_RECALL_JSON_BUDGET == 4_000
+    assert (EVAL_RECALL_COMPACT_BUDGET, EVAL_RECALL_JSON_BUDGET) == (1_800, 2_600)
+    model = app_server.mcp._tool_manager.get_tool("wiki_get").fn_metadata.arg_model
+    model.model_validate({"target": "wiki/a.md", "budget": 64_000})
+    with pytest.raises(ValidationError):
+        model.model_validate({"target": "wiki/a.md", "budget": 64_001})
 
 
 def test_server_warmup_and_cli_import_do_not_write_to_stdout():
@@ -770,14 +784,14 @@ def test_stdio_five_tools_conflicts_readback_and_strict_validation(tmp_path: Pat
             assert "text" not in variants
             assert variants_res.content[0].text.startswith("{")
             assert json.loads(variants_res.content[0].text)["hits"]
-            assert len(variants_res.model_dump_json(by_alias=True, exclude_none=True).encode()) <= 2600
+            assert len(variants_res.model_dump_json(by_alias=True, exclude_none=True).encode()) <= 4000
             assert str(root) not in variants_res.model_dump_json(by_alias=True, exclude_none=True)
             assert "text" not in variants["hits"][0]
             json_recall = await call("recall", query="Receiving", format="json")
             assert isinstance(json_recall.structured_content, dict)
             assert "text" not in json_recall.structured_content
             assert json_recall.structured_content["hits"][0]["title"] == "Receiving"
-            assert len(json_recall.model_dump_json(by_alias=True, exclude_none=True).encode()) <= 2600
+            assert len(json_recall.model_dump_json(by_alias=True, exclude_none=True).encode()) <= 4000
             hits = json_recall.structured_content["hits"]
             for alias, value in (("queries", ["Receiving"]), ("keyword", "Receiving")):
                 assert (await call("recall", **{alias: value}, format="json")).structured_content["hits"]
@@ -1041,6 +1055,33 @@ def test_wiki_spec_skip_placeholders_is_preview_only_and_strict(tmp_path: Path) 
             assert (root / "wiki/entities/shared-specs/general/specs/common/real.md").is_file()
             assert not (root / "wiki/entities/shared-specs/general/specs/common/template.md").exists()
             assert (root / "wiki/entities/shared-specs/general/scripts/normalize.py").read_bytes() == b'print("script sentinel")\n'
+
+    anyio.run(exercise)
+
+
+def test_shared_spec_single_page_increment_and_export_through_mcp(tmp_path: Path) -> None:
+    root = tmp_path / "vault"
+    path = "wiki/entities/shared-specs/general/specs/common/rule.md"
+    _seed(root, path, "---\ntitle: Old\ncustom_key: preserve\n---\n# Old\n\nOld body.")
+    output = tmp_path / "spec-export"
+
+    async def exercise() -> None:
+        async with stdio_session(root) as (session, _details):
+            async def payload(action: str, **kwargs: Any) -> dict[str, Any]:
+                result = await session.call_tool("wiki_spec", {"mode": "shared", "action": action, **kwargs})
+                assert isinstance(result.structured_content, dict), result
+                return result.structured_content
+
+            preview = await payload("preview", target_path=path,
+                                    content="---\ntitle: Updated\n---\n# Updated\n\nNew body.")
+            assert preview["changes"] == [{"path": path, "action": "update"}]
+            applied = await payload("apply", confirm_plan_id=preview["plan_id"])
+            assert applied["ok"]
+            inline = await payload("export", target_path=path)
+            assert "custom_key: preserve" in inline["content"]
+            full = await payload("export", output_root=str(output))
+            assert full["ok"] and (output / "general/specs/common/rule.md").is_file()
+            assert str(tmp_path) not in repr(full)
 
     anyio.run(exercise)
 

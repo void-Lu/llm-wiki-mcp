@@ -2,13 +2,17 @@ from __future__ import annotations
 
 import json
 import shutil
+import sys
 from pathlib import Path
 
 import pytest
 from mcp.types import CallToolResult, TextContent
 
-from app.cli import _parser, main
+from app.cli import _parser, _review_artifacts, main
+from common.privacy import io_path
 from engine.files import EngineError
+from engine.raw_sync import sync
+from engine.store import Store
 from eval.bench import (
     _arguments, _compact_entries, _compact_targets, _diagnostics, _raw_promotion_transition, _stats,
     _superseded_paths,
@@ -46,8 +50,246 @@ def test_raw_sync_profiles_are_manifest_and_markdown() -> None:
     assert parser.parse_args([*base, "--profile", "manifest"]).profile == "manifest"
     assert parser.parse_args([*base, "--profile", "markdown"]).profile == "markdown"
     assert parser.parse_args(base).profile is None
+    assert parser.parse_args([*base, "--ignore-archive-references"]).ignore_archive_references
     with pytest.raises(SystemExit):
         parser.parse_args([*base, "--profile", "net" + "suite-help"])
+    assert parser.parse_args(["raw", "verify", "--root", "C:/vault"]).action == "verify"
+    assert parser.parse_args(["spec", "export", "--root", "C:/vault", "--out", "C:/out"]).command == "spec"
+
+
+def test_cli_rebind_and_export_outputs_must_be_outside_vault(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    vault, source = tmp_path / "vault", tmp_path / "source"
+    vault.mkdir()
+    source.mkdir()
+    rebind = vault / "review.json"
+    rebind.write_text("[]", encoding="utf-8")
+    code = main(["raw", "sync", "--root", str(vault), "--source", str(source), "--target",
+                 "raw/sources/file/docs", "--rebind", str(rebind)])
+    assert code == 2 and json.loads(capsys.readouterr().out)["code"] == "invalid_output_path"
+
+    code = main(["spec", "export", "--root", str(vault), "--out", str(vault / "export")])
+    assert code == 2 and json.loads(capsys.readouterr().out)["code"] == "invalid_output_path"
+
+    link = tmp_path / "review-link.json"
+    try:
+        link.symlink_to(rebind)
+    except OSError:
+        pytest.skip("symlink creation is unavailable")
+    code = main(["raw", "sync", "--root", str(vault), "--source", str(source), "--target",
+                 "raw/sources/file/docs", "--rebind", str(link)])
+    assert code == 2 and json.loads(capsys.readouterr().out)["code"] == "invalid_output_path"
+
+
+def test_restore_rebind_conflict_is_rejected_before_vault_access(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    code = main(["raw", "sync", "--root", str(tmp_path / "missing-vault"), "--restore", "op",
+                 "--target", "raw/sources/file/docs", "--rebind", str(tmp_path / "missing.json")])
+    result = json.loads(capsys.readouterr().out)
+    assert code == 2 and result["code"] == "invalid_command"
+
+
+@pytest.mark.parametrize("flag", ["--check-archive-references", "--ignore-archive-references"])
+def test_restore_archive_reference_flags_are_rejected_before_vault_access(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], flag: str,
+) -> None:
+    code = main(["raw", "sync", "--root", str(tmp_path / "missing-vault"), "--restore", "op",
+                 "--target", "raw/sources/file/docs", flag])
+    assert code == 2 and json.loads(capsys.readouterr().out)["code"] == "invalid_command"
+
+
+@pytest.mark.parametrize("flag", ["--emit-rebind-suggestions", "--emit-review-list"])
+def test_rebind_artifact_outputs_inside_vault_are_rejected(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], flag: str,
+) -> None:
+    root, source = tmp_path / "vault", tmp_path / "source"
+    root.mkdir()
+    source.mkdir()
+    output = root / "artifact.json"
+    code = main(["raw", "sync", "--root", str(root), "--source", str(source), "--target",
+                 "raw/sources/file/docs", "--dry-run", flag, str(output)])
+    assert code == 2 and json.loads(capsys.readouterr().out)["code"] == "invalid_output_path"
+    assert not output.exists()
+
+
+def test_spec_export_requires_absolute_cli_output_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    root = tmp_path / "vault"
+    root.mkdir()
+    monkeypatch.chdir(tmp_path)
+    code = main(["spec", "export", "--root", str(root), "--out", "relative-export"])
+    assert code == 2 and json.loads(capsys.readouterr().out)["code"] == "invalid_output_path"
+    assert not (tmp_path / "relative-export").exists()
+
+
+def test_cli_archive_reference_modes_and_restore_conflicts(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    root, source = tmp_path / "vault", tmp_path / "source"
+    root.mkdir()
+    source.mkdir()
+    target = "raw/sources/file/docs"
+    io_path(source / "a.md").write_bytes(b"# initial\n")
+    store = Store(root)
+    preview = sync(store, target=target, source=source)
+    assert sync(store, target=target, source=source, apply=preview["plan_hash"])["ok"]
+    page = root / "wiki/global/history.md"
+    page.parent.mkdir(parents=True)
+    page.write_text(f"---\nsources: [{target}/a.md]\n---\n# History\n", encoding="utf-8")
+    archive_plan = store.execute([{"op": "archive", "paths": ["wiki/global/history.md"], "reason": "deprecated"}])
+    assert store.execute(confirm_plan_id=archive_plan["plan_id"])["ok"]
+    io_path(source / "a.md").write_bytes(b"# updated\n")
+    args = ["raw", "sync", "--root", str(root), "--source", str(source), "--target", target]
+
+    assert main([*args, "--check-archive-references"]) == 2
+    strict = json.loads(capsys.readouterr().out)
+    assert strict["code"] == "mirror_conflict"
+
+    assert main([*args, "--ignore-archive-references"]) == 0
+    skipped = json.loads(capsys.readouterr().out)
+    assert skipped["archive_references_skipped"] is True
+    assert skipped["status"] == "preview"
+
+
+def test_raw_sync_progress_reports_counts_and_elapsed_only_on_stderr(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    root, source = tmp_path / "vault", tmp_path / "source"
+    root.mkdir()
+    source.mkdir()
+    io_path(source / "a.md").write_bytes(b"# page\n")
+
+    code = main(["raw", "sync", "--root", str(root), "--source", str(source),
+                 "--target", "raw/sources/file/docs"])
+    captured = capsys.readouterr()
+
+    assert code == 0 and json.loads(captured.out)["status"] == "preview"
+    assert captured.err.splitlines()[0].startswith("raw sync: planning files=0 changes=0 elapsed=")
+    assert "raw sync: planned files=1 changes=1 elapsed=" in captured.err
+
+
+def test_cli_does_not_write_empty_review_artifact_for_non_conflict_failure(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    root, source = tmp_path / "vault", tmp_path / "source"
+    root.mkdir()
+    source.mkdir()
+    target = "raw/sources/file/docs"
+    io_path(source / "a.md").write_bytes(b"# initial\n")
+    store = Store(root)
+    preview = sync(store, target=target, source=source)
+    assert sync(store, target=target, source=source, apply=preview["plan_hash"])["ok"]
+    io_path(root / target / "a.md").write_bytes(b"external drift\n")
+    output = tmp_path / "suggestions.json"
+
+    code = main(["raw", "sync", "--root", str(root), "--source", str(source), "--target", target,
+                 "--dry-run", "--emit-rebind-suggestions", str(output)])
+
+    assert code == 2 and json.loads(capsys.readouterr().out)["code"] == "mirror_drift"
+    assert not output.exists()
+
+
+def test_raw_verify_rejects_noncanonical_target_and_reports_drift(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    root, source = tmp_path / "vault", tmp_path / "source"
+    root.mkdir()
+    source.mkdir()
+    target = "raw/sources/file/docs"
+    io_path(source / "a.md").write_bytes(b"# indexed\n")
+    store = Store(root)
+    preview = sync(store, target=target, source=source)
+    assert sync(store, target=target, source=source, apply=preview["plan_hash"])["ok"]
+
+    code = main(["raw", "verify", "--root", str(root), "--target", "raw/sources/../wiki"])
+    assert code == 2 and json.loads(capsys.readouterr().out)["code"] == "invalid_mirror"
+
+    io_path(root / target / "a.md").write_bytes(b"changed on disk\n")
+    code = main(["raw", "verify", "--root", str(root)])
+    result = json.loads(capsys.readouterr().out)
+    assert code == 2 and result["ok"] is False
+    assert result["changed_indexed_paths"] == [f"{target}/a.md"]
+    assert result["mirrors"][0]["drift"] == ["a.md"]
+
+
+def test_archive_verify_reports_missing_raw_dependencies(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    root = tmp_path / "vault"
+    root.mkdir()
+    page = root / "wiki/global/history.md"
+    page.parent.mkdir(parents=True)
+    dependency = "raw/sources/file/docs/missing.md"
+    page.write_text(f"---\nsources: [{dependency}]\n---\n# History\n", encoding="utf-8")
+    store = Store(root)
+    archive_plan = store.execute([{"op": "archive", "paths": ["wiki/global/history.md"], "reason": "deprecated"}])
+    assert store.execute(confirm_plan_id=archive_plan["plan_id"])["ok"]
+
+    code = main(["archive", "verify", "--root", str(root)])
+    result = json.loads(capsys.readouterr().out)
+    assert code == 0 and result["missing_raw_dependencies"] == [dependency]
+
+
+def test_doctor_runs_without_vault_and_keeps_executable_field(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("LLM_WIKI_CONFIG_DIR", str(tmp_path / "no-config"))
+    assert main(["doctor"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["ok"] is True
+    assert result["executable"] == sys.executable
+
+
+def test_review_artifacts_deduplicate_and_mark_unsupported_rebindings() -> None:
+    report = {
+        "changes": [
+            {"path": "a.md", "change_kind": "body_changed"},
+            {"path": "b.md", "change_kind": "body_changed"},
+            {"path": "c.md", "change_kind": "body_changed"},
+            {"path": "d.md", "change_kind": "body_changed"},
+        ],
+        "conflicts": [
+            {"page": "wiki/global/page.md", "path": "a.md", "reason": "referenced"},
+            {"page": "wiki/global/page.md", "path": "a.md", "reason": "referenced"},
+            {"page": "wiki/global/fact.md", "path": "b.md", "reason": "referenced", "short_id": "M-001"},
+            {"page": "wiki/global/locked.md", "path": "c.md", "reason": "referenced", "locked_fields": True},
+            {"page": "wiki/entities/shared-specs/general/specs/common/rule.md", "path": "d.md",
+             "reason": "referenced"},
+        ],
+    }
+    suggestions, review = _review_artifacts(report)
+    rows = review["body_changed"]
+
+    assert suggestions == [{"page": "wiki/global/page.md", "path": "a.md", "to": "a.md"}]
+    assert len(rows) == 4
+    assert next(row for row in rows if row["page"].endswith("fact.md"))["blocked_by"] == ["short_id"]
+    assert next(row for row in rows if row["page"].endswith("locked.md"))["blocked_by"] == ["locked_fields"]
+    assert next(row for row in rows if row["page"].endswith("rule.md"))["blocked_by"] == ["spec_path"]
+
+
+def test_read_only_verify_and_doctor_cli_keep_stdout_json(tmp_path: Path, capfd: pytest.CaptureFixture[str]) -> None:
+    root = tmp_path / "vault"
+    root.mkdir()
+    assert main(["index", "build", "--root", str(root), "--scope", "all"]) == 0
+    output = capfd.readouterr()
+    assert json.loads(output.out)["ok"] is True
+    assert "index build: started scopes=3" in output.err and "index: complete scopes=3 pages=0 elapsed=" in output.err
+
+    def snapshot() -> dict[str, bytes]:
+        return {path.relative_to(root).as_posix(): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+
+    before = snapshot()
+    assert main(["raw", "verify", "--root", str(root)]) == 0
+    raw_result = capfd.readouterr()
+    assert json.loads(raw_result.out)["ok"] is True and raw_result.err == ""
+    assert main(["verify", "--root", str(root)]) == 0
+    verify_result = capfd.readouterr()
+    assert json.loads(verify_result.out)["ok"] is True and verify_result.err == ""
+    assert snapshot() == before
+
+    assert main(["doctor", "--root", str(root)]) == 0
+    doctor = json.loads(capfd.readouterr().out)
+    assert doctor.get("version_drift_warning") is None
+    assert "raw_verify" in doctor["capabilities"]
 
 
 def test_raw_sync_cli_errors_use_public_contract(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

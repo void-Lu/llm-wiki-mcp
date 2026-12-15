@@ -10,12 +10,14 @@ from io import BytesIO
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import stat
 import time
 from typing import Any, TYPE_CHECKING
+from collections.abc import Callable
 import unicodedata
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 from uuid import uuid4
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
@@ -38,9 +40,9 @@ from engine.files import (
     vault_lock,
 )
 from engine.index import documents, _raw_ignored
-from engine.markdown import parse
-from engine.mutations import Batch, references, source_list
-from engine.crawler_manifest import inventory
+from engine.markdown import parse, structural_text
+from engine.mutations import Batch, references, source_list, spec_path
+from engine.crawler_manifest import body_sha256, change_metadata, inventory
 
 if TYPE_CHECKING:
     from engine.store import Store
@@ -155,8 +157,7 @@ def validate_record(root: Path, record: Data) -> None:
         backup_staged = Privacy.path(root, backup["staged"])
         backup_match = STAGED.fullmatch(backup_staged.name)
         check(
-            set(backup) == {"hash", "path", "staged"}
-            and backup["path"] == backup_path.relative_to(root).as_posix()
+            backup["path"] == backup_path.relative_to(root).as_posix()
             and backup_staged.parent == backup_path.parent
             and backup_match is not None
             and backup_match[1] == record["operation_id"],
@@ -166,14 +167,20 @@ def validate_record(root: Path, record: Data) -> None:
     check(
         all(_hash(value) for value in meta["files"].values()), "invalid_commit_manifest"
     )
+    active = False
     for item in record["files"]:
+        if item["path"].startswith("wiki/"):
+            check(item["path"].endswith(".md") and not spec_path(item["path"])
+                  and _hash(item["base_hash"]) and _hash(item["intended_hash"]), "invalid_commit_manifest")
+            active = True
+            continue
         check(
             item["path"].startswith(target + "/")
             and item["base_hash"] == meta["files"].get(item["path"][len(target) + 1 :]),
             "invalid_commit_manifest",
         )
     check(
-        record["affected_scopes"] == (["raw"] if record["files"] else []),
+        record["affected_scopes"] == (["active", "raw"] if active else ["raw"] if record["files"] else []),
         "invalid_commit_manifest",
     )
 
@@ -296,15 +303,18 @@ def snapshot(
     legacy: Data = {}
     if profile == "manifest":
         ids, roots, legacy = inventory(files, source_root_name=source.name)
+        moved_from, body_hashes = change_metadata(files)
     else:
         check(profile in SYNC_PROFILES and profile == "markdown")
         ids = {}
+        moved_from, body_hashes = {}, {}
         for name, data in files.items():
             check(
                 name.lower().endswith(".md") and data.decode("utf-8-sig").strip(),
                 "incomplete_snapshot",
             )
             ids[name] = fingerprint(name)
+            body_hashes[name] = body_sha256(data)
     return (
         files,
         dict(
@@ -312,12 +322,106 @@ def snapshot(
             source=fingerprint(str(source_path)),
             roots=roots,
             ids=ids,
+            moved_from=moved_from,
+            body_sha256=body_hashes,
         ),
         legacy,
     )
 
 
-def references_to(root: Path, target: str, changes: Data) -> list[Data]:
+def _rebind(root: Path, target: str, decisions: list[Data], changes: Data, new: Data,
+            batch: Batch) -> Data:
+    grouped: dict[str, Data] = {}
+    for row in decisions:
+        check(isinstance(row, dict) and set(row) == {"page", "path", "to"}, "invalid_sources")
+        path, name, dest = row["page"], row["path"], row["to"]
+        check(isinstance(path, str) and isinstance(name, str) and name in changes
+              and changes[name]["old"] is not None and name not in grouped.setdefault(path, {})
+              and (dest is None or (isinstance(dest, str) and dest in new and dest.endswith(".md"))),
+              "invalid_sources")
+        grouped[path][name] = dest
+
+    result: Data = {}
+    for doc in documents(root, "active"):
+        if doc.path not in grouped:
+            continue
+        check(doc.path.endswith(".md") and not spec_path(doc.path), "invalid_sources")
+        page = parse(doc.data.decode("utf-8-sig"))
+        meta = page.metadata
+        found = source_list(page)
+        hashes = meta.get("source_hashes", {})
+        check(isinstance(hashes, dict) and not meta.get("locked_fields"), "invalid_sources")
+        mapping = grouped.pop(doc.path)
+        replacements = {target + "/" + n: target + "/" + d if d else None for n, d in mapping.items()}
+        sources = meta.get("sources", [])
+        found.update(hashes)
+        cited = key(unquote("\n".join(references(page))).replace("\\", "/"))
+        body = page.body
+        # Only rewrite standalone citations. Ambiguous prose stays visible to the conflict scan.
+        visible = structural_text(body)
+        for section in reversed(page.sections):
+            if section.level != 2 or section.title != "References":
+                continue
+            lines = body[section.start:section.end].splitlines(keepends=True)
+            masked = visible[section.start:section.end].splitlines(keepends=True)
+            for i, line in enumerate(lines):
+                if not masked[i].strip():
+                    continue
+                match = re.fullmatch(r"\s*(?:[-*+] +)?(?:\[[^\]]*\]\(|[<`])?(raw/.+?)(?:[)>`])?\s*", line)
+                if not match or (old := unquote(match[1])) not in replacements:
+                    continue
+                found.add(old)
+                dest = replacements[old]
+                if dest != old:
+                    encoded = quote(dest, safe="/:@!$&'()*+,;=-._~") if dest else ""
+                    lines[i] = line[:match.start(1)] + encoded + line[match.end(1):] if dest else ""
+            body = body[:section.start] + "".join(lines) + body[section.end:]
+        check(replacements.keys() <= found, "invalid_sources")
+        kept = [s for s in sources if s not in replacements]
+        updated = {s: h for s, h in hashes.items() if s not in replacements}
+        accepted: dict[str, str] = {}
+        for name, dest in mapping.items():
+            previous = hashes.get(target + "/" + name)
+            check(previous is None or str(previous).removeprefix("sha256:") == changes[name]["old"],
+                  "invalid_sources")
+            if dest is None:
+                meta["review_required"] = True
+                continue
+            full = target + "/" + dest
+            if dest != name and changes.get(dest, {}).get("old") and (
+                full in found or key(full) in cited
+            ):
+                check(mapping.get(dest) == dest, "invalid_sources")
+            check(full not in updated or str(updated[full]).removeprefix("sha256:") == new[dest],
+                  "invalid_sources")
+            if full not in kept:
+                kept.append(full)
+            updated[full] = new[dest]
+            accepted[dest] = new[dest]
+        meta.update(sources=kept, source_hashes=updated)
+        header = yaml.safe_dump(meta, allow_unicode=True, sort_keys=False)
+        data = f"---\n{header}---\n{body}".encode()
+        batch.read_set[doc.path] = digest(doc.data)
+        batch.changes[doc.path] = data
+        actions = [
+            dict(path=n, action="detach") if d is None else
+            dict(path=n, action="refresh" if n == d else "move", to=d)
+            for n, d in mapping.items()
+        ]
+        result[doc.path] = dict(old=digest(doc.data), new=digest(data), decisions=actions, hashes=accepted)
+    check(not grouped, "invalid_sources")
+    return result
+
+
+def references_to(
+    root: Path,
+    target: str,
+    changes: Data,
+    bindings: Data | None = None,
+    pages: Data | None = None,
+    *,
+    ignore_archive_references: bool = False,
+) -> list[Data]:
     affected = {key(target + "/" + n): n for n in changes}
     conflicts = []
 
@@ -338,37 +442,42 @@ def references_to(root: Path, target: str, changes: Data) -> list[Data]:
                 expected = {key(path): value for path, value in source_hashes.items()}.get(full)
                 change = changes[name]
                 if (
-                    change["old"] is None
+                    (change["old"] is None or (
+                        not matching_fact and name in (bindings or {}).get(path, {}).get("hashes", {})
+                    ))
                     and expected
                     and str(expected).removeprefix("sha256:") == change["new"]
                 ):
                     continue
-                conflict = dict(path=name, page=path, reason="referenced")
+                conflict: Data = dict(path=name, page=path, reason="referenced")
                 if matching_fact:
                     conflict["short_id"] = matching_fact
+                if page.metadata.get("locked_fields"):
+                    conflict["locked_fields"] = True
                 conflicts.append(conflict)
 
     if affected:
         for doc in documents(root, "active"):
             if doc.path.lower().endswith(".md"):
-                page_refs(doc.path, doc.data)
-        for manifest, bundle in bundles(root):
-            if bundle.manifest.restorable:
-                deps = set(bundle.manifest.dependencies) | set(bundle.members)
-                for item in bundle.manifest.items:
-                    deps.update(item.dependencies)
-                for dep in deps:
-                    if key(dep) in affected:
-                        conflicts.append(
-                            dict(
-                                path=affected[key(dep)],
-                                page=manifest,
-                                reason="archive_dependency",
+                page_refs(doc.path, (pages or {}).get(doc.path, doc.data))
+        if not ignore_archive_references:
+            for manifest, bundle in bundles(root):
+                if bundle.manifest.restorable:
+                    deps = set(bundle.manifest.dependencies) | set(bundle.members)
+                    for item in bundle.manifest.items:
+                        deps.update(item.dependencies)
+                    for dep in deps:
+                        if key(dep) in affected:
+                            conflicts.append(
+                                dict(
+                                    path=affected[key(dep)],
+                                    page=manifest,
+                                    reason="archive_dependency",
+                                )
                             )
-                        )
-                for path, data in bundle.members.items():
-                    if path.startswith("wiki/") and path.lower().endswith(".md"):
-                        page_refs(manifest, data)
+                    for path, data in bundle.members.items():
+                        if path.startswith("wiki/") and path.lower().endswith(".md"):
+                            page_refs(manifest, data)
     return conflicts
 
 
@@ -478,7 +587,12 @@ def plan(
     profile: str | None,
     adopt: bool,
     restore: str | None,
+    rebind: list[Data] | None = None,
+    ignore_archive_references: bool | None = None,
 ) -> tuple[Data, Batch, Data]:
+    if restore is not None and (ignore_archive_references is True or rebind):
+        raise EngineError("invalid_command")
+    ignore_archive_references = restore is None and ignore_archive_references is not False
     validate_target(target)
     states = registry(root)
     check(
@@ -592,13 +706,19 @@ def plan(
     validate_names(current.keys() | desired.keys())
     new = hashes(desired)
     changes = difference(old, new)
-    conflicts.extend(references_to(root, target, changes))
+    batch = Batch(results=["committed"])
+    bindings = _rebind(root, target, rebind, changes, new, batch) if rebind else {}
+    conflicts.extend(references_to(
+        root, target, changes, bindings, batch.changes,
+        ignore_archive_references=ignore_archive_references,
+    ))
     scope = after or base
     if scope is None:
         raise EngineError("invalid_mirror")
     moves = {
         v: n for n, v in (base or {}).get("ids", adoption_ids).items()
     }
+    unknown_owner_paths = {row["path"] for row in conflicts if row.get("reason") == "unknown_owner"}
     details = []
     groups: dict[str, Data] = {}
     for n in sorted(old.keys() | new.keys()):
@@ -611,7 +731,21 @@ def plan(
         if n in changes:
             action = "delete" if n not in new else "add" if n not in old else "update"
             row["removed"] += action == "delete"
-            previous = moves.get((after or {}).get("ids", {}).get(n))
+            previous = (after or {}).get("moved_from", {}).get(n) or moves.get(
+                (after or {}).get("ids", {}).get(n)
+            )
+            old_path = previous or n
+            old_bytes = current.get(old_path)
+            new_bytes = desired.get(n)
+            old_body = body_sha256(old_bytes) if old_bytes is not None and old_path not in unknown_owner_paths else None
+            new_body = ((after or {}).get("body_sha256", {}).get(n) or body_sha256(new_bytes)
+                        if new_bytes is not None else None)
+            change_kind = (
+                "deprecated" if legacy.get(n) == "deprecated" else "deleted"
+                if n not in new else "added" if old_bytes is None else
+                "moved_only" if previous and previous != n and old_body == new_body else
+                "body_changed" if old_body != new_body else "metadata_only"
+            )
             details.append(
                 dict(
                     path=n,
@@ -619,6 +753,9 @@ def plan(
                     action=action,
                     reason=legacy.get(n, "restore" if restore else action),
                     **changes[n],
+                    change_kind=change_kind,
+                    old_body_sha256=old_body,
+                    new_body_sha256=new_body,
                     **({"moved_from": previous} if previous and previous != n else {}),
                 )
             )
@@ -639,9 +776,14 @@ def plan(
             unchanged=len(old.keys() & new.keys())
             - sum(d["action"] == "update" for d in details),
             conflicts=len(conflicts),
+            by_change_kind=dict(Counter(d["change_kind"] for d in details)),
         ),
         conflicts=conflicts,
     )
+    if bindings:
+        report["rebindings"] = bindings
+    if ignore_archive_references:
+        report["archive_references_skipped"] = True
     if conflicts:
         return dict(report, code="mirror_conflict"), Batch(), {}
     if after == base and not changes:
@@ -662,12 +804,15 @@ def plan(
     next_state = dict(
         version=2, target=target, baseline=after, undo=undo, input_hash=source_hash
     )
+    if bindings:
+        next_state["rebindings"] = bindings
+    if ignore_archive_references:
+        next_state["ignore_archive_references"] = True
     report["plan_hash"] = fingerprint(
         [str(root), source_hash, adopt, restore, state, next_state, report]
     )
     if archive_data is not None:
         next_state["_backup_data"] = archive_data
-    batch = Batch(results=["committed"])
     for n in sorted(changes, key=lambda n: n not in new):
         batch.changes[target + "/" + n] = desired.get(n)
         batch.read_set[target + "/" + n] = old.get(n)
@@ -699,6 +844,9 @@ def sync(
     adopt: bool = False,
     restore: str | None = None,
     apply: str | None = None,
+    rebind: list[Data] | None = None,
+    ignore_archive_references: bool | None = None,
+    progress: Callable[[str, int, int, float], None] | None = None,
 ) -> Data:
     root = store.root
     backup_staged: Path | None = None
@@ -708,7 +856,15 @@ def sync(
         ):
             check(read(Privacy.path(root, PENDING)) is None, "recovery_pending")
             args = (root, target, source, profile, adopt, restore)
-            report, batch, state = plan(*args)
+            planning_started = time.perf_counter()
+            if progress:
+                progress("planning", 0, 0, 0.0)
+            report, batch, state = plan(
+                *args, rebind=rebind, ignore_archive_references=ignore_archive_references
+            )
+            if progress:
+                progress("planned", report.get("counts", {}).get("after", 0),
+                         len(report.get("changes", [])), time.perf_counter() - planning_started)
             if apply is not None:
                 check(report.get("plan_hash") == apply, "plan_base_mismatch")
             store._validate_projection(batch)
@@ -755,7 +911,7 @@ def sync(
                 results=batch.results,
                 files=[],
                 sync=sync_data,
-                affected_scopes=["raw"] if batch.changes else [],
+                affected_scopes=["active", "raw"] if state.get("rebindings") else ["raw"] if batch.changes else [],
             )
             state["transition"] = fingerprint(
                 [
@@ -776,7 +932,13 @@ def sync(
                     )
                 verify(root, record, before=True)
 
+            if progress:
+                progress("publishing", len(batch.changes), len(batch.changes), 0.0)
+            publishing_started = time.perf_counter()
             result = store._publish(batch, record, payload, recheck)
+            if progress:
+                progress("published", len(batch.changes), len(batch.changes),
+                         time.perf_counter() - publishing_started)
             if result.get("status") == "recovery_pending":
                 error = PublicError.from_payload(
                     result, fallback_code="recovery_pending"
@@ -848,7 +1010,10 @@ def verify(
     )
     state = saved["state"]
     check(state["target"] == target and state["operation"] == record["operation_id"])
+    ignore_archive_references = state.get("ignore_archive_references", False)
+    check(type(ignore_archive_references) is bool, "invalid_commit_manifest")
     undo = state.get("undo")
+    check(not (undo is None and ignore_archive_references), "invalid_commit_manifest")
     backup = meta.get("backup")
     if undo is not None:
         if "members" in undo:
@@ -873,7 +1038,26 @@ def verify(
         )
     expected = dict(meta["files"])
     changes = {}
+    bindings = state.get("rebindings", {})
+    check(isinstance(bindings, dict), "invalid_commit_manifest")
+    pages = {}
     for item in record["files"]:
+        page_path = item["path"]
+        if page_path.startswith("wiki/"):
+            check(page_path in bindings and isinstance(bindings[page_path], dict),
+                  "invalid_commit_manifest")
+            binding = bindings[page_path]
+            check(binding.get("old") == item["base_hash"] and binding.get("new") == item["intended_hash"],
+                  "invalid_commit_manifest")
+            data = read(Privacy.path(root, page_path))
+            if digest(data) != binding["new"]:
+                check(not finished and digest(data) == binding["old"], "recovery_hash_conflict")
+                data = read(Privacy.path(root, item["staged"]))
+            elif before:
+                raise EngineError("plan_base_mismatch")
+            check(digest(data) == binding["new"], "staged_hash_conflict")
+            pages[page_path] = data
+            continue
         check(item["path"].startswith(target + "/"))
         n = item["path"][len(target) + 1 :]
         check(expected.get(n) == item["base_hash"])
@@ -886,7 +1070,11 @@ def verify(
         fingerprint([meta["files"], expected, meta["outside"], meta["previous"]])
         == state["transition"]
     )
-    check(not references_to(root, target, changes), "mirror_conflict")
+    check(pages.keys() == bindings.keys(), "invalid_commit_manifest")
+    check(not references_to(
+        root, target, changes, bindings, pages,
+        ignore_archive_references=ignore_archive_references,
+    ), "mirror_conflict")
     actual = hashes(
         tree(
             root, target, {item["staged"] for item in record["files"] if item["staged"]}

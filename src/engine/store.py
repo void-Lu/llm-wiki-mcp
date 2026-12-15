@@ -25,7 +25,7 @@ from engine.index import SCOPES, IndexStore, Scope, documents, is_shared_script
 from engine.markdown import parse, render
 from engine.mutations import Batch, fact_key, prepare, source_list, spec_path
 from engine.reorganize import plan_merge, plan_move
-from engine.specs import plan_specs
+from engine.specs import plan_spec_page, plan_specs
 
 PLAN_TTL = 900
 REQUEST_TTL = 86_400
@@ -221,6 +221,7 @@ class Store:
                                                self._inputs(batch, frozen_ops), batch)
                 return {"ok": True, "status": "confirmation_required", "plan_id": identifier,
                         "conflicts": sorted(batch.conflicts), "results": batch.results,
+                        **batch.details,
                         **({"unresolved_spec_references": _unresolved_spec_references(batch)}
                            if batch.unresolved_spec_references else {}),
                         **({"conflict_details": batch.conflict_details} if batch.conflict_details else {}),
@@ -239,6 +240,7 @@ class Store:
             "link_suggestions": batch.link_suggestions,
             "conflict_details": batch.conflict_details,
             "unresolved_spec_references": _unresolved_spec_references(batch),
+            "details": batch.details,
         }
         if not batch.changes:
             if key is not None:
@@ -259,17 +261,27 @@ class Store:
                 raise EngineError("invalid_spec_request")
             if not isinstance(op.get("skip_placeholders", False), bool):
                 raise EngineError("invalid_spec_request")
+            if op.get("target_path") is not None:
+                if entry != "wiki_spec:shared" or op.get("source_root") is not None:
+                    raise EngineError("invalid_spec_request")
+                return plan_spec_page(
+                    self.root, op["target_path"], op["content"],
+                    preserve_unknown_frontmatter=op.get("preserve_unknown_frontmatter", True),
+                    remove_frontmatter_keys=tuple(op.get("remove_frontmatter_keys", ())),
+                )
             return plan_specs(
                 self.root, Path(op["source_root"]).expanduser().absolute(),
                 mode=op["mode"], project=op.get("project", ""), exclude_paths=tuple(op.get("exclude_paths", ())),
                 skip_placeholders=op.get("skip_placeholders", False),
             )
         if kind in {"archive", "restore"} and len(ops) == 1:
+            details = {}
             if kind == "archive":
                 attachments = {path: data.encode() for path, data in op.get("attachments", {}).items()}
                 changes, inputs = plan_archive(self.root, op["paths"], attachments, op.get("reason", "manual"))
             else:
-                changes, inputs = plan_restore(self.root, op["archive_id"])
+                changes, inputs, missing, flagged = plan_restore(self.root, op["archive_id"])
+                details = {"missing_raw_dependencies": missing, "flagged_review_pages": flagged}
             read_set: dict[str, bytes | None] = dict(inputs)
             for path in changes:
                 read_set.setdefault(path, read(Privacy.path(self.root, path)))
@@ -284,7 +296,7 @@ class Store:
                         changes[doc.path] = render({**page.metadata, "review_required": True}, page.body)
             return Batch({path: data for path, data in changes.items() if data != read_set[path]},
                          {path: digest(data) for path, data in read_set.items()},
-                         ["committed"], {"lifecycle_confirmation_required"})
+                         ["committed"], {"lifecycle_confirmation_required"}, details=details)
         if kind in {"move_page", "merge_pages"}:
             if len(ops) != 1:
                 raise EngineError("invalid_operations")
@@ -335,7 +347,7 @@ class Store:
                 if not path.name.startswith(".llm-wiki-"):
                     current[path.relative_to(self.root).as_posix()] = digest(read(path))
         source = {}
-        if ops[0].get("op") == "spec":
+        if ops[0].get("op") == "spec" and ops[0].get("source_root") is not None:
             root = Path(ops[0]["source_root"]).expanduser().absolute()
             if not root.is_dir():
                 raise EngineError("plan_base_mismatch")
@@ -466,7 +478,7 @@ class Store:
                 stage_name = "raw_projection_verification"
                 staged, current, expected = raw_sync.verify(self.root, record, finished=True)
                 if scopes:
-                    self.index.verify_raw(expected)
+                    self.index.verify_raw(expected, operation_id=record["operation_id"])
                 stage_name = "baseline_publication"
                 self.fault("before_baseline")
                 stage_name = "backup_publication"
@@ -510,6 +522,7 @@ class Store:
             or not isinstance(record.get("unresolved_spec_references", []), list)
             or any(not self._valid_spec_reference(item)
                    for item in record.get("unresolved_spec_references", []))
+            or not isinstance(record.get("details", {}), dict)
         ):
             raise EngineError("invalid_commit_manifest")
         if record["entry"] == "raw_sync":
@@ -597,7 +610,8 @@ class Store:
                 **({"conflict_details": record["conflict_details"]} if record.get("conflict_details") else {}),
                 **({"link_suggestions": record["link_suggestions"]} if record.get("link_suggestions") else {}),
                 **({"unresolved_spec_references": record["unresolved_spec_references"]}
-                   if record.get("unresolved_spec_references") else {})}
+                   if record.get("unresolved_spec_references") else {}),
+                **record.get("details", {})}
 
     def _audit_rows(self):
         content = read(Privacy.path(self.root, f"{STATE}/ops.jsonl")) or b""
@@ -618,6 +632,8 @@ class Store:
         safe = {key: record[key] for key in (
             "operation_id", "request_id", "intent", "plan_id", "entry", "created_at", "results", "affected_scopes",
         )}
+        if record.get("details"):
+            safe["details"] = record["details"]
         if record.get("link_suggestions"):
             safe["link_suggestions"] = record["link_suggestions"]
         if record.get("conflict_details"):

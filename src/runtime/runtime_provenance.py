@@ -10,6 +10,7 @@ from typing import Callable, Literal
 from common.git_utils import get_git_dirty, get_git_revision
 
 BUILD_INFO_SCHEMA_VERSION = 1
+SERVER_CAPABILITIES = ("raw_sync", "raw_verify", "archive_restore_review", "spec_export", "shared_spec_page_update")
 _REVISION_PATTERN = re.compile(r"^[0-9a-f]{40,64}$", re.IGNORECASE)
 _AUTO_SOURCE_ROOT = object()
 

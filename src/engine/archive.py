@@ -21,7 +21,7 @@ from archive.archive_models import (
 )
 from common.privacy import Privacy, io_path
 from engine.files import EngineError, digest, read, scan
-from engine.markdown import parse
+from engine.markdown import parse, render
 
 BUNDLES = "archives/bundles"
 _BUNDLE = re.compile(r"archives/bundles/[0-9]{4}/(?:0[1-9]|1[0-2])/[^/]+/manifest\.yaml")
@@ -134,18 +134,40 @@ def plan_archive(
     return changes, inputs
 
 
-def plan_restore(root: Path, archive_id: str) -> tuple[dict[str, bytes | None], dict[str, bytes]]:
+def plan_restore(
+    root: Path, archive_id: str,
+) -> tuple[dict[str, bytes | None], dict[str, bytes], list[str], list[str]]:
     matches = [bundle for _, bundle in bundles(root) if bundle.manifest.archive_id == archive_id]
     if len(matches) != 1 or not matches[0].manifest.restorable:
         raise EngineError("archive_not_restorable")
     bundle = matches[0]
+    dependencies = set(bundle.manifest.dependencies) | {
+        dependency for item in bundle.manifest.items for dependency in item.dependencies
+    }
+    bundled_raw = {path for path in bundle.members if path.startswith("raw/")}
+    missing = sorted({dependency for dependency in dependencies
+                      if dependency.startswith("raw/")
+                      and dependency not in bundled_raw
+                      and not io_path(Privacy.path(root, dependency)).is_file()})
     changes: dict[str, bytes | None] = {}
+    flagged: list[str] = []
     for path, data in bundle.members.items():
         current = read(Privacy.path(root, path))
         if current is not None and current != data:
             raise EngineError("restore_target_conflict")
         changes[path] = data
-    return changes, bundle.read_set
+    for item in bundle.manifest.items:
+        if (item.kind != "knowledge" or not item.original_path.startswith("wiki/")
+                or not item.original_path.lower().endswith(".md")
+                or not set(item.dependencies).intersection(missing)):
+            continue
+        archived_page = changes.get(item.original_path)
+        if archived_page is None:
+            raise EngineError("archive_manifest_invalid")
+        page = parse(archived_page.decode("utf-8"))
+        changes[item.original_path] = render({**page.metadata, "review_required": True}, page.body)
+        flagged.append(item.original_path)
+    return changes, bundle.read_set, missing, sorted(flagged)
 
 
 def plan_purge(root: Path, archive_id: str) -> tuple[dict[str, bytes | None], dict[str, bytes | None]]:
