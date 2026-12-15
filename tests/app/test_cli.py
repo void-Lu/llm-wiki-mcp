@@ -40,6 +40,16 @@ def test_cli_exposes_v2_commands() -> None:
         _parser().parse_args(["bench", "--profile", "ci", "--output-dir", "reports"])
 
 
+def test_raw_sync_profiles_are_manifest_and_markdown() -> None:
+    parser = _parser()
+    base = ["raw", "sync", "--root", "C:/vault", "--source", "C:/docs", "--target", "raw/sources/file/docs"]
+    assert parser.parse_args([*base, "--profile", "manifest"]).profile == "manifest"
+    assert parser.parse_args([*base, "--profile", "markdown"]).profile == "markdown"
+    assert parser.parse_args(base).profile is None
+    with pytest.raises(SystemExit):
+        parser.parse_args([*base, "--profile", "net" + "suite-help"])
+
+
 def test_raw_sync_cli_errors_use_public_contract(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     root, source = tmp_path / "vault", tmp_path / "empty-source"
     root.mkdir()

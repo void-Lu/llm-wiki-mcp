@@ -5,7 +5,7 @@ backend-path = ["."]
 
 [project]
 name = "llm-wiki-mcp"
-version = "2.5.0"
+version = "2.5.1"
 description = "Local MCP server for Obsidian LLM Wiki maintenance"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -13,7 +13,7 @@ license = "MIT"
 authors = [
     { name = "LLM Wiki MCP Contributors" },
 ]
-keywords = ["netsuite", "obsidian", "llm-wiki", "mcp"]
+keywords = ["obsidian", "llm-wiki", "mcp"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",

@@ -1,8 +1,8 @@
 """Read a complete local crawler export. Manifest paths are never opened."""
 
-from pathlib import PureWindowsPath
 from typing import Any
 import json
+from urllib.parse import urlparse
 
 import yaml
 
@@ -18,6 +18,28 @@ def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result = dict(pairs)
     require(len(result) == len(pairs))
     return result
+
+
+def _is_valid_http_url(value: object) -> bool:
+    if not isinstance(value, str) or not value or any(ch.isspace() for ch in value):
+        return False
+    try:
+        parsed = urlparse(value)
+    except ValueError:
+        return False
+    return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+
+
+def _is_positive_int(value: object) -> bool:
+    return type(value) is int and value > 0
+
+
+def _split_manifest_path(raw_path: str) -> tuple[str, ...]:
+    require(raw_path and raw_path == raw_path.strip() and "\x00" not in raw_path)
+    normalized = raw_path.replace("\\", "/").lstrip("/")
+    parts = tuple(normalized.split("/"))
+    require(all(part and part not in {".", ".."} for part in parts))
+    return parts
 
 
 def inventory(
@@ -49,13 +71,16 @@ def _inventory(
         if filename == "_deprecated.json":
             require(isinstance(obj["deprecated"], list))
             for item in obj["deprecated"]:
-                parts = PureWindowsPath(item["path"]).parts
-                pos = parts.index(folder)
-                require(
-                    pos > 0
-                    and parts[pos - 1]
-                    == ("_deprecated_archive" if item.get("archived") else source_root_name)
-                )
+                require(isinstance(item, dict) and isinstance(item.get("path"), str))
+                require(_is_valid_http_url(item.get("url")))
+                parts = _split_manifest_path(item["path"])
+                parent = "_deprecated_archive" if item.get("archived") else source_root_name
+                positions = [
+                    i for i in range(1, len(parts) - 1)
+                    if parts[i - 1] == parent and parts[i] == folder
+                ]
+                require(len(positions) == 1)
+                pos = positions[0]
                 rel = "/".join(parts[pos - int(bool(item.get("archived"))) :])
                 retired.setdefault(rel, set()).add(item["url"])
         elif filename == "_path_aliases.json":
@@ -75,12 +100,15 @@ def _inventory(
     for folder, pair in manifests.items():
         toc, report = pair["_toc_manifest.json"], pair["_manifest.json"]
         root, depth, tree = toc["root_url"], toc["max_depth"], toc["tree"]
+        require(type(toc["manifest_schema"]) is int and toc["manifest_schema"] == 1)
+        for manifest in (toc, report):
+            if "crawler_version" in manifest:
+                require(_is_positive_int(manifest["crawler_version"]))
+        if "crawler_version" in toc and "crawler_version" in report:
+            require(toc["crawler_version"] == report["crawler_version"])
         require(
-            toc["manifest_schema"] == 1
-            and toc["crawler_version"] == report["crawler_version"] == 13
-        )
-        require(
-            root == report["root_url"]
+            _is_valid_http_url(root)
+            and root == report["root_url"]
             and root not in roots
             and isinstance(tree, dict)
             and root in tree
@@ -101,10 +129,7 @@ def _inventory(
         )
         require(set(stats["successful_urls"]) <= tree.keys())
         for url, node in tree.items():
-            require(
-                url.startswith("https://docs.oracle.com/")
-                and 0 <= node["depth"] <= depth
-            )
+            require(_is_valid_http_url(url) and 0 <= node["depth"] <= depth)
             require(
                 isinstance(node["children"], list)
                 and set(node["children"]) <= tree.keys()

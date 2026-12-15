@@ -1,5 +1,11 @@
 # 变更记录
 
+## 2026-12-15 — v2.5.1：Raw 目录镜像通用化与跨平台加固
+
+- 将清单同步模块与 `--profile` 从 NetSuite 专用命名改为 `crawler_manifest.py` / `manifest`；移除 Oracle 域名和 `crawler_version` 固定值校验，仍要求 `manifest_schema: 1`。
+- 跨平台解析 `_deprecated.json` 中的 Windows/POSIX 相对与绝对路径，并拒绝点段穿越。`netsuite-help` 无运行时别名；若旧登记状态存在，移除对应 `.llm-wiki/raw-sync/<hash>/` 后用 `--profile manifest --adopt` 重新接管。
+- 包与五宿主插件统一升至 `2.5.1`。
+
 ## 2026-12-14 — v2.5.0：Raw 目录镜像
 
 - 新增通用 Markdown 与 NetSuite Help 清单镜像同步，需预览并确认完整差异。
