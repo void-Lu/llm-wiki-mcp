@@ -146,8 +146,8 @@ def test_adopt_and_undo(mirror):
 
 def test_cli(mirror):
     store, opts = mirror
-    p = opts["source"] / ("长" * 120) / ("b" * 100 + ".md")
-    io_path(p.parent).mkdir()
+    p = opts["source"] / ("长" * 80) / ("长" * 80) / ("b" * 100 + ".md")
+    io_path(p.parent).mkdir(parents=True)
     io_path(p).write_bytes(b"long")
 
     def run(*extra):
