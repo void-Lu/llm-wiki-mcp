@@ -76,7 +76,7 @@ test('declares an installable DSH bundle with bundled server files and no python
   assert.equal(manifest.name, 'dsh-llm-wiki')
   assert.equal(manifest.version, '2.5.0')
   assert.deepEqual(manifest.dsh.bundle, { patch: './cordis.patch.yml' })
-  const supportedVersions = '0.2.2-rc.5 || 0.2.3-alpha.2'
+  const supportedVersions = '0.2.2-rc.5 || 0.2.3-alpha.2 || 0.3.0-rc.2'
   assert.equal(manifest.engines.node, '>=24.9.0')
   assert.equal(manifest.engines.dsh, supportedVersions)
   assert.ok(Object.values(manifest.peerDependencies).every(version => version === supportedVersions))
@@ -86,7 +86,17 @@ test('declares an installable DSH bundle with bundled server files and no python
   assert.ok(manifest.files.includes('skills/llm-wiki/**'))
   // DSH loader patches use insert rows, not RFC 6902 op/path/value objects.
   assert.equal(patch.trim().replace(/\r\n/g, '\n'), [
+    '# The bundle mounts its own MCP manager only when the composition has no other',
+    '# enabled @deepseek-ai/dsh-mcp-manager row. Web and Desktop profiles already mount',
+    '# one as the mcp-manager row; a profile built from dsh-base alone, such as one',
+    '# created by \`dsh plugin add\`, does not. Mount the manager once per Host.',
     '- insert:',
+    '    - id: llm-wiki-mcp-manager',
+    "      name: '@deepseek-ai/dsh-mcp-manager'",
+    '      inject: [credentials]',
+    '      disabled: !!js >-',
+    "        [...loader.entries()].some(e => e.options.name === '@deepseek-ai/dsh-mcp-manager' && e.options.id !== 'llm-wiki-mcp-manager' && !e.disabled)",
+    '',
     '    - id: llm-wiki',
     '      name: dsh-llm-wiki',
   ].join('\n'))

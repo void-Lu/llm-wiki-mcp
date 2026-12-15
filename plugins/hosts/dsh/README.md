@@ -33,12 +33,14 @@ uvx --python ">=3.11" --with-requirements "/path/to/assembled/dsh/server/constra
 
 ## Install in an isolated profile
 
-Use the assembled DSH output directory as the local package path. To create
-a fresh profile, start from the built-in `web` template, which supplies the
-MCP manager and local credentials service.
+Use the assembled DSH output directory as the local package path. A profile
+created by `dsh plugin` is built from `dsh-base`, which supplies the credentials
+and skill services but no MCP manager. The bundle therefore inserts its own
+`llm-wiki-mcp-manager` row, which stays disabled when the composition already
+has an enabled `@deepseek-ai/dsh-mcp-manager` row, such as the `mcp-manager`
+row of the `web` template or the Desktop profile.
 
 ```sh
-dsh --profile wiki-check --from-default-profile web --dump-config
 dsh plugin --profile wiki-check add "file:/path/to/assembled/dsh"
 dsh --profile wiki-check
 ```
@@ -47,10 +49,9 @@ The `file:` dependency lets pnpm resolve the bundle's peers from the DSH
 profile. Passing a bare directory can link the package outside that resolution
 context.
 
-For an existing app profile that provides `mcpManager` and `skills`, use the
-`plugin add` step directly. The default `tui` and `headless` templates in
-`0.2.2-rc.5` omit the MCP manager. A custom profile can provide it using the
-same credentials and MCP manager rows as `dsh --profile web --dump-default-config`.
+For an existing app profile, use the `plugin add` step directly. Profiles
+that already mount the MCP manager keep their own row, and the bundle's
+manager row stays disabled there.
 On Windows, if `dsh` is absent from `PATH`, the desktop installer includes
 `resources/runtime/cli/bin/dsh.cmd` under its installation directory.
 
@@ -101,7 +102,8 @@ The bundle and profile format follow DSH's
 
 ## Runtime compatibility
 
-The DSH engine and peers accept `0.2.2-rc.5` and `0.2.3-alpha.2`. Run them with
+The DSH engine and peers accept `0.2.2-rc.5`, `0.2.3-alpha.2`, and
+`0.3.0-rc.2`. Run them with
 matching peer versions from the same DSH release. The former requires Node
 24.9.0 or newer. The latter requires Node 24.22.3 or newer in the 24.x line,
 or 26.13.1 or newer.
@@ -113,3 +115,35 @@ bundle. In a native session that enabled the official credentials and MCP
 manager services, the plugin applied and ran its `agent/created` callback.
 The isolated model request stopped at `MISSING_CREDENTIAL`. A full model
 turn with Wiki tools and a native run on `0.2.3-alpha.2` remain open.
+
+### Local verification evidence (2026-12-15)
+
+The npm CLI reports `0.3.0-rc.2` (Node 24.22.3). The APIs the adapter uses are
+unchanged in the installed `0.3.0-rc.2` packages: `ctx.mcpManager.register`,
+`apply` from `@deepseek-ai/dsh-skill-filesystem` with `bundledSkillDir`, the
+`agent/created` payload, `agent.ctx`, and `systemPrompt.section`. With only the
+declared range widened in a copy of the bundle, disposable profiles accepted
+it without an exemption. In a Web-template profile, the plugin started the
+bundled `llm-wiki` MCP server. In an ACP profile with an added `mcp-manager`
+row, a session recorded the `plugin:dsh-llm-wiki:instructions` system section,
+listed the `llm-wiki` skill, and, once the MCP server had connected, offered
+`mcp__llm-wiki__wiki_recall`, `wiki_get`, `wiki_upsert`, `wiki_list`, and
+`wiki_spec`. The isolated model request stopped at `MISSING_CREDENTIAL`, so a
+full model turn remains open. The `wiki` profile built from `dsh-base` alone
+has no `mcp-manager` row, so the plugin cannot activate there until the
+profile provides `mcpManager`.
+
+### DSH 0.3.0 adaptation (2026-12-15)
+
+In `0.3.0-rc.2`, `dsh plugin add` initializes a profile from `dsh-base`.
+`dsh-base` mounts `credentials`, `skill`, `skill-filesystem`, and
+`mcp-resources`, but the MCP manager row `mcp-manager` is mounted only by
+`dsh-web-app` and `dsh-sdk-app`. The installed `wiki` profile contains only
+`dsh-base` and `dsh-llm-wiki`, so `llm-wiki` stayed pending for `mcpManager`.
+
+The bundle patch now inserts `llm-wiki-mcp-manager`
+(`@deepseek-ai/dsh-mcp-manager`, `inject: [credentials]`) ahead of the
+`llm-wiki` row. Its `disabled` is a `!!js` expression that is true when any
+other enabled loader entry names `@deepseek-ai/dsh-mcp-manager`, so a profile
+that already mounts the manager, such as Web or Desktop, keeps exactly one
+manager. The adapter code is unchanged.

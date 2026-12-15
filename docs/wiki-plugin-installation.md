@@ -59,7 +59,7 @@ uvx --python ">=3.11" --with-requirements $req --from $wheel llm-wiki-mcp config
 | VS Code Copilot | 支持 | 选 Copilot harness。运行 **Chat: Install Plugin from Source**，选择输出目录中的 `copilot`。 | 在 Agent Customizations 查看插件和捆绑组件，并在实际 Copilot 会话验证 MCP 工具与 Skill。[VS Code 插件安装](https://code.visualstudio.com/docs/agent-customization/agent-plugins#install-a-plugin-from-source) |
 | Google Antigravity CLI | 支持 | `agy plugin install "$wikiPluginBundle/antigravity"`。 | 用 `agy plugin validate --strict`、`agy plugin list` 和新会话确认 MCP 工具与 Skill。[Antigravity 插件](https://antigravity.google/docs/plugins) |
 | Google Antigravity for VS Code | 暂缓支持 | — | 扩展 1.13.0 实测虽能加载 hook 与 skill，但未向模型暴露插件内置 MCP 工具；本方案不采用写死绝对路径的用户级配置兜底，该入口交由后续流程跟进。 |
-| DeepSeek Harness | 支持 | 新建 profile 时，先用 `dsh --profile wiki --from-default-profile web --dump-config` 从 Web 模板初始化，再执行 `dsh plugin --profile wiki add "file:$wikiPluginBundle/dsh"` 和 `dsh --profile wiki`。已有 `mcpManager` 与 `skills` 的应用 profile 可直接添加。 | 用 `dsh --profile wiki --dump-config` 核对配置层。版本范围与 `dsh.cmd` 路径见生成包中的 `dsh/README.md`。[DSH profile bundle](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/develop/basic/publish.md) |
+| DeepSeek Harness | 支持 | 直接执行 `dsh plugin --profile wiki add "file:$wikiPluginBundle/dsh"` 和 `dsh --profile wiki`。由 `dsh plugin` 创建的 profile 基于 `dsh-base`，本身不挂载 MCP manager；bundle 会插入 `llm-wiki-mcp-manager` 行，若 profile（如 Web 模板或 Desktop）已挂载 MCP manager，该行保持禁用。已有应用 profile 可直接添加。 | 用 `dsh --profile wiki --dump-config` 核对配置层。版本范围与 `dsh.cmd` 路径见生成包中的 `dsh/README.md`。[DSH profile bundle](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/develop/basic/publish.md) |
 
 ## 验证一次实际会话
 
