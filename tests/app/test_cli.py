@@ -40,6 +40,20 @@ def test_cli_exposes_v2_commands() -> None:
         _parser().parse_args(["bench", "--profile", "ci", "--output-dir", "reports"])
 
 
+def test_raw_sync_cli_errors_use_public_contract(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    root, source = tmp_path / "vault", tmp_path / "empty-source"
+    root.mkdir()
+    source.mkdir()
+    code = main([
+        "raw", "sync", "--root", str(root), "--source", str(source),
+        "--target", "raw/sources/file/example",
+    ])
+    result = json.loads(capsys.readouterr().out)
+    assert code == 2 and result["code"] == "incomplete_snapshot"
+    assert result["message"] and isinstance(result["retryable"], bool)
+    assert result["correlation_id"] and result["status"] == "blocked"
+
+
 def test_eval_arguments_make_raw_scope_explicit() -> None:
     from retrieval.retrieval_eval_dataset import load_retrieval_dataset
 

@@ -804,6 +804,14 @@ class IndexStore:
             return fresh, fingerprint_value
         return stored is not None and stored[0] == current, current
 
+    def verify_raw(self, expected: dict[str, str]) -> None:
+        conn = sqlite3.connect(io_path(self.path("raw")))
+        try:
+            if dict(conn.execute("SELECT page_path,content_hash FROM pages")) != expected:
+                raise EngineError("raw_index_mismatch")
+        finally:
+            conn.close()
+
     def publish(
         self,
         scopes: tuple[Scope, ...],
@@ -859,7 +867,7 @@ class IndexStore:
                     decoded_raw_term_df is None or any(value > len(docs) for value in decoded_raw_term_df.values())
                 )
                 scope_force = force or rebuild_schema
-                if (version == INDEX_SCHEMA_VERSION and not scope_force and not raw_term_df_missing
+                if (version == INDEX_SCHEMA_VERSION and not rebuild_schema and (not force or bool(operation_id)) and not raw_term_df_missing
                         and current == meta.get("fingerprint") and operation_id == meta.get("operation_id")):
                     continue
                 self._project(conn, scope, docs, bundles_rows, now, scope_force, self.root,
@@ -982,7 +990,13 @@ class IndexStore:
                    reason=excluded.reason,restorable=excluded.restorable,replaced_by=excluded.replaced_by""",
                 bundles_rows,
             )
-        for archive_id, page_path in changed:
+        if force and scope == "raw":
+            # Avoid one full FTS scan per file during a complete Raw rebuild.
+            for table in ("passages", "passages_fts", "entity_aliases", "graph_edges", "facts_fts", "facts", "pages"):
+                conn.execute(f"DELETE FROM {table}")
+            raw_term_df = {}
+            old.clear()
+        for archive_id, page_path in changed & old.keys():
             if scope == "raw" and raw_term_df:
                 old_terms = {
                     term

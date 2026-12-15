@@ -45,7 +45,7 @@ uv run llm-wiki-mcp-server
 | 旧命令/能力 | v2 处理 |
 | --- | --- |
 | `bench`、`retrieval-eval` | 使用 `eval --root ... --dataset ... --manifest ... --output-dir ...`；先在隔离副本显式运行 `index build`。 |
-| `raw-replace plan/apply/recover` | 不再整树覆盖或重绑旧来源。保留旧 Raw 路径以供读取，把新材料作为新的 Raw snapshot 摄入，并按需创建新页面声明来源关系。 |
+| `raw-replace plan/apply/recover` | 已退役，旧 `raw-replace` 不再整树覆盖或重绑旧来源。v2.5.0 的目录镜像同步仅作用于显式登记并经预览确认的 `raw/sources/file/<目录>`。 |
 | 旧 repair、rebuild、migration 内部命令 | 使用 `recover` 处理 pending commit，使用 `index build|update|status` 管理派生索引；无 v2 对应语义的旧批量内部维护命令已删除。 |
 
 `bench` 和 `retrieval-eval` 在 2.0.0 已删除，不是 CLI 别名。旧 `raw-replace` 计划不能继续执行。切换前先停止 v1 写入方并核对所有旧 pending 操作；不要把生产 Vault 作为试运行目录。
@@ -56,12 +56,19 @@ CLI 的 `--vault <name>` 选择用户配置中的逻辑 Vault，`--root <absolut
 
 ## CLI
 
+v2.5.0 增加登记目录镜像。预览后必须提交返回的摘要。首次接管已有目录需显式传入 `--adopt`。通用输入是完整 Markdown 目录，NetSuite 导出使用 `--profile netsuite-help`。撤销最近一次同步也先预览，再确认。示例均需指向隔离或已批准的 Vault。
+
+
 ```text
 llm-wiki-mcp init --vault <name> --root <absolute-path> [--default]
 llm-wiki-mcp status [--vault <name> | --root <absolute-path>]
 llm-wiki-mcp recover [--vault <name> | --root <absolute-path>]
 llm-wiki-mcp index build|update|status [--scope active|raw|archive|all]
 llm-wiki-mcp bulk-import <dir> --mode index-first [--project <slug>] [--no-copy]
+llm-wiki-mcp raw sync --root <vault> --source <directory> --target raw/sources/file/<directory> [--profile markdown|netsuite-help] [--adopt] --dry-run
+llm-wiki-mcp raw sync --root <vault> --source <directory> --target raw/sources/file/<directory> [--profile markdown|netsuite-help] [--adopt] --apply <plan_hash>
+llm-wiki-mcp raw sync --root <vault> --target raw/sources/file/<directory> --restore <operation_id> --dry-run
+llm-wiki-mcp raw sync --root <vault> --target raw/sources/file/<directory> --restore <operation_id> --apply <plan_hash>
 llm-wiki-mcp lint [--contradictions] [--emit-repair-plan] [--out <path>] [--vault <name> | --root <absolute-path>]
 llm-wiki-mcp eval --root <copy> --dataset <cases.jsonl> --manifest <manifest.json> [--output-dir <reports>]
 llm-wiki-mcp archive verify|purge ...

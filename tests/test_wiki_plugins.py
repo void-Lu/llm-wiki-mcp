@@ -348,7 +348,7 @@ def test_builder_rejects_dirty_git_tree_by_default_and_allows_override(
 def test_all_host_manifests_match_package_version() -> None:
     package = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     version = tomllib.loads(package)["project"]["version"]
-    assert version == "2.4.0"
+    assert version == "2.5.0"
     for host in HOSTS:
         manifest = json.loads((ROOT / "plugins" / "hosts" / host / MANIFEST_PATHS[host])
                               .read_text(encoding="utf-8"))
@@ -382,7 +382,7 @@ def test_run_cli_resolves_bundled_wheel_and_falls_back_to_path(tmp_path: Path) -
     script = plugin / "skills" / "llm-wiki" / "scripts" / "run_cli.py"
     server = plugin / "server"
     server.mkdir(parents=True)
-    wheel = server / "llm_wiki_mcp-2.4.0-py3-none-any.whl"
+    wheel = server / "llm_wiki_mcp-2.5.0-py3-none-any.whl"
     wheel.touch()
     constraints = server / "constraints.txt"
     constraints.touch()
@@ -1169,14 +1169,14 @@ def test_check_plugin_drift_detects_matching_and_stale_wheels(tmp_path: Path) ->
     ).stdout.strip()
 
     plugin_dir = tmp_path / "installed-plugin"
-    wheel_path = plugin_dir / "server" / "llm_wiki_mcp-2.4.0-py3-none-any.whl"
+    wheel_path = plugin_dir / "server" / "llm_wiki_mcp-2.5.0-py3-none-any.whl"
     wheel_path.parent.mkdir(parents=True)
 
     with zipfile.ZipFile(wheel_path, "w") as archive:
         archive.writestr("_build_info.py", f'REVISION = "{head}"\nDIRTY = False\nSCHEMA_VERSION = 1\n')
     fresh = BUILDER.check_plugin_drift(repo, plugin_dir)
     assert fresh["ok"] is True
-    assert fresh["wheels"] == [{"wheel": "server/llm_wiki_mcp-2.4.0-py3-none-any.whl",
+    assert fresh["wheels"] == [{"wheel": "server/llm_wiki_mcp-2.5.0-py3-none-any.whl",
                                 "revision": head, "dirty": False, "stale": False}]
 
     with zipfile.ZipFile(wheel_path, "w") as archive:

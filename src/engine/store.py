@@ -18,6 +18,7 @@ from app.public_contracts import emit_diagnostic
 from common.entity_layout import DEFAULT_ENTITY_CATEGORIES, is_entity_category_slug
 from common.privacy import Privacy, io_path
 from common.privacy_policy import normalize_vault_relative
+from engine import raw_sync
 from engine.archive import plan_archive, plan_purge, plan_restore, read_bundle
 from engine.files import PENDING, STAGED, STATE, EngineError, check_directory, digest, read, replace, scan, stage, vault_lock
 from engine.index import SCOPES, IndexStore, Scope, documents, is_shared_script
@@ -44,16 +45,21 @@ def _error(code: str, *, status: str = "failed") -> dict[str, Any]:
     return {"ok": False, "status": status, "code": code}
 
 
-def _pending_error(record: dict[str, Any], exc: BaseException | None = None) -> dict[str, Any]:
+def _pending_error(
+    record: dict[str, Any], exc: BaseException | None = None, *, stage: str = "commit_recovery",
+) -> dict[str, Any]:
     code = getattr(exc, "code", None) if exc is not None else None
     if not isinstance(code, str) or not code:
         code = "projection_repair_required"
-    return {
+    result = {
         **_error(code, status="recovery_pending"),
         "operation_id": record["operation_id"],
         "projection_state": "pending",
         "affected_scopes": record["affected_scopes"],
     }
+    if record["entry"] == "raw_sync":
+        result.update(stage=stage, disk_may_be_written=True)
+    return result
 
 
 def _scopes(changes: dict[str, bytes | None]) -> list[str]:
@@ -304,7 +310,10 @@ class Store:
             for path, data in projected.items():
                 if is_shared_script(path):
                     continue
-                page = parse(data.decode())
+                page = parse(
+                    data.decode("utf-8-sig" if scope == "raw" else "utf-8"),
+                    strict_frontmatter=scope != "raw",
+                )
                 if page.page_id is not None:
                     if page.page_id in page_ids:
                         raise EngineError("duplicate_id")
@@ -344,10 +353,19 @@ class Store:
             for item in record["files"]
         )
 
-    def _publish(self, batch: Batch, record: dict[str, Any]) -> dict[str, Any]:
+    def _publish(self, batch: Batch, record: dict[str, Any], state: bytes | None = None,
+                 recheck: Callable[[], None] | None = None) -> dict[str, Any]:
         pending = Privacy.path(self.root, PENDING)
         staged = []
         try:
+            if state is not None:
+                meta = record["sync"]
+                path = raw_sync.state_path(self.root, meta["target"])
+                temporary = stage(path, state, record["operation_id"])
+                staged.append(temporary)
+                meta.update(staged=temporary.relative_to(self.root).as_posix(), hash=digest(state))
+            else:
+                raw_sync.guard(self.root, list(batch.changes))
             for relative, data in batch.changes.items():
                 target = Privacy.path(self.root, relative)
                 temporary = stage(target, data, record["operation_id"]) if data is not None else None
@@ -361,6 +379,8 @@ class Store:
                 })
             self._verify_reads(batch)
             self.fault("before_manifest")
+            if recheck:
+                recheck()
             temporary = stage(pending, _encode(record), record["operation_id"])
             staged.append(temporary)
             replace(temporary, pending)
@@ -368,7 +388,7 @@ class Store:
         except (OSError, sqlite3.Error, ValueError, RuntimeError, yaml.YAMLError) as exc:
             if io_path(pending).exists():
                 if self._facts_published(record):
-                    result = _pending_error(record, exc)
+                    result = _pending_error(record, exc, stage="publish_recovery")
                     emit_diagnostic("store.publish", str(result["code"]), exc,
                                     operation_id=record["operation_id"], vault_root=self.root)
                     return result
@@ -398,6 +418,11 @@ class Store:
 
     def _resume(self, record: dict[str, Any]) -> dict[str, Any]:
         self._validate_record(record)
+        sync = record["entry"] == "raw_sync"
+        if sync:
+            raw_sync.verify(self.root, record)
+        else:
+            raw_sync.guard(self.root, [item["path"] for item in record["files"]])
         remaining = []
         for item in record["files"]:
             path = Privacy.path(self.root, item["path"])
@@ -405,10 +430,14 @@ class Store:
             if actual == item["intended_hash"]:
                 continue
             if actual != item["base_hash"]:
-                return _error("recovery_hash_conflict", status="recovery_pending")
+                return _pending_error(
+                    record, EngineError("recovery_hash_conflict"), stage="file_recovery"
+                )
             temporary = Privacy.path(self.root, item["staged"]) if item["staged"] else None
             if temporary is not None and digest(read(temporary)) != item["intended_hash"]:
-                return _error("staged_hash_conflict", status="recovery_pending")
+                return _pending_error(
+                    record, EngineError("staged_hash_conflict"), stage="file_recovery"
+                )
             remaining.append((item, path, temporary))
         manifests = [
             item["path"] for item in record["files"]
@@ -429,16 +458,32 @@ class Store:
                 io_path(path).unlink()
                 check_directory(path.parent)
             self.fault("after_replace")
+        stage_name = "index_projection"
         try:
             scopes = tuple(scope for scope in SCOPES if scope in record["affected_scopes"])
-            self.index.publish(scopes, operation_id=record["operation_id"], fault=self.fault)
+            self.index.publish(scopes, operation_id=record["operation_id"], fault=self.fault, force=sync)
+            if sync:
+                stage_name = "raw_projection_verification"
+                staged, current, expected = raw_sync.verify(self.root, record, finished=True)
+                if scopes:
+                    self.index.verify_raw(expected)
+                stage_name = "baseline_publication"
+                self.fault("before_baseline")
+                stage_name = "backup_publication"
+                raw_sync.publish_backup(self.root, record)
+                if digest(read(current)) != record["sync"]["hash"]:
+                    replace(staged, current)
+                io_path(current.with_name("registered")).touch(exist_ok=True)
+                raw_sync.cleanup_backups(self.root, record["sync"]["target"])
+            stage_name = "audit"
+            self.fault("before_audit")
             self._audit(record)
             self.fault("after_audit")
             pending = Privacy.path(self.root, PENDING)
             io_path(pending).unlink()
             check_directory(pending.parent)
         except (OSError, sqlite3.Error, ValueError, RuntimeError, yaml.YAMLError) as exc:
-            result = _pending_error(record, exc)
+            result = _pending_error(record, exc, stage=stage_name)
             emit_diagnostic("store.resume", str(result["code"]), exc,
                             operation_id=record["operation_id"], vault_root=self.root)
             return result
@@ -452,7 +497,7 @@ class Store:
             or not _HASH.fullmatch(record["intent"])
             or record["request_id"] is not None and not _HASH.fullmatch(record["request_id"])
             or record["plan_id"] is not None and not _ID.fullmatch(record["plan_id"])
-            or record["entry"] not in ENTRIES
+            or record["entry"] not in ENTRIES | {"raw_sync"}
             or not isinstance(record["created_at"], (int, float))
             or not isinstance(record["results"], list)
             or any(value not in {"noop", "noop_duplicate", "committed"} for value in record["results"])
@@ -467,6 +512,8 @@ class Store:
                    for item in record.get("unresolved_spec_references", []))
         ):
             raise EngineError("invalid_commit_manifest")
+        if record["entry"] == "raw_sync":
+            raw_sync.validate_record(self.root, record)
         seen = set()
         for item in record["files"]:
             path = Privacy.path(self.root, item["path"])
@@ -544,7 +591,7 @@ class Store:
     @staticmethod
     def _receipt(record: dict[str, Any]) -> dict[str, Any]:
         scopes = record["affected_scopes"]
-        return {"ok": True, "status": "committed" if scopes else "noop",
+        return {"ok": True, "status": "committed" if scopes or record["entry"] == "raw_sync" else "noop",
                 "operation_id": record["operation_id"], "projection_state": "fresh",
                 "affected_scopes": scopes, "results": record["results"],
                 **({"conflict_details": record["conflict_details"]} if record.get("conflict_details") else {}),

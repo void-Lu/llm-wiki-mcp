@@ -6,7 +6,9 @@
 
 **Vault**：由 Markdown、Raw 来源、归档包与三份派生索引组成的逻辑知识库根目录。Vault 是数据边界；操作不得把绝对主机路径作为公开定位符。
 
-**Raw snapshot**：一次摄入保存的来源字节及其 hash。更新来源会追加新 snapshot；不会覆盖旧来源树或静默改变已有页面的来源身份。
+**Raw snapshot**：一次摄入保存的来源字节及其 hash。默认 Raw 来源按版本追加，更新不会覆盖旧字节或静默改变已有页面的来源身份。经确认登记的目录镜像仅在其独立 `raw/sources/file/<目录名>` 子树内原地同步，并以私有基线、引用检查、预览确认和一代哈希校验备份保护。
+
+**Registered Raw mirror**：由本地 `raw sync` 绑定外部完整 Markdown 或已验证 NetSuite 清单快照的独立 Raw 子目录。只有镜像入口可更新其托管文件；Store 拦截其他写入、归档和恢复。镜像提交复用 Vault 锁、pending 恢复与 Raw 索引发布。
 
 **正式页面**：以 Markdown 保存的可独立维护知识单元。新建无 project 的普通页面默认位于 `wiki/entities/systems/`，可用 `layout.entity_categories` 选择允许的实体分类；新建未注册分类需要确认。项目页面默认位于 `wiki/projects/<project>/`。历史 `wiki/global/`、`wiki/concepts/<domain>/` 与嵌套项目页面保持原地读写；`wiki/` 根目录及 `spec_path` 镜像保持隔离，服务不自动生成 `wiki/_index.md`。
 

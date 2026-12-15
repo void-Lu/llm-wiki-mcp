@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Callable, Sequence
 
 ALLOWED_COMMANDS = frozenset(
-    {"status", "config", "index", "lint", "bulk-import", "recover", "archive", "eval", "init"}
+    {"status", "config", "index", "lint", "raw", "bulk-import", "recover", "archive", "eval", "init"}
 )
 
 
