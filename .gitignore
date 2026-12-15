@@ -46,6 +46,12 @@ tests/fixtures/retrieval/*
 !tests/fixtures/retrieval/v21_zero_vector/**
 !tests/fixtures/retrieval/v22_cn_en_mixed/
 !tests/fixtures/retrieval/v22_cn_en_mixed/**
+!tests/fixtures/retrieval/v24_supersede_trap/
+!tests/fixtures/retrieval/v24_supersede_trap/**
+tests/fixtures/retrieval/v24_supersede_trap/vault/.llm-wiki/
+!tests/fixtures/retrieval/v24_contradiction_pair/
+!tests/fixtures/retrieval/v24_contradiction_pair/**
+tests/fixtures/retrieval/v24_contradiction_pair/vault/.llm-wiki/
 build
 .tmp
 docs/plan/

@@ -19,6 +19,7 @@ from engine.bulk import bulk_import_distill_commit, bulk_import_distill_prepare,
 from engine.files import EngineError, PENDING, replace, stage, vault_lock
 from engine.index import SCOPES, IndexStore, Scope
 from engine.lint import lint_vault
+from engine.raw_sync import sync
 from engine.store import Store
 from runtime.config import EngineConfig
 from runtime.platform_paths import default_vault_root
@@ -80,13 +81,28 @@ def _parser() -> argparse.ArgumentParser:
     evaluation.add_argument("--baseline-report", type=Path)
     evaluation.add_argument("--output-dir", type=Path)
     evaluation.add_argument("--repeats", type=int, default=3)
+    evaluation.add_argument("--raw-fallback", action="store_true",
+                             help="Include raw corpus fallback; default evaluates active Wiki only")
     evaluation.add_argument("--measurement", choices=("cold-first-pass", "stdio-warm-steady-state"),
                             default="cold-first-pass")
+    evaluation.add_argument("--diagnostics", action="store_true",
+                            help="Include the top five false positives, misses, and slowest cases")
     evaluation.add_argument("--tune", action="store_true", help="Run a read-only local retrieval parameter grid")
     evaluation.add_argument("--no-graph-expansion", action="store_true")
     evaluation.add_argument("--baseline-pythonpath", type=Path, help="Source directory of an isolated v1 checkout")
     evaluation.add_argument("--baseline-root", type=Path, help="Separately indexed copy of the same corpus")
     evaluation.add_argument("--write-samples", type=int, default=0, help="Measure synthetic writes in disposable Vaults")
+    raw = commands.add_parser("raw").add_subparsers(dest="action", required=True).add_parser("sync")
+    _vault_option(raw)
+    raw.add_argument("--target", required=True)
+    origin = raw.add_mutually_exclusive_group(required=True)
+    origin.add_argument("--source", type=Path)
+    origin.add_argument("--restore")
+    raw.add_argument("--profile", choices=("markdown", "netsuite-help"))
+    raw.add_argument("--adopt", action="store_true")
+    mode = raw.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true")
+    mode.add_argument("--apply")
     bulk = commands.add_parser("bulk-import", help="Index raw Markdown or prepare/commit offline distillation")
     bulk.add_argument("source", type=Path)
     bulk.add_argument("--mode", choices=("index-first", "distill-prepare", "distill-commit"), required=True)
@@ -181,6 +197,9 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
     root = config.vault.root if config else _absolute(args.root)
     if not root.is_dir():
         raise EngineError("missing_vault_root")
+    if args.command == "raw":
+        return sync(Store(root), target=args.target, source=args.source, profile=args.profile,
+                    restore=args.restore, adopt=args.adopt, apply=args.apply)
     if args.command == "bulk-import":
         if args.mode == "index-first":
             return bulk_import_index_first(args.source, root, args.project, not args.no_copy)

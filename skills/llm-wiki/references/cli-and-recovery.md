@@ -10,3 +10,18 @@ Run commands through `python <skill-dir>/scripts/run_cli.py <subcommand> ...`. T
 - `archive verify` checks bundles. `archive purge` requires `--confirm-destructive` through the launcher.
 
 Use `init` only when the user requests Vault initialization. Never use the launcher to start the long-running `server` process.
+
+## Raw directory mirrors (v2.5.0)
+
+Use `raw sync` for a complete local Markdown export or a validated NetSuite Help export. Targets must be dedicated child directories under `raw/sources/file/`.
+
+`raw/sources/file/<name>` is reserved for directory mirrors managed by `raw sync`. A registered mirror is updated in place after preview confirmation and rejects overlapping controlled writes; unregistered children keep read-only append-only snapshot semantics. Store ordinary reference originals and `bulk-import` input without `--project` under `raw/sources/references/`. Store project originals and `bulk-import` input with `--project` under `raw/sources/projects/<project>/`. Both snapshot locations remain immutable append-only sources.
+
+```text
+llm-wiki-mcp raw sync --root <vault> --source <directory> --target raw/sources/file/<name> [--profile markdown|netsuite-help] [--adopt] --dry-run
+llm-wiki-mcp raw sync --root <vault> --source <directory> --target raw/sources/file/<name> [--profile markdown|netsuite-help] [--adopt] --apply <plan_hash>
+llm-wiki-mcp raw sync --root <vault> --target raw/sources/file/<name> --restore <operation_id> --dry-run
+llm-wiki-mcp raw sync --root <vault> --target raw/sources/file/<name> --restore <operation_id> --apply <plan_hash>
+```
+
+Review the full change list before applying. A nonempty unregistered target requires `--adopt`. A failed operation leaves the existing pending record for `recover`. Only the most recent successful operation can be undone. Protected Raw sources and archive references block the whole operation.

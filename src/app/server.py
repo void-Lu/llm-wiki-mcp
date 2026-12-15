@@ -28,12 +28,14 @@ from app.public_contracts import (
 from archive.archive_models import ArchiveError
 from common.entity_layout import is_entity_category_slug
 from common.privacy import Privacy, io_path
+from common.conflict_groups import conflict_groups, conflict_marker_prefix
 from common.privacy_policy import LocatorError, normalize_vault_relative
 from engine.files import EngineError
 from engine.index import Scope
 from engine.markdown import parse, timestamp
-from engine.search import SearchEngine
+from engine.search import RAW_PROMOTION_HINT, SearchEngine
 from engine.store import Store
+from retrieval.lexical_analyzer import warmup
 from runtime.config import EngineConfig
 from runtime.runtime_config import ConfigRegistry, RetrievalSettings, RrfWeights, RuntimeConfigError
 from runtime.runtime_provenance import RUNTIME_PROVENANCE
@@ -192,8 +194,7 @@ def _engine(
         SearchEngine(root, timeout_seconds=timeout, max_concurrency=retrieval.execution.max_concurrency,
                      rrf_weights=weights,
                      graph=retrieval.graph_expansion,
-                     freshness_mode=(retrieval.freshness_mode if retrieval.freshness_mode_explicit
-                                     else "data_version")),
+                     freshness_mode=retrieval.freshness_mode),
         Store(root, entity_categories=entity_categories),
     )
 
@@ -225,6 +226,22 @@ def _cached_brief(search: SearchEngine, root: Path, inode: int, mtime_ns: int, s
 
 def _split_text(value: str, width: int) -> str:
     return value.encode("utf-8")[:width].decode("utf-8", errors="ignore")
+
+
+def _split_conflict_text(value: str, width: int) -> str:
+    prefix = conflict_marker_prefix(value)
+    if not prefix:
+        return _split_text(value, width)
+    return prefix + _split_text(value[len(prefix):], max(0, width - len(prefix.encode())))
+
+
+def _budget_removal_indices(hits: list[dict[str, Any]]) -> list[int]:
+    if not hits:
+        return []
+    groups = conflict_groups(hits)
+    removable = [group for group in groups if len(group) == 1]
+    selected = max(removable, key=lambda group: group[0]) if removable else max(groups, key=max)
+    return sorted(selected, reverse=True)
 
 
 @mcp.tool(description="Recall indexed memory and evidence. Unmatched active recalls automatically search raw sources.", annotations=_READ)
@@ -285,7 +302,8 @@ def wiki_recall(
         result["outcome"] = "NO_MEMORY_FOUND"
     elif not hits:
         return _result(public_error("content_budget_too_small"), root)
-    internal = {"_seed_score", "level", "ordinal", "updated_at"}
+    internal = {"_seed_score", "_query_index", "_query_indices", "_query_ranks", "alias_norms", "code_terms",
+                "indexed_terms", "bm25_score", "level", "ordinal", "updated_at"}
     public_result = {key: value for key, value in result.items() if key != "hits"}
     public_result["hits"] = hits
     projected_result = _project(public_result, root)
@@ -324,14 +342,19 @@ def wiki_recall(
 
     public_responses = _public_responses()
 
-    def _recall_response() -> CallToolResult:
+    def _recall_response(*, reserve_promotions: bool = False) -> CallToolResult:
         compact_public, json_public = public_responses
+
+        def _budget_hit(hit: dict[str, Any]) -> dict[str, Any]:
+            return ({**hit, "promote_hint": RAW_PROMOTION_HINT}
+                    if reserve_promotions and hit.get("scope") == "raw" and not hit.get("promote_hint") else hit)
+
         if format == "compact":
             rows = []
             for projected, snippet in zip(projected_hits, body):
                 tier, date = str(projected.get("tier") or ""), str(projected.get("updated") or "")[:10]
                 short_id, page_id = str(projected.get("short_id") or ""), str(projected.get("page_id") or "")
-                hint = projected.get("promote_hint")
+                hint = _budget_hit(projected).get("promote_hint")
                 if short_id:
                     labels = [short_id, page_id, tier, date]
                     label = "|".join(value for value in labels if value)
@@ -344,7 +367,7 @@ def wiki_recall(
                         row += f" (src: {evidence})"
                 else:
                     label = "|".join(value for value in (page_id, tier, date) if value)
-                    snippet = re.sub(r"^\[CONFLICT with [^\]]+\]\s*", "", snippet)
+                    snippet = snippet[len(conflict_marker_prefix(snippet)):]
                     row = f"[{label}] {projected.get('path') or ''}: {snippet}" if label else f"{projected.get('path') or ''}: {snippet}"
                 rows.append(row)
                 conflicts = projected.get("conflicts_with")
@@ -364,9 +387,11 @@ def wiki_recall(
                 content_payload = {key: value for key, value in compact_public.items() if key != "hits"}
                 content_payload["hits"] = []
                 for metadata, part in zip(compact_public["hits"], body):
-                    content_payload["hits"].append({**metadata, **({"text": part} if part else {})})
+                    content_payload["hits"].append({**_budget_hit(metadata), **({"text": part} if part else {})})
                 text = _json(content_payload)
         public = compact_public if format == "compact" else json_public
+        if reserve_promotions and format == "json":
+            public = {**public, "hits": [_budget_hit(hit) for hit in public["hits"]]}
         return CallToolResult(
             content=[TextContent(type="text", text=text)],
             structured_content=public if format == "json" else None,
@@ -375,7 +400,7 @@ def wiki_recall(
 
     while True:
         response = _recall_response()
-        if _bytes(response) <= budget:
+        if _bytes(_recall_response(reserve_promotions=True)) <= budget:
             return response
         if briefs:
             briefs = ""
@@ -385,18 +410,17 @@ def wiki_recall(
         original = body.copy()
         if any(original):
             body[:] = [""] * len(body)
-            empty = _recall_response()
-            empty_size = _bytes(empty)
+            empty_size = _bytes(_recall_response(reserve_promotions=True))
             if empty_size <= budget:
                 lo, hi = 0, max(map(lambda item: len(item.encode()), original), default=0)
-                best_body, best = body.copy(), empty
+                best_body = body.copy()
                 while lo <= hi:
                     mid = (lo + hi) // 2
-                    body[:] = [_split_text(part, mid) for part in original]
-                    candidate = _recall_response()
+                    body[:] = [_split_conflict_text(part, mid) for part in original]
+                    candidate = _recall_response(reserve_promotions=True)
                     candidate_size = _bytes(candidate)
                     if candidate_size <= budget:
-                        best_body, best = body.copy(), candidate
+                        best_body = body.copy()
                         lo = mid + 1
                     else:
                         hi = mid - 1
@@ -405,15 +429,18 @@ def wiki_recall(
                         or not any(MIN_COMPACT_SNIPPET_BYTES > len(shown.encode())
                                    and len(source.encode()) >= MIN_COMPACT_SNIPPET_BYTES
                                    for source, shown in zip(original, best_body))):
-                    return best
+                    return _recall_response()
         if len(hits) > 1:
-            hits.pop()
-            projected_hits.pop()
-            body.pop()
-            full_body.pop()
-            for payload in public_responses:
-                payload["hits"].pop()
+            for index in _budget_removal_indices(projected_hits):
+                hits.pop(index)
+                projected_hits.pop(index)
+                body.pop(index)
+                full_body.pop(index)
+                for payload in public_responses:
+                    payload["hits"].pop(index)
             body[:] = full_body
+            if not hits:
+                return _result(public_error("content_budget_too_small"), root)
         else:
             return _result(public_error("content_budget_too_small"), root)
 
@@ -727,6 +754,7 @@ _handlers.update((tool.__name__, tool) for tool in (wiki_recall, wiki_get, wiki_
 def main(*, parse_cli: bool = True) -> None:
     if parse_cli:
         argparse.ArgumentParser(prog="llm-wiki-mcp-server").parse_args()
+    warmup()
     _initialize_config()
     mcp.run()
 

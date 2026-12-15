@@ -11,7 +11,7 @@
 
 ## Required validation
 
-For source changes run `uv run pytest`, `uv run ruff check src tests`, `uv run mypy src`, and `python .trellis/scripts/spec_lint.py`. For writes and SQLite changes, compare fixture bytes before and after, include fault recovery and unknown external-edit protection, and exercise a v1 archive bundle with an attachment. Plugin changes additionally build and isolated-import all five host wheels.
+For source changes run `uv run pytest`, `uv run ruff check src tests`, `uv run --with mypy --with types-PyYAML python -m mypy src`, and `python .trellis/scripts/spec_lint.py`. For writes and SQLite changes, compare fixture bytes before and after, include fault recovery and unknown external-edit protection, and exercise a v1 archive bundle with an attachment. Plugin changes additionally build and isolated-import all five host wheels.
 
 `llm-wiki-mcp lint` is a read-only Markdown scan and must not depend on a rebuildable index. Its five SimHash bands must return every pair at Hamming distance at most four before exact distance filtering. Run `uv run python .trellis/scripts/spec_lint.py --delivery` for delivery.
 

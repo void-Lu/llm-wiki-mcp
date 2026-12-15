@@ -2,7 +2,7 @@
 
 本地 MCP 知识库服务，以 Markdown 文件为事实源，用 `.llm-wiki/active.sqlite3`、`.llm-wiki/raw.sqlite3` 和 `.llm-wiki/archive.sqlite3` 三个 SQLite 投影库支持活动知识、Raw 来源与归档检索。检索使用本地词法与图索引，无模型依赖。
 
-升级到 2.1 前，请从全局 `config.yaml` 删除 `retrieval.embedding` 和 `retrieval.ranking.rrf_weights.vector`。含旧字段的配置会按未知字段拒绝；索引使用 `PRAGMA user_version=3`，重建时从 Markdown 文件生成投影。2.1 移除全部向量/ML 依赖和配置，并新增只读离线 `lint`；批量 Markdown 导入使用 `bulk-import`。2.2 增加 `layout.entity_categories`、实体目录确认与跨目录别名去重，并提供只读 `lint --emit-repair-plan`。存量嵌套页面仍可读写，Vault 不会自动生成 `wiki/_index.md`。
+升级到 2.1 前，请从全局 `config.yaml` 删除 `retrieval.embedding` 和 `retrieval.ranking.rrf_weights.vector`。含旧字段的配置会按未知字段拒绝；当前索引使用 `PRAGMA user_version=4`，旧投影会从 Markdown 重建。2.1 移除全部向量/ML 依赖和配置，并新增只读离线 `lint`；批量 Markdown 导入使用 `bulk-import`。2.2 增加 `layout.entity_categories`、实体目录确认与跨目录别名去重，并提供只读 `lint --emit-repair-plan`。存量嵌套页面仍可读写，Vault 不会自动生成 `wiki/_index.md`。
 
 2.0.0 是破坏性升级：MCP 默认面收敛为五个工具，旧写入/查询/生命周期工具需迁移到 `wiki_upsert`、`wiki_recall` 与 `wiki_spec`。v2 不迁移或删除 Vault 中的旧 Markdown 路径；旧页面可读，更新时保留原路径。
 
@@ -45,7 +45,7 @@ uv run llm-wiki-mcp-server
 | 旧命令/能力 | v2 处理 |
 | --- | --- |
 | `bench`、`retrieval-eval` | 使用 `eval --root ... --dataset ... --manifest ... --output-dir ...`；先在隔离副本显式运行 `index build`。 |
-| `raw-replace plan/apply/recover` | 不再整树覆盖或重绑旧来源。保留旧 Raw 路径以供读取，把新材料作为新的 Raw snapshot 摄入，并按需创建新页面声明来源关系。 |
+| `raw-replace plan/apply/recover` | 已退役，旧 `raw-replace` 不再整树覆盖或重绑旧来源。v2.5.0 的目录镜像同步仅作用于显式登记并经预览确认的 `raw/sources/file/<目录>`。 |
 | 旧 repair、rebuild、migration 内部命令 | 使用 `recover` 处理 pending commit，使用 `index build|update|status` 管理派生索引；无 v2 对应语义的旧批量内部维护命令已删除。 |
 
 `bench` 和 `retrieval-eval` 在 2.0.0 已删除，不是 CLI 别名。旧 `raw-replace` 计划不能继续执行。切换前先停止 v1 写入方并核对所有旧 pending 操作；不要把生产 Vault 作为试运行目录。
@@ -56,19 +56,28 @@ CLI 的 `--vault <name>` 选择用户配置中的逻辑 Vault，`--root <absolut
 
 ## CLI
 
+v2.5.0 增加登记目录镜像。预览后必须提交返回的摘要。首次接管已有目录需显式传入 `--adopt`。通用输入是完整 Markdown 目录，NetSuite 导出使用 `--profile netsuite-help`。撤销最近一次同步也先预览，再确认。示例均需指向隔离或已批准的 Vault。
+
+
 ```text
 llm-wiki-mcp init --vault <name> --root <absolute-path> [--default]
 llm-wiki-mcp status [--vault <name> | --root <absolute-path>]
 llm-wiki-mcp recover [--vault <name> | --root <absolute-path>]
 llm-wiki-mcp index build|update|status [--scope active|raw|archive|all]
 llm-wiki-mcp bulk-import <dir> --mode index-first [--project <slug>] [--no-copy]
+llm-wiki-mcp raw sync --root <vault> --source <directory> --target raw/sources/file/<directory> [--profile markdown|netsuite-help] [--adopt] --dry-run
+llm-wiki-mcp raw sync --root <vault> --source <directory> --target raw/sources/file/<directory> [--profile markdown|netsuite-help] [--adopt] --apply <plan_hash>
+llm-wiki-mcp raw sync --root <vault> --target raw/sources/file/<directory> --restore <operation_id> --dry-run
+llm-wiki-mcp raw sync --root <vault> --target raw/sources/file/<directory> --restore <operation_id> --apply <plan_hash>
 llm-wiki-mcp lint [--contradictions] [--emit-repair-plan] [--out <path>] [--vault <name> | --root <absolute-path>]
 llm-wiki-mcp eval --root <copy> --dataset <cases.jsonl> --manifest <manifest.json> [--output-dir <reports>]
 llm-wiki-mcp archive verify|purge ...
 llm-wiki-mcp config show|validate|rename-vault
 ```
 
-`eval` 只读已构建索引并输出 Recall、MRR、nDCG、过滤准确率、误命中和 P95；比较基线须保证相同语料、数据集版本与图配置。仓库 fixture 只用于验证运行链路，不代表真实 reviewed 语料质量。真实语料对比当前标记为 **unproven**。
+`raw sync` 仅将 `raw/sources/file/<directory>` 下已登记的专用目录作为托管镜像层级；登记目录按预览确认原地同步，并拒绝其他受控写入重叠，未登记子目录仍是只读追加快照。常规参考原件及无 `--project` 的 `bulk-import` 使用 `raw/sources/references/`；项目原件及带 `--project` 的 `bulk-import` 使用 `raw/sources/projects/<project>/`，两者都保持不可变追加快照语义。
+
+`eval` 只读已构建索引并输出 Recall、MRR、nDCG、过滤准确率、误命中和 P95；比较基线须保证相同语料、数据集版本与图配置。仓库 fixture 只用于验证运行链路，不代表真实 reviewed 语料质量。
 
 `lint` 直接只读扫描 Markdown，报告事实冲突、未解决矛盾边、近重复页、断裂 wikilink 与悬空替代；`--contradictions` 只输出事实冲突和矛盾边。`--emit-repair-plan` 增加布局警告和可审阅的 `wiki_upsert` 草案；`--out` 只能写到 Vault 之外。事实冲突与矛盾边需要人工裁定。五段 SimHash 桶无漏检地召回 Hamming 距离不超过 4 的候选，再精确筛选。
 

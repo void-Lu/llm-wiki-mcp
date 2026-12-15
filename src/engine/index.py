@@ -33,7 +33,7 @@ from retrieval.graph_edges import (
 from retrieval.lexical_analyzer import code_tokens, cjk_tokens, normalize
 Scope = Literal["active", "raw", "archive"]
 SCOPES: tuple[Scope, ...] = ("active", "raw", "archive")
-INDEX_SCHEMA_VERSION = 3
+INDEX_SCHEMA_VERSION = 4
 RAW_TEXT = {".md", ".txt", ".json", ".yaml", ".yml", ".csv"}
 _RAW_SUFFIXES = tuple(RAW_TEXT)
 _RAW_NOISE = {".git", ".obsidian", "node_modules", "__pycache__", ".venv"}
@@ -54,6 +54,7 @@ questions_json TEXT NOT NULL DEFAULT '[]', applies_to_json TEXT NOT NULL DEFAULT
 conditions TEXT NOT NULL DEFAULT '', lifecycle TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active', size_bytes INTEGER NOT NULL DEFAULT 0,
 mtime_ns INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL DEFAULT '',
  content_hash TEXT NOT NULL,description TEXT NOT NULL DEFAULT '',tier TEXT NOT NULL DEFAULT 'fact',
+ superseded_by TEXT NOT NULL DEFAULT '',
  simhash64 INTEGER,distilled INTEGER NOT NULL DEFAULT 0
 """
 _FACT = """
@@ -121,7 +122,7 @@ def _schema_complete(conn: sqlite3.Connection, scope: Scope) -> bool:
         "meta_state": {"key", "val"},
         "pages": archive | set("page_path page_id title page_type asset_kind project entity tags_json aliases_json "
                                "questions_json applies_to_json conditions lifecycle status size_bytes mtime_ns "
-                               "updated_at content_hash description tier simhash64 distilled".split()),
+                               "updated_at content_hash description tier superseded_by simhash64 distilled".split()),
         "facts": archive | set("short_id page_path project entity fact_key value evidence status superseded_by "
                                "valid_until updated_at content_hash".split()),
         "passages": {"archive_id", "page_path", "ordinal", "heading", "body"},
@@ -135,6 +136,55 @@ def _schema_complete(conn: sqlite3.Connection, scope: Scope) -> bool:
         columns <= {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
         for table, columns in required.items()
     )
+
+
+def _decode_raw_term_df(value: str | None) -> dict[str, int] | None:
+    if value is None:
+        return None
+    try:
+        decoded = json.loads(value)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(decoded, dict) or any(
+        not isinstance(term, str) or not term or type(page_count) is not int or page_count < 1
+        for term, page_count in decoded.items()
+    ):
+        return None
+    return decoded
+
+
+def _path_set_hash(paths: set[str]) -> str:
+    encoded = json.dumps(sorted(paths), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return sha256(encoded).hexdigest()
+
+
+def _load_raw_term_df(conn: sqlite3.Connection) -> dict[str, int] | None:
+    row = conn.execute("SELECT val FROM meta_state WHERE key='raw_term_df'").fetchone()
+    return _decode_raw_term_df(str(row[0])) if row is not None else None
+
+
+def _page_term_df(conn: sqlite3.Connection) -> dict[str, int]:
+    term_df: dict[str, int] = {}
+    current_identity: tuple[str, str] | None = None
+    page_terms: set[str] = set()
+
+    def add_page_terms() -> None:
+        for term in page_terms:
+            term_df[term] = term_df.get(term, 0) + 1
+
+    for row in conn.execute(
+        "SELECT archive_id,page_path,entity_aliases,title_desc_key,code_tokens,cjk_tokens "
+        "FROM passages_fts ORDER BY archive_id,page_path,ordinal"
+    ):
+        identity = (str(row[0] or ""), str(row[1]))
+        if current_identity is not None and identity != current_identity:
+            add_page_terms()
+            page_terms.clear()
+        current_identity = identity
+        page_terms.update(" ".join(str(value or "") for value in row[2:]).split())
+    if current_identity is not None:
+        add_page_terms()
+    return term_df
 
 
 @dataclass(frozen=True)
@@ -301,14 +351,14 @@ def tree_fingerprint(
 
 def tree_meta_fingerprint(root: Path, scope: Scope, check: Callable[[], None] | None = None) -> str:
     directory = "wiki" if scope == "active" else "raw"
-    base = Privacy.path(root, directory)
+    base = os.fspath(io_path(Privacy.path(root, directory)))
     items: list[tuple[str, int, int]] = []
     pending = [(base, directory)]
     while pending:
         folder, relative_folder = pending.pop()
-        subdirs: list[tuple[Path, str]] = []
+        subdirs: list[tuple[str, str]] = []
         try:
-            with os.scandir(io_path(folder)) as entries:
+            with os.scandir(folder) as entries:
                 for entry in entries:
                     name = entry.name
                     folded = name.casefold()
@@ -319,7 +369,7 @@ def tree_meta_fingerprint(root: Path, scope: Scope, check: Callable[[], None] | 
                     relative = f"{relative_folder}/{name}"
                     if stat.S_ISDIR(info.st_mode):
                         _check_fingerprint_segment(name)
-                        subdirs.append((folder / name, relative))
+                        subdirs.append((os.path.join(folder, name), relative))
                         continue
                     if check is not None:
                         check()
@@ -525,14 +575,39 @@ class IndexStore:
             if cached is not None and cached[0] == key:
                 return cached[1]
 
-        aliases: dict[str, list[tuple[str, str, str, str]]] = {}
+        if scope == "raw":
+            raw_aliases = frozenset(row[0] for row in conn.execute(
+                "SELECT DISTINCT alias_norm FROM entity_aliases WHERE archive_id=''"
+            ))
+            page_count = int(conn.execute("SELECT count(*) FROM pages").fetchone()[0])
+            raw_term_frequencies = _load_raw_term_df(conn)
+            if raw_term_frequencies is not None and any(
+                value > page_count for value in raw_term_frequencies.values()
+            ):
+                raw_term_frequencies = None
+            projection = {
+                "aliases": raw_aliases,
+                "pages": {},
+                "graph_edges": {},
+                "superseded_page_ids": frozenset(),
+                "superseded_paths": frozenset(),
+                "page_count": page_count,
+                "term_df": raw_term_frequencies or {},
+                "term_df_cached": raw_term_frequencies is not None,
+                "contradicts": {},
+            }
+            with self._snapshot_lock:
+                self._projection_cache[scope] = (key, projection)
+            return projection
+
+        aliases_by_name: dict[str, list[tuple[str, str, str, str]]] = {}
         for row in conn.execute("SELECT archive_id,alias_norm,page_path,project,page_id FROM entity_aliases"):
-            aliases.setdefault(row[1], []).append((row[0], row[2], row[3], row[4]))
+            aliases_by_name.setdefault(row[1], []).append((row[0], row[2], row[3], row[4]))
         pages: dict[str, dict[str, dict[str, Any]]] = {}
         stems: dict[str, dict[str, list[str]]] = {}
         candidates: dict[str, dict[str, Any]] = {}
         page_archive = "archive_id" if scope == "archive" else "''"
-        for row in conn.execute(f"SELECT {page_archive} AS archive_id,page_path,page_id,title,tier FROM pages"):
+        for row in conn.execute(f"SELECT {page_archive} AS archive_id,page_path,page_id,title,tier,status,superseded_by FROM pages"):
             archive_id, page_path = str(row[0] or ""), row[1]
             pages.setdefault(archive_id, {})[page_path] = dict(row)
             stems.setdefault(archive_id, {}).setdefault(Path(page_path).stem.casefold(), []).append(page_path)
@@ -540,24 +615,59 @@ class IndexStore:
                 rel=page_path, frontmatter={"id": row[2]})
         graph_edges: dict[tuple[str, str], list[tuple[str, str, str, str, str]]] = {}
         superseded_page_ids: set[str] = set()
+        superseded_paths: set[tuple[str, str]] = set()
+        supersede_seeds: set[tuple[str, str]] = set()
+        supersedes: dict[tuple[str, str], set[str]] = {}
         contradicts: dict[tuple[str, str], set[str]] = {}
+        page_count = sum(len(rows) for rows in pages.values())
+        term_frequencies = _page_term_df(conn)
+        term_df_cached = True
+        for archive_id, rows in pages.items():
+            for page_path, page in rows.items():
+                if str(page.get("status") or "").casefold() in {"superseded", "deprecated"} or str(page.get("superseded_by") or "").strip():
+                    superseded_paths.add((archive_id, page_path))
         for row in conn.execute("SELECT archive_id,page_path,kind,target,paths,stem,rel_type FROM graph_edges"):
             archive_id, source = str(row[0] or ""), row[1]
             edge = (row[2], row[3], row[4], row[5], row[6])
             graph_edges.setdefault((archive_id, source), []).append(edge)
+            if row[6] in {"supersedes", "contradicts"}:
+                link = PageLink(str(row[6]), row[3], decode_paths(row[4]), row[5])
+                target_path = resolve_wikilink(link, candidates.get(archive_id, {}), stems.get(archive_id, {}))
+            else:
+                target_path = None
             if row[6] == "supersedes":
                 superseded_page_ids.add(str(row[3]))
-            if row[6] == "contradicts":
-                link = PageLink("contradicts", row[3], decode_paths(row[4]), row[5])
-                target_path = resolve_wikilink(link, candidates.get(archive_id, {}), stems.get(archive_id, {}))
+                source_status = str(pages.get(archive_id, {}).get(source, {}).get("status") or "").casefold()
                 if target_path and target_path != source:
-                    contradicts.setdefault((archive_id, source), set()).add(target_path)
-                    contradicts.setdefault((archive_id, target_path), set()).add(source)
+                    supersedes.setdefault((archive_id, source), set()).add(target_path)
+                    if source_status not in {"superseded", "deprecated"}:
+                        superseded_paths.add((archive_id, target_path))
+                        supersede_seeds.add((archive_id, target_path))
+            if row[6] == "contradicts" and target_path and target_path != source:
+                contradicts.setdefault((archive_id, source), set()).add(target_path)
+                contradicts.setdefault((archive_id, target_path), set()).add(source)
+        for archive_id, rows in pages.items():
+            pending = [path for scope_id, path in supersede_seeds if scope_id == archive_id]
+            while pending:
+                current = pending.pop()
+                for older in supersedes.get((archive_id, current), ()):
+                    identity = (archive_id, older)
+                    if identity not in superseded_paths:
+                        superseded_paths.add(identity)
+                        pending.append(older)
+        contradicts = {key: {path for path in values if (key[0], key[1]) not in superseded_paths
+                             and (key[0], path) not in superseded_paths}
+                       for key, values in contradicts.items()}
+        contradicts = {key: values for key, values in contradicts.items() if values}
         projection = {
-            "aliases": {name: tuple(rows) for name, rows in aliases.items()},
+            "aliases": {name: tuple(rows) for name, rows in aliases_by_name.items()},
             "pages": pages,
             "graph_edges": {name: tuple(rows) for name, rows in graph_edges.items()},
             "superseded_page_ids": frozenset(superseded_page_ids),
+            "superseded_paths": frozenset(path for _, path in superseded_paths),
+            "page_count": page_count,
+            "term_df": term_frequencies,
+            "term_df_cached": term_df_cached,
             "contradicts": {name: frozenset(paths) for name, paths in contradicts.items()},
         }
         with self._snapshot_lock:
@@ -650,10 +760,12 @@ class IndexStore:
 
     def freshness_fingerprint(
         self, scope: Scope, conn: sqlite3.Connection, check: Callable[[], None], *, metadata_only: bool = False,
-        freshness_mode: Literal["content_hash", "metadata_fast", "data_version"] | None = None,
+        freshness_mode: Literal["content_hash", "metadata_fast"] | None = None,
     ) -> tuple[bool, str]:
         mode = freshness_mode or ("metadata_fast" if metadata_only else "content_hash")
-        metadata_only = metadata_only or mode in {"metadata_fast", "data_version"}
+        if mode not in {"content_hash", "metadata_fast"}:
+            raise ValueError("invalid freshness mode")
+        metadata_only = metadata_only or mode == "metadata_fast"
         key = "meta_fingerprint" if metadata_only else "fingerprint"
         stored = conn.execute("SELECT val FROM meta_state WHERE key=?", (key,)).fetchone()
         if scope == "archive":
@@ -664,7 +776,7 @@ class IndexStore:
             inode = io_path(self.path(scope)).stat().st_ino
             data_version = int(conn.execute("PRAGMA data_version").fetchone()[0])
             now = monotonic()
-            cacheable = mode == "data_version" or mode == "metadata_fast"
+            cacheable = mode == "metadata_fast"
             epoch = conn.execute("SELECT val FROM meta_state WHERE key='write_epoch'").fetchone() if cacheable else None
             persistent_state = stored is not None and epoch is not None
             cache_key = (
@@ -674,7 +786,7 @@ class IndexStore:
             )
             with self._snapshot_lock:
                 cached = self._freshness_cache.get(cache_key) if cacheable and persistent_state else None
-                if cached is not None and (mode == "data_version" or now - cached[1] < 5.0):
+                if cached is not None and now - cached[1] < 5.0:
                     return True, cached[0]
                 if cacheable:
                     self._freshness_cache = {
@@ -691,6 +803,14 @@ class IndexStore:
                     self._freshness_cache[cache_key] = (fingerprint_value, now)
             return fresh, fingerprint_value
         return stored is not None and stored[0] == current, current
+
+    def verify_raw(self, expected: dict[str, str]) -> None:
+        conn = sqlite3.connect(io_path(self.path("raw")))
+        try:
+            if dict(conn.execute("SELECT page_path,content_hash FROM pages")) != expected:
+                raise EngineError("raw_index_mismatch")
+        finally:
+            conn.close()
 
     def publish(
         self,
@@ -742,9 +862,15 @@ class IndexStore:
                     _metadata_fingerprint((doc.path, len(doc.data), doc.mtime_ns) for doc in docs)
                     if scope != "archive" else current
                 )
-                if (version == INDEX_SCHEMA_VERSION and not force and current == meta.get("fingerprint") and operation_id == meta.get("operation_id")):
+                decoded_raw_term_df = _decode_raw_term_df(meta.get("raw_term_df")) if scope == "raw" else None
+                raw_term_df_missing = scope == "raw" and (
+                    decoded_raw_term_df is None or any(value > len(docs) for value in decoded_raw_term_df.values())
+                )
+                scope_force = force or rebuild_schema
+                if (version == INDEX_SCHEMA_VERSION and not rebuild_schema and (not force or bool(operation_id)) and not raw_term_df_missing
+                        and current == meta.get("fingerprint") and operation_id == meta.get("operation_id")):
                     continue
-                self._project(conn, scope, docs, bundles_rows, now, force or rebuild_schema, self.root,
+                self._project(conn, scope, docs, bundles_rows, now, scope_force, self.root,
                               raw_simhashes)
                 if scope == "active":
                     active_sources = {
@@ -763,11 +889,14 @@ class IndexStore:
                                      ((path,) for path in current_distilled - distilled))
                     conn.executemany("UPDATE pages SET distilled=1 WHERE page_path=?",
                                      ((path,) for path in distilled - current_distilled))
-                conn.executemany("INSERT OR REPLACE INTO meta_state VALUES(?,?)", (
+                metadata = [
                     ("fingerprint", current), ("operation_id", operation_id),
                     ("meta_fingerprint", meta_current),
                     ("write_epoch", str(int(meta.get("write_epoch", "0")) + 1)),
-                ))
+                ]
+                if scope == "raw":
+                    metadata.append(("distilled_sources_hash", _path_set_hash(distilled)))
+                conn.executemany("INSERT OR REPLACE INTO meta_state VALUES(?,?)", metadata)
                 conn.execute(f"PRAGMA user_version={INDEX_SCHEMA_VERSION}")
                 if fault is not None:
                     fault(f"before_commit:{scope}")
@@ -800,7 +929,18 @@ class IndexStore:
         conn = sqlite3.connect(io_path(path), timeout=self.lock_timeout)
         try:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version != INDEX_SCHEMA_VERSION or not _schema_complete(conn, "raw"):
+            if version != INDEX_SCHEMA_VERSION:
+                return
+            source_hash = _path_set_hash(distilled)
+            try:
+                recorded_hash = conn.execute(
+                    "SELECT val FROM meta_state WHERE key='distilled_sources_hash'",
+                ).fetchone()
+            except sqlite3.Error:
+                return
+            if recorded_hash is not None and recorded_hash[0] == source_hash:
+                return
+            if not _schema_complete(conn, "raw"):
                 return
             conn.execute("PRAGMA foreign_keys=ON")
             indexes = {row[1] for row in conn.execute("PRAGMA index_list(pages)")}
@@ -809,12 +949,12 @@ class IndexStore:
                 conn.execute("CREATE INDEX idx_pages_distilled ON pages(distilled)")
                 conn.commit()
             current = {row[0] for row in conn.execute("SELECT page_path FROM pages WHERE distilled=1")}
-            if current == distilled:
-                return
             conn.execute("BEGIN IMMEDIATE")
             before = conn.total_changes
-            conn.executemany("UPDATE pages SET distilled=0 WHERE page_path=?", ((item,) for item in current - distilled))
-            conn.executemany("UPDATE pages SET distilled=1 WHERE page_path=?", ((item,) for item in distilled - current))
+            if current != distilled:
+                conn.executemany("UPDATE pages SET distilled=0 WHERE page_path=?", ((item,) for item in current - distilled))
+                conn.executemany("UPDATE pages SET distilled=1 WHERE page_path=?", ((item,) for item in distilled - current))
+            conn.execute("INSERT OR REPLACE INTO meta_state VALUES('distilled_sources_hash',?)", (source_hash,))
             if conn.total_changes > before:
                 conn.execute("UPDATE meta_state SET val=CAST(val AS INTEGER)+1 WHERE key='write_epoch'")
             conn.commit()
@@ -839,6 +979,9 @@ class IndexStore:
         )}
         new = {(doc.archive_id, doc.path): (digest(doc.data), doc.mtime_ns) for doc in docs}
         changed = {item for item in old.keys() | new.keys() if force or old.get(item) != new.get(item)}
+        raw_term_df = _load_raw_term_df(conn) if scope == "raw" else None
+        if scope == "raw" and raw_term_df is None:
+            raw_term_df = _page_term_df(conn)
         if archive:
             conn.executemany(
                 """INSERT INTO archive_bundles VALUES(?,?,?,?,?,?)
@@ -847,7 +990,28 @@ class IndexStore:
                    reason=excluded.reason,restorable=excluded.restorable,replaced_by=excluded.replaced_by""",
                 bundles_rows,
             )
-        for archive_id, page_path in changed:
+        if force and scope == "raw":
+            # Avoid one full FTS scan per file during a complete Raw rebuild.
+            for table in ("passages", "passages_fts", "entity_aliases", "graph_edges", "facts_fts", "facts", "pages"):
+                conn.execute(f"DELETE FROM {table}")
+            raw_term_df = {}
+            old.clear()
+        for archive_id, page_path in changed & old.keys():
+            if scope == "raw" and raw_term_df:
+                old_terms = {
+                    term
+                    for row in conn.execute(
+                        "SELECT entity_aliases,title_desc_key,code_tokens,cjk_tokens FROM passages_fts "
+                        "WHERE archive_id='' AND page_path=?", (page_path,),
+                    )
+                    for term in " ".join(str(value or "") for value in row).split()
+                }
+                for term in old_terms:
+                    page_count = raw_term_df.get(term, 0) - 1
+                    if page_count > 0:
+                        raw_term_df[term] = page_count
+                    else:
+                        raw_term_df.pop(term, None)
             fact_ids = conn.execute(f"SELECT short_id FROM facts WHERE {key}=? AND page_path=?",
                                     (archive_id, page_path)).fetchall()
             conn.executemany("DELETE FROM facts_fts WHERE archive_id=? AND short_id=?",
@@ -861,7 +1025,14 @@ class IndexStore:
             conn.executemany("DELETE FROM archive_bundles WHERE archive_id=?", ((item,) for item in gone))
         for doc in docs:
             if (doc.archive_id, doc.path) in changed:
-                _insert(conn, scope, doc, root, raw_simhashes)
+                page_terms = _insert(conn, scope, doc, root, raw_simhashes)
+                if scope == "raw" and raw_term_df is not None:
+                    for term in page_terms:
+                        raw_term_df[term] = raw_term_df.get(term, 0) + 1
+        if scope == "raw" and raw_term_df is not None:
+            conn.execute("INSERT OR REPLACE INTO meta_state VALUES('raw_term_df',?)", (
+                json.dumps(raw_term_df, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+            ))
         # Expiry is a read-time visibility rule as well as a projection rule.
         conn.execute("DELETE FROM facts_fts")
         conn.executemany("INSERT INTO facts_fts VALUES(?,?,?)", (
@@ -876,7 +1047,7 @@ class IndexStore:
 def _insert(
     conn: sqlite3.Connection, scope: Scope, doc: Document, root: Path,
     raw_simhashes: dict[str, int] | None = None,
-) -> None:
+) -> set[str]:
     from engine.markdown import timestamp
 
     is_raw_page = scope == "raw" or (scope == "archive" and doc.path.startswith("raw/"))
@@ -917,12 +1088,13 @@ def _insert(
         len(doc.data), doc.mtime_ns, str(metadata.get("updated") or metadata.get("updated_at") or ""), page_hash,
         str(metadata.get("description") or ""),
         str(metadata.get("tier") or ("model" if doc.path == "wiki/memories/brief.md" else "fact")),
+        str(metadata.get("superseded_by") or "").strip(),
         simhash, 0,
     )
     page_columns = (["archive_id"] if prefix else []) + [
         "page_path", "page_id", "title", "page_type", "asset_kind", "project", "entity", "tags_json",
         "aliases_json", "questions_json", "applies_to_json", "conditions", "lifecycle", "status", "size_bytes",
-        "mtime_ns", "updated_at", "content_hash", "description", "tier", "simhash64", "distilled",
+        "mtime_ns", "updated_at", "content_hash", "description", "tier", "superseded_by", "simhash64", "distilled",
     ]
     conn.execute("INSERT INTO pages (" + ",".join(page_columns) + ") VALUES (" + ",".join("?" for _ in columns) + ")", columns)
     for fact in () if script else page.facts:
@@ -949,16 +1121,26 @@ def _insert(
         for entity in [str(metadata.get("entity") or name)]
     }
     conn.executemany("INSERT OR IGNORE INTO entity_aliases VALUES(?,?,?,?,?,?)", alias_rows)
-    entity_terms = " ".join(code_tokens(" ".join(names)))
+    entity_text = " ".join(names)
+    entity_terms = " ".join(dict.fromkeys((
+        *code_tokens(entity_text), *cjk_tokens(entity_text),
+    )))
+    page_terms: set[str] = set()
     for ordinal, (heading, body) in enumerate(page.passages()):
         conn.execute("INSERT INTO passages VALUES(?,?,?,?,?)", (doc.archive_id, doc.path, ordinal, heading, body))
         if not script:
             fact_keys = " ".join(str(fact.data.get("fact_key") or "") for fact in visible_facts)
-            title_desc_key = " ".join(code_tokens(f"{title} {metadata.get('description', '')} {heading} {fact_keys}"))
-            code = " ".join(code_tokens(f"{title} {heading} {body}"))
+            tags = " ".join(str(tag) for tag in metadata.get("tags") or [])
+            title_desc_text = f"{title} {metadata.get('description', '')} {heading} {fact_keys} {project} {tags} {doc.path}"
+            title_desc_key = " ".join(dict.fromkeys((
+                *code_tokens(title_desc_text), *cjk_tokens(title_desc_text),
+            )))
+            code = " ".join(code_tokens(f"{title} {heading} {body} {project} {doc.path}"))
             cjk = " ".join(cjk_tokens(f"{title} {metadata.get('description', '')} {heading} {body}"))
             conn.execute("INSERT INTO passages_fts VALUES(?,?,?,?,?,?,?)",
                          (doc.archive_id, doc.path, ordinal, entity_terms, title_desc_key, code, cjk))
+            if scope == "raw":
+                page_terms.update(" ".join((entity_terms, title_desc_key, code, cjk)).split())
     if scope == "active" and not script:
         body = Privacy.redact_for_index(page.visible_body()).text
         conn.executemany("INSERT OR IGNORE INTO graph_edges VALUES(?,?,?,?,?,?,?)", (
@@ -967,3 +1149,4 @@ def _insert(
             for link in extract_page_links(doc.path, body, metadata, root=root)
             if link.kind in (WIKILINK, SOURCE, *PAGE_TARGET_RELATION_KINDS)
         ))
+    return page_terms

@@ -16,6 +16,6 @@ Use the five public MCP tools and the bundled CLI launcher at `scripts/run_cli.p
 | Search, exact reads, lists, pagination, or status | [recall-and-read.md](references/recall-and-read.md) |
 | Create, update, move, merge, or arbitrate pages | [write-and-organize.md](references/write-and-organize.md) |
 | Admit, sync, adopt, or migrate shared rules | [shared-spec-vault.md](references/shared-spec-vault.md) |
-| CLI, indexes, lint, imports, recovery, or config diagnosis | [cli-and-recovery.md](references/cli-and-recovery.md) |
+| CLI, indexes, lint, imports, Raw mirrors, recovery, or config diagnosis | [cli-and-recovery.md](references/cli-and-recovery.md) |
 
 Run CLI commands as `python <skill-dir>/scripts/run_cli.py <subcommand> ...`.

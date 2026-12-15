@@ -7,6 +7,9 @@
 from __future__ import annotations
 
 import json
+import difflib
+import re
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,6 +24,12 @@ _SUPPORTED_DATASET_SCHEMA_VERSIONS = frozenset({1, 2})
 _ALLOWED_FILTERS = frozenset(
     {"project", "filter_type", "filter_tags", "type", "tags", "path_prefix", "pathPrefix"}
 )
+_VARIANT_WRAPPERS = frozenset({
+    "a", "an", "and", "are", "can", "could", "describe", "did", "do", "does", "explain", "find",
+    "for", "give", "help", "i", "is", "me", "of", "please", "search", "show", "tell", "the", "to",
+    "what", "would", "you",
+    "查询", "告诉", "帮我", "请", "请问", "查找", "解释", "说明", "展示",
+})
 
 __all__ = [
     "RETRIEVAL_EVAL_SCHEMA_VERSION",
@@ -73,6 +82,7 @@ class RetrievalEvalCase:
     tags: tuple[str, ...]
     notes: str
     scope: str = "knowledge"
+    forbidden: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -181,6 +191,14 @@ def parse_evaluation_case(raw: object, line_number: int) -> RetrievalEvalCase:
         query = tuple(item.strip() for item in query_raw)
     else:
         raise RetrievalEvalError("case_invalid", f"case {case_id}: query must be a string or 1–3 strings")
+    schema_version = int(data.get("schema_version", RETRIEVAL_EVAL_SCHEMA_VERSION))
+    if schema_version == 2 and (not isinstance(query_raw, list) or len(query_raw) not in {2, 3}):
+        raise RetrievalEvalError(
+            "case_invalid", f"case {case_id}: schema_version 2 requires 2 or 3 distinct query variants",
+        )
+    if schema_version == 2:
+        assert isinstance(query, tuple)
+        _validate_query_variants(query, case_id, data.get("tags", []), data.get("relevant", []))
     answerable = data.get("answerable")
     if type(answerable) is not bool:
         raise RetrievalEvalError("case_invalid", f"case {case_id}: answerable must be boolean")
@@ -206,6 +224,20 @@ def parse_evaluation_case(raw: object, line_number: int) -> RetrievalEvalCase:
     if answerable and not relevance:
         raise RetrievalEvalError("missing_relevant_path", f"case {case_id}: answerable=true requires at least one relevant path")
 
+    forbidden: list[str] = []
+    for field in ("forbidden", "forbidden_ids", "forbidden_paths"):
+        values = data.get(field, [])
+        if not isinstance(values, list):
+            raise RetrievalEvalError("case_invalid", f"case {case_id}: {field} must be a list")
+        for value in values:
+            item = _nonempty_string(value, "case_invalid", f"case {case_id}: {field} entries must be strings")
+            if re.fullmatch(r"[PM]-[0-9]+", item, re.IGNORECASE):
+                item = item.upper()
+            else:
+                item = _normalise_relative_path(item, case_id)
+            if item not in forbidden:
+                forbidden.append(item)
+
     language = _nonempty_string(data.get("language"), "case_invalid", f"case {case_id}: language must be a string")
     scope = data.get("scope", "knowledge")
     if not isinstance(scope, str) or scope not in {"auto", "knowledge", "history", "all", "archive", "raw"}:
@@ -216,7 +248,10 @@ def parse_evaluation_case(raw: object, line_number: int) -> RetrievalEvalCase:
     notes = data.get("notes", "")
     if not isinstance(notes, str):
         raise RetrievalEvalError("case_invalid", f"case {case_id}: notes must be a string")
-    return RetrievalEvalCase(case_id, query, tuple(relevance), filters, answerable, language, tuple(tags_raw), notes, scope)
+    return RetrievalEvalCase(
+        case_id, query, tuple(relevance), filters, answerable, language, tuple(tags_raw), notes, scope,
+        tuple(forbidden),
+    )
 
 
 def normalize_evaluation_filter_contract(
@@ -314,6 +349,49 @@ def _nonempty_string(value: object, code: str, message: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise RetrievalEvalError(code, message)
     return value.strip()
+
+
+def _validate_query_variants(
+    queries: tuple[str, ...], case_id: str, tags: object, relevant: object,
+) -> None:
+    normalized = [unicodedata.normalize("NFKC", query).casefold() for query in queries]
+    tokens = [re.findall(r"[\w]+|[^\w\s]", re.sub(
+        r"^(?:请问|请|帮我|告诉我|查询|查找|解释|说明|展示)+|(?:一下|好吗|谢谢)$", "", query,
+    )) for query in normalized]
+    cores = [tuple(token for token in row if token not in _VARIANT_WRAPPERS and re.search(r"\w", token))
+             for row in tokens]
+    tag_values = {tag.casefold().replace("-", "_") for tag in tags if isinstance(tag, str)} if isinstance(
+        tags, list,
+    ) else set()
+    multi_hop_anchors = bool(tag_values.intersection({"multi_hop", "multi_hop_1hop"})) and isinstance(
+        relevant, list,
+    ) and len(relevant) > 1
+
+    for left in range(len(queries)):
+        for right in range(left + 1, len(queries)):
+            if cores[left] == cores[right]:
+                raise RetrievalEvalError(
+                    "inauthentic_query_variants",
+                    f"case {case_id}: query variants differ only by a request wrapper or template",
+                )
+            cjk_left = any("\u3400" <= char <= "\u9fff" for char in normalized[left])
+            cjk_right = any("\u3400" <= char <= "\u9fff" for char in normalized[right])
+            if cjk_left != cjk_right:
+                continue
+            symbols_left = set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*(?:[./:+-][A-Za-z0-9_]+)+\b|\b[A-Z][A-Z0-9_]{1,}\b", queries[left]))
+            symbols_right = set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*(?:[./:+-][A-Za-z0-9_]+)+\b|\b[A-Z][A-Z0-9_]{1,}\b", queries[right]))
+            if symbols_left.intersection(symbols_right) or multi_hop_anchors:
+                continue
+            left_words = set(cores[left])
+            right_words = set(cores[right])
+            union = left_words | right_words
+            overlap = len(left_words & right_words) / len(union) if union else 0.0
+            similarity = difflib.SequenceMatcher(None, normalized[left], normalized[right]).ratio()
+            if similarity >= 0.94 and overlap >= 0.65:
+                raise RetrievalEvalError(
+                    "inauthentic_query_variants",
+                    f"case {case_id}: query variants are near-identical shells",
+                )
 
 
 def _normalise_relative_path(value: object, case_id: str) -> str:

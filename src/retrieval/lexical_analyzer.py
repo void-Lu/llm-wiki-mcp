@@ -2,16 +2,67 @@
 
 from __future__ import annotations
 
+import io
+import logging
 import re
+import warnings
 from collections.abc import Iterable
+from contextlib import contextmanager, redirect_stdout
 from dataclasses import dataclass
 from importlib import import_module
-from typing import Any
+from threading import Lock
+from typing import Any, Iterator
 
-try:
-    _jieba: Any | None = import_module("jieba")
-except ImportError:
-    _jieba = None
+_UNLOADED = object()
+_jieba: Any = _UNLOADED
+_initialized_module: Any | None = None
+_JIEBA_LOCK = Lock()
+
+
+@contextmanager
+def _quiet_jieba() -> Iterator[None]:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        warnings.filterwarnings("ignore", message=r".*pkg_resources.*", category=Warning)
+        with redirect_stdout(io.StringIO()):
+            yield
+
+
+def _get_jieba() -> Any | None:
+    global _jieba
+    if _jieba is _UNLOADED:
+        with _JIEBA_LOCK:
+            if _jieba is _UNLOADED:
+                with _quiet_jieba():
+                    try:
+                        _jieba = import_module("jieba")
+                    except ImportError:
+                        _jieba = None
+    module = _jieba
+    if module is not None:
+        _ensure_jieba_initialized(module)
+    return module
+
+
+def _ensure_jieba_initialized(module: Any) -> None:
+    global _initialized_module
+    if _initialized_module is module:
+        return
+    with _JIEBA_LOCK:
+        if _initialized_module is module:
+            return
+        with _quiet_jieba():
+            set_log_level = getattr(module, "setLogLevel", None)
+            if set_log_level is not None:
+                set_log_level(logging.ERROR)
+            initialize = getattr(module, "initialize", None)
+            if initialize is not None:
+                initialize()
+        _initialized_module = module
+
+
+def warmup() -> None:
+    _get_jieba()
 
 _LATIN_OR_CODE = re.compile(r"[a-z0-9_]+")
 _CJK_RUN = re.compile(r"[一-鿿]+")
@@ -42,7 +93,8 @@ _NAMESPACE_WILDCARD = re.compile(
 _MULTIWORD_RUN = re.compile(r"[a-z0-9_]+(?:\s+[a-z0-9_]+)+", re.I)
 _STOPWORDS = frozenset({
     "a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "does", "for", "from",
-    "how", "in", "is", "of", "on", "or", "should", "the", "to", "what", "when", "where",
+    "content", "contents", "detail", "details", "find", "how", "i", "in", "is", "of", "on", "or", "should", "the", "to",
+    "what", "when", "where",
     "which", "who", "why", "with",
 })
 _CJK_STOPWORDS = frozenset({
@@ -57,8 +109,6 @@ _CJK_STOPWORD_SINGLE = re.compile(
     r"(?<![\u4e00-\u9fff])[" + "".join(word for word in _CJK_STOPWORDS if len(word) == 1) + r"](?![\u4e00-\u9fff])"
 )
 _RAW_PREFIX_MIN_LENGTH = 3
-
-
 @dataclass(frozen=True)
 class QualifiedIdentifier:
     """Query-time representation of a namespace-qualified entity.
@@ -229,7 +279,8 @@ def extract_qualified_identifiers(text: str) -> list[QualifiedIdentifier]:
         key=lambda match: (match.start(), match.end()),
     )
     for match in matches:
-        if match.group("separator").isspace() and len(match.group("prefix")) != 1:
+        if (match.group("separator").isspace()
+                and (len(match.group("prefix")) != 1 or match.group("prefix").casefold() in _STOPWORDS)):
             continue
         try:
             identifier = _qualified_identifier_from_parts(match.group("prefix"), match.group("name"), match.group(0))
@@ -297,18 +348,28 @@ def code_tokens(text: str) -> list[str]:
     values: list[str] = []
     for identifier in re.findall(r"[A-Za-z0-9]+(?:[_./-][A-Za-z0-9]+)*", lowered):
         values.append(identifier.casefold())
-        parts = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", " ", identifier)
-        values.extend(part.casefold() for part in re.split(r"[_./-]+|\s+", parts) if part)
+        parts = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|(?<=[A-Za-z])(?=[0-9])|(?<=[0-9])(?=[A-Za-z])", " ", identifier)
+        atoms = [part.casefold() for part in re.split(r"[_./-]+|\s+", parts) if part]
+        values.extend(atoms)
+        values.extend(part.casefold() for part in re.findall(r"[A-Za-z]+|[0-9]+", identifier))
+        if "/" in identifier:
+            segments = [part.casefold() for part in identifier.split("/") if part]
+            values.extend(("/".join(segments), "".join(segments)))
+            if len(segments) > 2 and len(segments[0]) == 1:
+                values.append("/".join(segments[1:]))
     return list(dict.fromkeys(value for value in values if value not in _STOPWORDS))
 
 
 def cjk_tokens(text: str) -> list[str]:
     """Use optional jieba terms plus deterministic CJK bigrams."""
+    if not _CJK_RUN.search(text):
+        return []
     values: list[str] = []
-    if _jieba is not None:
+    module = _get_jieba()
+    if module is not None:
         values.extend(
             token.casefold()
-            for token in _jieba.cut_for_search(text)
+            for token in module.cut_for_search(text)
             if isinstance(token, str) and _CJK_RUN.fullmatch(token)
         )
     for run in _CJK_RUN.findall(text.casefold()):
@@ -321,12 +382,71 @@ def tokens(text: str) -> list[str]:
     return list(dict.fromkeys((*code_tokens(text), *cjk_tokens(text))))
 
 
+def _redundant_content_terms(text: str) -> set[str]:
+    redundant: set[str] = set()
+    for identifier in re.findall(r"[A-Za-z0-9]+(?:[_./-][A-Za-z0-9]+)*", text):
+        separated = re.sub(
+            r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|(?<=[A-Za-z])(?=[0-9])|(?<=[0-9])(?=[A-Za-z])",
+            " ", identifier,
+        )
+        atoms = [part.casefold() for part in re.split(r"[_./-]+|\s+", separated) if part]
+        segmented = bool(re.search(r"[_./-]|\d", identifier) or len(
+            re.findall(r"(?<=[a-z0-9])[A-Z]|[A-Z]{2,}[A-Z](?=[a-z])", identifier)
+        ) >= 2)
+        if len(atoms) > 1 and segmented:
+            redundant.add(identifier.casefold())
+    for identifier in extract_qualified_identifiers(text):
+        components = {part.casefold() for part in (*identifier.prefix_segments, *identifier.name_segments)}
+        redundant.update(alias.casefold() for alias in identifier.aliases if alias.casefold() not in components)
+    return redundant
+
+
+def _short_camel_fragments(text: str) -> set[str]:
+    fragments: set[str] = set()
+    for identifier in re.findall(r"[A-Za-z][A-Za-z0-9]*", text):
+        if re.fullmatch(r"[A-Z]{3,}[a-z]+", identifier):
+            fragments.update(part for part in code_tokens(identifier) if part != identifier.casefold())
+        if not re.search(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", identifier):
+            continue
+        separated = re.sub(
+            r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", " ", identifier,
+        )
+        fragments.update(
+            part.casefold() for part in separated.split()
+            if len(part) <= 2 and part.isalpha()
+        )
+    return fragments
+
+
 def content_tokens(text: str) -> list[str]:
     """Return tokens used for coverage, excluding common CN/EN query words."""
+    redundant = _redundant_content_terms(text)
+    short_fragments = _short_camel_fragments(text)
+    has_cjk = bool(_CJK_RUN.search(text))
+    if not has_cjk:
+        latin = code_tokens(text)
+        selected = [token for token in latin if token not in redundant and token not in short_fragments]
+        return selected or tokens(text)
+    module = _get_jieba()
+    if module is not None:
+        cjk = [token.casefold() for token in module.cut(text) if isinstance(token, str)
+               and _CJK_RUN.fullmatch(token) and len(token) > 1 and token not in _CJK_STOPWORDS]
+        cjk.extend(token.casefold() for token in module.cut_for_search(text) if isinstance(token, str)
+                   and _CJK_RUN.fullmatch(token) and len(token) > 1 and token not in _CJK_STOPWORDS)
+        latin = code_tokens(re.sub(r"[\u4e00-\u9fff]+", " ", text))
+        values = list(dict.fromkeys((*latin, *cjk)))
+        selected = [token for token in values if token not in redundant and token not in short_fragments]
+        return selected or tokens(text)
     content = _CJK_STOPWORD_PHRASES.sub(" ", text.casefold())
     content = _CJK_STOPWORD_SINGLE.sub(" ", content)
     content = re.sub(r"\b(?:" + "|".join(sorted(_STOPWORDS, key=len, reverse=True)) + r")\b", " ", content)
-    return tokens(content) or tokens(text)
+    fallback = []
+    for run in _CJK_RUN.findall(content):
+        fallback.extend([run] if len(run) == 1 else [run[index:index + 2] for index in range(len(run) - 1)])
+    fallback = [token for token in fallback if len(token) > 1]
+    values = list(dict.fromkeys((*code_tokens(re.sub(r"[\u4e00-\u9fff]+", " ", text)), *fallback)))
+    selected = [token for token in values if token not in redundant and token not in short_fragments]
+    return selected or tokens(text)
 
 
 def normalize(text: str | Iterable[str]) -> str:
@@ -453,7 +573,10 @@ def identifier_phrase_tokens(text: str) -> list[str]:
 
     if not _MULTIWORD_RUN.search(text):
         return []
-    return [value for value in tokens(text) if re.fullmatch(r"[a-z0-9_]+", value) and len(value) > 1]
+    values = [value for value in code_tokens(text) if re.fullmatch(r"[a-z0-9_]+", value) and len(value) > 1]
+    compact = {"".join((*identifier.prefix_segments, *identifier.name_segments))
+               for identifier in extract_qualified_identifiers(text)}
+    return [value for value in values if value not in compact]
 
 
 def identifier_phrase_fts_query(text: str) -> str:

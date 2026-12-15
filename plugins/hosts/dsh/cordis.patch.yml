@@ -1,3 +1,13 @@
+# The bundle mounts its own MCP manager only when the composition has no other
+# enabled @deepseek-ai/dsh-mcp-manager row. Web and Desktop profiles already mount
+# one as the mcp-manager row; a profile built from dsh-base alone, such as one
+# created by `dsh plugin add`, does not. Mount the manager once per Host.
 - insert:
+    - id: llm-wiki-mcp-manager
+      name: '@deepseek-ai/dsh-mcp-manager'
+      inject: [credentials]
+      disabled: !!js >-
+        [...loader.entries()].some(e => e.options.name === '@deepseek-ai/dsh-mcp-manager' && e.options.id !== 'llm-wiki-mcp-manager' && !e.disabled)
+
     - id: llm-wiki
       name: dsh-llm-wiki

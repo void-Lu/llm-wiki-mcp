@@ -13,7 +13,7 @@
 
 ## 模块入口与规范
 
-- Python 3.11+，`src/` layout；运行依赖为 `mcp`、`PyYAML`，无可选检索依赖；SQLite 投影使用 `PRAGMA user_version=3`。
+- Python 3.11+，`src/` layout；运行依赖为 `mcp`、`PyYAML`、`jieba`；SQLite 投影使用 `PRAGMA user_version=4`。
 - 入口：`llm-wiki-mcp` 指向 [cli.py](src/app/cli.py)，`llm-wiki-mcp-server` 指向 [server.py](src/app/server.py)；写入协调在 [store.py](src/engine/store.py)，召回在 [search.py](src/engine/search.py)，离线评测在 [bench.py](src/eval/bench.py)。
 - 按改动模块从 [.trellis/spec/backend/index.md](.trellis/spec/backend/index.md) 查找对应后端规范（写入、H1、来源校验、repair/audit、archive、目录安全、数据库、检索评测、错误处理、运行时配置与插件契约）。
 

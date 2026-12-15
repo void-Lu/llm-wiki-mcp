@@ -25,7 +25,11 @@ from engine.files import EngineError, read, replace, scan, stage
 from engine import index as index_module
 from engine.index import INDEX_SCHEMA_VERSION, SCOPES, IndexStore, tree_fingerprint
 from engine.markdown import parse, render
-from engine.search import SearchEngine
+from engine.search import (
+    SearchEngine, _anchor_score, _deduplicate_hits, _has_specific_query_match,
+    _exact_code_expression, _has_structured_query_match, _structured_code_rank,
+    _has_strong_query_identifier_match,
+)
 from engine.specs import is_placeholder_spec
 import engine.search as search_module
 from engine.store import Store
@@ -37,6 +41,177 @@ PAGE = {"op": "upsert_page", "path": "wiki/global/receiving-procedure.md", "titl
 FACT = {"op": "upsert_fact", "title": "Receiving Procedure", "entity": "receiving",
         "fact_key": "approval", "value": "quicksilver threshold", "evidence": "manual"}
 PAGE_PATH = "wiki/global/receiving-procedure.md"
+
+
+def test_exact_code_rank_prefers_canonical_module_path_over_mention_page():
+    module = {"title": "N/query module", "path": "wiki/concepts/netsuite-ss-modules/n-query.md"}
+    mention = {"title": "N/query multi-table joins", "path": "wiki/concepts/netsuite-learn-documents/nquery-multi-table-joins.md"}
+    assert search_module._exact_code_rank("N/query", module) < search_module._exact_code_rank("N/query", mention)
+    assert _structured_code_rank(["N/query"], module) < _structured_code_rank(["N/query"], mention)
+    method = {
+        "title": "N/runtime module", "path": "wiki/concepts/netsuite-ss-modules/n-runtime.md",
+        "code_terms": "runtime getcurrentscript get current script",
+    }
+    assert _structured_code_rank(["runtime.getCurrentScript"], method) < _structured_code_rank(
+        ["runtime.getCurrentScript"], mention,
+    )
+    ui_module = {"title": "N/ui/serverWidget module", "path": "wiki/concepts/netsuite-ss-modules/n-ui-serverwidget.md"}
+    assert _structured_code_rank(["ui/serverWidget"], ui_module) < _structured_code_rank(
+        ["ui/serverWidget"], mention,
+    )
+    assert 'code_tokens : "oauth" AND code_tokens : "2"' in _exact_code_expression("OAuth2")
+
+
+def test_rare_term_gate_only_accepts_matched_structured_identifiers():
+    assert _has_structured_query_match(
+        "runtime.getCurrentScript", {"runtime", "get", "current", "script"},
+    )
+    assert _has_structured_query_match("N/file", {"n", "file"})
+    assert _has_structured_query_match("OAuth2", {"oauth", "2"})
+    assert not _has_structured_query_match("OAuth2", {"oauth"})
+    assert not _has_structured_query_match("SuiteTax engine nexus", {"suitetax", "engine", "nexus"})
+    assert not _has_structured_query_match("P5", {"p"})
+    assert _anchor_score(
+        "runtime.getCurrentScript", {"alias_norms": "", "code_terms": "runtime.getcurrentscript runtime get current script",
+                                    "title": "N/runtime module"},
+        {"runtime": 1, "getcurrentscript": 1, "get": 1, "current": 1, "script": 1}, 392,
+    ) == 0.5
+
+
+def test_plain_title_term_anchor_does_not_count_as_identifier_evidence():
+    hit = {
+        "alias_norms": "",
+        "code_terms": "manufacturing",
+        "title": "Manufacturing Production Charges",
+        "path": "wiki/concepts/netsuite-ss-modules/n-manufacturing-productioncharges.md",
+    }
+
+    query = "NetSuite Manufacturing work center capacity planning"
+    assert _anchor_score(
+        query,
+        hit,
+        {"manufacturing": 3, "netsuite": 265},
+        392,
+    ) == 0.0
+    assert not search_module._has_strong_query_identifier_match(
+        query, {"manufacturing"}, "manufacturing",
+    )
+    assert _anchor_score(
+        "NetSuite", {"alias_norms": "", "code_terms": "netsuite", "title": "NetSuite"}, {"netsuite": 40}, 100,
+    ) == 0.0
+
+
+def test_specific_code_query_requires_all_explicit_identifiers():
+    term_df = {"netsuite": 265, "suiteql": 4, "qualifywindowfunction": 200}
+
+    assert not _has_specific_query_match(
+        "NetSuite SuiteQL qualifyWindowFunction window function",
+        {"netsuite", "suiteql", "window", "function"},
+        term_df,
+        392,
+    )
+    assert not _has_specific_query_match(
+        "NetSuite SuiteQL qualifyWindowFunction window function",
+        {"netsuite", "qualify", "window", "function"},
+        term_df,
+        392,
+    )
+    assert _has_specific_query_match(
+        "NetSuite SuiteQL qualifyWindowFunction window function",
+        {"suiteql", "qualifywindowfunction", "window", "function"},
+        term_df,
+        392,
+    )
+    assert not _has_specific_query_match("OAuth2", {"oauth"}, {"oauth2": 0}, 392)
+    assert _has_specific_query_match(
+        "runtime.getCurrentScript", {"runtime", "get", "current", "script"}, {}, 392,
+    )
+    assert _has_specific_query_match(
+        "NetSuite Manufacturing work center",
+        {"netsuite", "manufacturing"},
+        {"netsuite": 265, "manufacturing": 3},
+        392,
+    )
+    assert _has_specific_query_match(
+        "deployment.xml",
+        {"deployment", "xml"},
+        {},
+        392,
+    )
+    assert _has_specific_query_match(
+        "TBA/OAuth",
+        {"tba", "oauth", "authentication"},
+        {"tba/oauth": 1},
+        392,
+    )
+    fragments = {"summary", "stages", "hostname", "map/reduce"}
+    assert not _has_specific_query_match(
+        "summary.stagesByHostname Map/Reduce", fragments, {}, 392,
+        "summary stages hostname map/reduce",
+    )
+    assert _has_specific_query_match(
+        "summary.stagesByHostname Map/Reduce", fragments, {}, 392,
+        "summary.stagesbyhostname map/reduce",
+    )
+    assert not _has_strong_query_identifier_match(
+        "summary.stagesByHostname", fragments, "summary stages hostname",
+    )
+    assert _has_strong_query_identifier_match(
+        "summary.stagesByHostname", fragments, "summary.stagesbyhostname",
+    )
+
+
+def test_structured_member_requires_exact_code_term_evidence():
+    assert not _has_specific_query_match(
+        "runtime.getCurrentScript", {"runtime", "get", "current", "script"}, {}, 392,
+        "runtime get current script",
+    )
+    assert _has_specific_query_match(
+        "runtime.getCurrentScript", {"runtime", "get", "current", "script"}, {}, 392,
+        "runtime getcurrentscript get current script",
+    )
+
+
+def test_namespace_match_cannot_bypass_quoted_member_evidence(tmp_path):
+    store = Store(tmp_path)
+    query = "Does cache/store expose `cache/store.createGraphQL` to build graph joins?"
+    store.execute([{
+        "op": "upsert_page", "path": "wiki/reference/cache-store.md", "title": "cache/store module",
+        "content": "# cache/store module\n\nThe cache/store module creates graph joins and builds queries.",
+    }])
+    search = SearchEngine(tmp_path)
+
+    assert all(hit["path"] != "wiki/reference/cache-store.md" for hit in search.recall(query)["hits"])
+
+    store.execute([{
+        "op": "upsert_page", "path": "wiki/reference/query-api.md", "title": "Query API",
+        "content": "# Query API\n\n`cache/store.createGraphQL(options)` builds graph joins.",
+    }])
+    assert any(hit["path"] == "wiki/reference/query-api.md" for hit in search.recall(query)["hits"])
+
+
+def test_deduplicate_hits_merges_query_sources_for_same_page():
+    hits = [
+        {"path": "wiki/a.md", "ordinal": 0, "_query_indices": {0}},
+        {"path": "wiki/b.md", "ordinal": 0, "_query_indices": {1}},
+        {"path": "wiki/a.md", "ordinal": 1, "_query_indices": {2}},
+    ]
+
+    selected = _deduplicate_hits(hits, limit=3, query_count=3)
+
+    assert [hit["path"] for hit in selected] == ["wiki/a.md", "wiki/b.md"]
+    assert selected[0]["_query_indices"] == {0, 2}
+
+
+def test_deduplicate_hits_selects_best_distinct_hit_for_each_query():
+    hits = [
+        {"path": "wiki/a.md", "ordinal": 0, "_query_indices": {0, 1}, "_query_ranks": {0: 5, 1: 1}},
+        {"path": "wiki/b.md", "ordinal": 0, "_query_indices": {0, 1}, "_query_ranks": {0: 1, 1: 2}},
+    ]
+
+    selected = _deduplicate_hits(hits, limit=2, query_count=2)
+
+    assert [hit["path"] for hit in selected] == ["wiki/b.md", "wiki/a.md"]
 
 
 def test_sqlite_connections_are_owned_by_index_module():
@@ -81,6 +256,90 @@ def test_index_schema_version_matches_database_and_user_docs(tmp_path):
     for path in (Path("CLAUDE.md"), Path("README.md"),
                  Path(".trellis/spec/backend/database-guidelines.md")):
         assert f"PRAGMA user_version={INDEX_SCHEMA_VERSION}" in path.read_text(encoding="utf-8")
+
+
+def test_projection_caches_page_term_df_and_supersede_closure(tmp_path):
+    wiki = tmp_path / "wiki" / "global"
+    wiki.mkdir(parents=True)
+    pages = {
+        "a.md": "---\nid: P-001\nstatus: active\ncontradicts: [P-003]\nsupersedes: []\n---\n\n# Old quartz page\n\nquartz signal\n",
+        "b.md": "---\nid: P-002\nstatus: superseded\nsupersedes: [P-001]\n---\n\n# Middle quartz page\n\nquartz signal\n",
+        "c.md": "---\nid: P-003\nsupersedes: [wiki/global/b.md]\n---\n\n# Current quartz page\n\nquartz signal\n",
+    }
+    for name, body in pages.items():
+        (wiki / name).write_text(body, encoding="utf-8")
+
+    index = IndexStore(tmp_path)
+    index.rebuild("active")
+    with index.snapshot("active") as conn:
+        projected = index.projection("active", conn)
+
+    assert projected["page_count"] == 3
+    assert projected["term_df"]["quartz"] == 3
+    assert projected["superseded_paths"] == frozenset({"wiki/global/a.md", "wiki/global/b.md"})
+    assert projected["contradicts"] == {}
+
+
+def test_raw_projection_skips_graph_build_and_keeps_term_frequencies(tmp_path, monkeypatch):
+    import engine.index as index_module
+
+    source = tmp_path / "raw" / "sources" / "current.md"
+    source.parent.mkdir(parents=True)
+    source.write_text("# Current Ledger\n\nQuartz shipment marker.\n", encoding="utf-8")
+    index = IndexStore(tmp_path)
+    index.rebuild("raw")
+
+    def unexpected_graph_resolution(*args, **kwargs):
+        pytest.fail("raw retrieval does not need graph resolution")
+
+    monkeypatch.setattr(index_module, "resolve_wikilink", unexpected_graph_resolution)
+    with index.snapshot("raw") as conn:
+        projected = index.projection("raw", conn)
+
+    assert projected["page_count"] == 1
+    assert projected["term_df"]["quartz"] == 1
+    assert projected["graph_edges"] == {}
+
+
+def test_recall_skips_oversized_conflict_group_and_keeps_later_fitting_hit(tmp_path, monkeypatch):
+    search = SearchEngine(tmp_path)
+    peer_a, peer_b = "P-101", "P-102"
+    hits = [
+        {"path": "wiki/global/a.md", "page_id": peer_a, "text": f"[CONFLICT with {peer_b}]" + "a" * 500,
+         "conflicts_with": [peer_b]},
+        {"path": "wiki/global/b.md", "page_id": peer_b, "text": f"[CONFLICT with {peer_a}]" + "b" * 500,
+         "conflicts_with": [peer_a]},
+        {"path": "wiki/global/short.md", "page_id": "P-103", "text": "short evidence"},
+    ]
+    monkeypatch.setattr(search, "_recall", lambda *_args, **_kwargs: (hits, False))
+
+    result = search.recall("evidence", raw_fallback=False, limit=3, budget=350)
+
+    assert [hit["path"] for hit in result["hits"]] == ["wiki/global/short.md"]
+    assert not any("conflicts_with" in hit for hit in result["hits"])
+
+
+def test_json_2600_recall_keeps_later_hit_after_oversized_conflict_group(tmp_path, monkeypatch):
+    search = SearchEngine(tmp_path)
+    peer_a, peer_b = "P-101", "P-102"
+    oversized_labels = [f"P-{index:05d}-" + "x" * 64 for index in range(200)]
+    hits = [
+        {"path": "wiki/global/a.md", "page_id": peer_a, "text": f"[CONFLICT with {peer_b}]" + "a" * 500,
+         "conflicts_with": [peer_b, *oversized_labels]},
+        {"path": "wiki/global/b.md", "page_id": peer_b, "text": f"[CONFLICT with {peer_a}]" + "b" * 500,
+         "conflicts_with": [peer_a]},
+        {"path": "wiki/global/short.md", "page_id": "P-103", "text": "short evidence"},
+    ]
+    monkeypatch.setattr(search, "_recall", lambda *_args, **_kwargs: (hits, False))
+    monkeypatch.setattr(server_module, "_engines", lambda _vault: (search, None))
+
+    response = server_module.wiki_recall(
+        query="evidence", raw_fallback=False, limit=3, budget=2600, format="json",
+    )
+
+    assert not response.is_error
+    assert [hit["page_id"] for hit in response.structured_content["hits"]] == ["P-103"]
+    assert len(response.model_dump_json(by_alias=True, exclude_none=True).encode()) <= 2600
 
 
 def test_fact_rebuild_and_expired_visibility(tmp_path):
@@ -1033,7 +1292,7 @@ def test_aliases_are_persisted_and_exactly_recalled(tmp_path):
     assert search.recall("dock intake")["hits"][0]["path"] == PAGE_PATH
     assert search.recall("receiving dock")["hits"][0]["path"] == PAGE_PATH
     with search.index.snapshot("active") as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
         assert conn.execute("SELECT alias_norm FROM entity_aliases WHERE alias_norm='dock intake'").fetchone()
         assert [row[1] for row in conn.execute("PRAGMA table_info(passages_fts)")] == [
             "archive_id", "page_path", "ordinal", "entity_aliases", "title_desc_key", "code_tokens", "cjk_tokens",
@@ -1083,17 +1342,285 @@ def test_code_anchor_requires_a_strong_identifier(tmp_path):
     store.execute([{
         "op": "upsert_page", "title": "Integration Notes",
         "content": "# Integration Notes\n\nThe record.lookup_result field stores the returned object.",
-    }])
+    }, *[{
+        "op": "upsert_page", "path": f"wiki/global/unrelated-{number}.md", "title": f"Unrelated {number}",
+        "content": f"# Unrelated {number}\n\nIndependent topic marker {number}.",
+    } for number in range(9)]])
     search = SearchEngine(tmp_path, graph=False)
 
     assert search.recall("为什么 record.lookup_result 返回为空", raw_fallback=False)["hits"]
     assert search.recall("不存在的 mqtt 参数", raw_fallback=False)["hits"] == []
 
 
+def test_structured_member_evidence_blocks_topic_aliases_and_graph_neighbors(tmp_path):
+    alias_query = "runtime getCurrentScript trigger source"
+    topic_path = "wiki/global/runtime-topic.md"
+    member_path = "wiki/global/runtime-member.md"
+    parameter_path = "wiki/global/runtime-parameter.md"
+    Store(tmp_path).execute([
+        {
+            "op": "upsert_page", "path": topic_path, "title": "N/runtime Trigger Context",
+            "aliases": [alias_query],
+            "content": "# N/runtime Trigger Context\n\nThe get current script records runtime trigger source and context.",
+        },
+        {
+            "op": "upsert_page", "path": member_path, "title": "N/runtime Current Script Member",
+            "content": (
+                "# N/runtime Current Script Member\n\n"
+                "The `runtime.getCurrentScript` member and `runtime.getParameter` member report execution context.\n\n"
+                "[[runtime-topic]]"
+            ),
+        },
+        {
+            "op": "upsert_page", "path": parameter_path, "title": "N/runtime Parameter Member",
+            "content": "# N/runtime Parameter Member\n\nThe `runtime.getParameter` member reads a script parameter.",
+        },
+    ])
+    search = SearchEngine(tmp_path, graph=True)
+
+    alias_result = search.recall(alias_query, raw_fallback=False)
+    alias_paths = {hit["path"] for hit in alias_result["hits"]}
+    assert alias_paths <= {member_path}
+
+    result = search.recall(
+        [
+            "Which runtime member runtime.getCurrentScript reports the trigger source?",
+            "Find the runtime.getCurrentScript member that reports the trigger source.",
+        ],
+        limit=5, raw_fallback=False,
+    )
+    paths = [hit["path"] for hit in result["hits"]]
+    assert member_path in paths
+    assert topic_path not in paths
+
+    same_quote_all = search.recall(
+        "Find a page containing runtime.getCurrentScript and runtime.getParameter.",
+        limit=5, raw_fallback=False,
+    )
+    same_quote_paths = [hit["path"] for hit in same_quote_all["hits"]]
+    assert member_path in same_quote_paths
+    assert parameter_path not in same_quote_paths
+
+    parameter_only = search.recall(
+        "Which runtime member runtime.getParameter reads a script parameter?",
+        limit=5, raw_fallback=False,
+    )
+    assert parameter_path in [hit["path"] for hit in parameter_only["hits"]]
+
+def test_recall_uses_rare_title_term_for_natural_language_anchor(tmp_path):
+    target_path = "wiki/global/portlet-overview.md"
+    operations = [
+        {
+            "op": "upsert_page", "path": target_path, "title": "Portlet Dashboard Overview",
+            "content": "# Portlet Dashboard Overview\n\nA portlet is a dashboard component.",
+        },
+        *[
+            {
+                "op": "upsert_page", "path": f"wiki/global/unrelated-{index}.md",
+                "title": f"Unrelated Topic {index}",
+                "content": f"# Unrelated Topic {index}\n\nA distinct subject without matching vocabulary {index}.",
+            }
+            for index in range(19)
+        ],
+    ]
+    outcome = Store(tmp_path).execute(operations)
+    assert outcome["ok"], outcome
+
+    result = SearchEngine(tmp_path).recall(
+        "What does the Portlet Dashboard component do?", raw_fallback=False,
+    )
+
+    assert result["ok"], result
+    assert target_path in [hit["path"] for hit in result["hits"]]
+
+
+def test_recall_ranks_exact_title_phrase_before_topical_body_matches(tmp_path):
+    query = "Can each of a UE, Suitelet, and Map/Reduce script read its present execution context?"
+    target_path = "wiki/global/execution-context.md"
+    noisy_body = (f"UE Suitelet Map Reduce script present execution context current runtime source trigger. {query} ") * 2
+    operations = [
+        {
+            "op": "upsert_page", "path": target_path, "title": "SuiteScript Execution Context",
+            "content": (
+                "# SuiteScript Execution Context\n\n"
+                "All User Event, Suitelet, and Map/Reduce scripts can read the present execution context "
+                "from runtime.ContextType. This page explains this execution context in detail."
+            ),
+        },
+        *[
+            {
+                "op": "upsert_page", "path": f"wiki/global/overview-{index}.md",
+                "title": f"Automation Overview {index}",
+                "content": f"# Automation Overview {index}\n\n{noisy_body}",
+            }
+            for index in range(14)
+        ],
+    ]
+    outcome = Store(tmp_path).execute(operations)
+    assert outcome["status"] == "committed", outcome
+
+    result = SearchEngine(tmp_path, graph=False).recall(
+        query, limit=50, budget=10_000, raw_fallback=False,
+    )
+
+    assert result["ok"], result
+    assert result["hits"][0]["path"] == target_path
+
+
+def test_recall_prioritizes_rare_query_terms_in_title_over_body_repetition(tmp_path):
+    query = "Which RESTlet handler receives the HTTP DELETE request?"
+    target_path = "wiki/global/restlet-delete-handler.md"
+    noisy_body = ("RESTlet handler receives the HTTP DELETE request; " * 12)
+    operations = [
+        {
+            "op": "upsert_page", "path": target_path, "title": "RESTlet DELETE",
+            "content": "# RESTlet DELETE\n\nA RESTlet handler receives an HTTP DELETE request.",
+        },
+        {
+            "op": "upsert_page", "path": "wiki/global/http-request-handler.md",
+            "title": "HTTP Request Handler Reference",
+            "content": f"# HTTP Request Handler Reference\n\n{noisy_body}",
+        },
+        *[
+            {
+                "op": "upsert_page", "path": f"wiki/global/http-overview-{index}.md",
+                "title": f"HTTP Request Overview {index}",
+                "content": f"# HTTP Request Overview {index}\n\nHTTP request handler overview {index}.",
+            }
+            for index in range(16)
+        ],
+    ]
+    outcome = Store(tmp_path).execute(operations)
+    assert outcome["ok"], outcome
+
+    result = SearchEngine(tmp_path, graph=False).recall(
+        query, limit=5, budget=10_000, raw_fallback=False,
+    )
+
+    assert result["ok"], result
+    assert result["hits"][0]["path"] == target_path, [hit["path"] for hit in result["hits"]]
+
+
+def test_recall_uses_natural_context_after_module_symbol(tmp_path):
+    query = "Which N/runtime execution context reports the source?"
+    target_path = "wiki/concepts/netsuite-script-types/runtime-execution-context.md"
+    operations = [
+        {
+            "op": "upsert_page", "path": "wiki/concepts/netsuite-ss-modules/n-runtime.md",
+            "title": "N/runtime Module",
+            "content": "# N/runtime Module\n\nThe N/runtime module provides runtime information and script context.",
+        },
+        {
+            "op": "upsert_page", "path": target_path, "title": "N/runtime Execution Context",
+            "content": (
+                "# N/runtime Execution Context\n\n"
+                "The N/runtime execution context reports the trigger source for the current script."
+            ),
+        },
+    ]
+    outcome = Store(tmp_path).execute(operations)
+    assert outcome["ok"], outcome
+
+    result = SearchEngine(tmp_path, graph=False).recall(
+        query, limit=5, budget=10_000, raw_fallback=False,
+    )
+
+    assert result["ok"], result
+    assert result["hits"][0]["path"] == target_path
+    module_lookup = SearchEngine(tmp_path, graph=False).recall(
+        "N/runtime", limit=5, budget=10_000, raw_fallback=False,
+    )
+    assert module_lookup["hits"][0]["path"] == "wiki/concepts/netsuite-ss-modules/n-runtime.md"
+
+
+def test_namespace_context_query_keeps_relevant_page_ahead_of_weak_title_matches(tmp_path):
+    target_path = "wiki/concepts/netsuite-script-types/runtime-context.md"
+    operations = [
+        {
+            "op": "upsert_page", "path": "wiki/concepts/netsuite-ss-modules/n-runtime.md",
+            "title": "N/runtime Module",
+            "content": "# N/runtime Module\n\n" + ("N/runtime provides script runtime information and properties. " * 12),
+        },
+        {
+            "op": "upsert_page", "path": target_path,
+            "title": "SuiteScript Execution Context: runtime.ContextType",
+            "content": (
+                "# SuiteScript Execution Context: runtime.ContextType\n\n"
+                "The N/runtime runtime.executionContext property reports what triggered the current script. "
+                "N/runtime 的 runtime.executionContext 属性返回当前脚本的执行上下文和触发来源。"
+            ),
+        },
+        {
+            "op": "upsert_page", "path": "wiki/concepts/netsuite-suitescript-examples/https-sample.md",
+            "title": "N/https Script Samples",
+            "content": (
+                "# N/https Script Samples\n\n"
+                + ("An N/https sample mentions an N/runtime property, trigger source, and running script. " * 30)
+                + "N/runtime 属性、当前脚本和触发来源的说明。"
+            ),
+        },
+    ]
+    outcome = Store(tmp_path).execute(operations)
+    assert outcome["status"] == "committed", outcome
+
+    result = SearchEngine(tmp_path, graph=False).recall(
+        [
+            "Which property from N/runtime reports the trigger source of the running script?",
+            "读取当前脚本触发来源的 N/runtime 属性叫什么？",
+        ],
+        limit=5, budget=1800, raw_fallback=False,
+    )
+
+    assert result["ok"], result
+    assert target_path in [hit["path"] for hit in result["hits"]], [hit["path"] for hit in result["hits"]]
+
+
+def test_entrypoint_query_recalls_matching_script_type_page(tmp_path):
+    target_path = "wiki/concepts/netsuite-script-types/SuiteScript-2-1-脚本类型：Suitelet.md"
+    operations = [
+        {
+            "op": "upsert_page", "path": target_path,
+            "title": "SuiteScript 2.1 脚本类型：Suitelet",
+            "content": (
+                "# SuiteScript 2.1 脚本类型：Suitelet\n\n"
+                "The Suitelet entry point is onRequest(params). params.request and params.response "
+                "provide the HTTP request and response."
+            ),
+        },
+        {
+            "op": "upsert_page", "path": "wiki/concepts/netsuite-learn-documents/suitelet-api-guide.md",
+            "title": "Suitelet as API: HTTP Request Handling",
+            "content": (
+                "# Suitelet as API: HTTP Request Handling\n\n"
+                "A Suitelet API receives an HTTP request and returns a response. Route page and API "
+                "requests through an action parameter."
+            ),
+        },
+        {
+            "op": "upsert_page", "path": "wiki/concepts/netsuite-ss-modules/n-http.md",
+            "title": "N/http Module",
+            "content": "# N/http Module\n\nThe module provides HTTP request and response APIs.",
+        },
+    ]
+    assert Store(tmp_path).execute(operations)["status"] == "committed"
+
+    result = SearchEngine(tmp_path, graph=False).recall(
+        [
+            "Which Suitelet entry point receives an HTTP request?",
+            "Which Suitelet handler receives the request and provides the response?",
+        ],
+        limit=5, budget=10_000, raw_fallback=False,
+    )
+
+    assert result["ok"], result
+    assert target_path in [hit["path"] for hit in result["hits"]]
+
+
 def test_long_lowercase_code_identifier_survives_mixed_query_coverage(tmp_path):
     Store(tmp_path).execute([{
         "op": "upsert_page", "title": "Inventory Assignment API",
-        "content": "# Inventory Assignment API\n\nThe issueinventorynumber field is required.",
+        "content": "# Inventory Assignment API\n\nThe issueinventorynumber field is required. "
+                   "setCurrentSublistText identifies that field in the current row.",
     }])
     search = SearchEngine(tmp_path, graph=False)
 
@@ -1104,6 +1631,75 @@ def test_long_lowercase_code_identifier_survives_mixed_query_coverage(tmp_path):
 
     assert result["hits"]
     assert result["hits"][0]["path"].endswith("inventory-assignment-api.md")
+
+
+def test_multi_variant_exact_alias_keeps_other_variant_results(tmp_path):
+    Store(tmp_path).execute([
+        {"op": "upsert_page", "path": "wiki/global/n-file.md", "title": "N/file module",
+         "content": "# N/file module\n\nUse N/file to read and write files."},
+        {"op": "upsert_page", "path": "wiki/global/radiator.md", "title": "Radiator Guide",
+         "aliases": ["Crimson Radiator"], "content": "# Radiator Guide\n\nService procedures."},
+        {"op": "upsert_page", "path": "wiki/global/probe.md", "title": "Temperature Probe",
+         "content": "# Temperature Probe\n\nTelemetry sampling interval is configurable."},
+    ])
+
+    hits = SearchEngine(tmp_path, graph=False).recall(
+        ["N/file read file contents", "Crimson Radiator", "Temperature Probe telemetry"],
+        limit=3, raw_fallback=False,
+    )["hits"]
+
+    assert {hit["path"] for hit in hits} == {
+        "wiki/global/n-file.md", "wiki/global/radiator.md", "wiki/global/probe.md",
+    }
+
+
+def test_multi_variant_exact_code_prefers_canonical_module(tmp_path):
+    Store(tmp_path).execute([
+        {"op": "upsert_page", "path": "wiki/concepts/netsuite-ss-modules/n-runtime.md",
+         "title": "N/runtime module", "content": "# N/runtime module\n\n"
+         "`runtime.getCurrentScript()` returns the current script object."},
+        {"op": "upsert_page", "path": "wiki/concepts/netsuite-learn-documents/runtime-guidance.md",
+         "title": "Runtime guidance", "content": "# Runtime guidance\n\n"
+         "The runtime.getCurrentScript() method is mentioned here."},
+    ])
+
+    hits = SearchEngine(tmp_path, graph=False).recall(
+        ["runtime.getCurrentScript", "runtime.getCurrentScript guidance"],
+        limit=2, raw_fallback=False,
+    )["hits"]
+
+    assert hits[0]["path"] == "wiki/concepts/netsuite-ss-modules/n-runtime.md"
+
+
+def test_mixed_qualified_code_query_requires_both_identifier_and_prose(tmp_path):
+    Store(tmp_path).execute([
+        {"op": "upsert_page", "path": "wiki/global/code-only.md", "title": "N/auth Module",
+         "content": "# N/auth Module\n\nAuthentication API reference."},
+        {"op": "upsert_page", "path": "wiki/global/prose-only.md", "title": "Security Access Guide",
+         "content": "# Security Access Guide\n\nConfigure permissions."},
+        {"op": "upsert_page", "path": "wiki/global/combined.md", "title": "Security Access and N/auth",
+         "content": "# Security Access and N/auth\n\nConfigure permissions for the N/auth module."},
+    ])
+
+    hits = SearchEngine(tmp_path, graph=False).recall(
+        "security access and N/auth", limit=5, raw_fallback=False,
+    )["hits"]
+
+    assert [hit["path"] for hit in hits] == ["wiki/global/combined.md"]
+
+
+def test_oov_latin_terms_gate_active_and_raw_fallback(tmp_path):
+    Store(tmp_path).execute([
+        {"op": "upsert_page", "path": "wiki/global/white-label.md", "title": "White Label Guide",
+         "content": "# White Label Guide\n\nConfigure whitelabel mode."},
+        {"op": "ingest_raw", "path": "raw/sources/white-label.md",
+         "content": "# White Label Guide\n\nConfigure whitelabel mode."},
+    ])
+
+    result = SearchEngine(tmp_path, graph=False).recall("Zorbital whitelabel", raw_fallback=True)
+
+    assert result["hits"] == []
+    assert result["code"] == "low_confidence"
 
 
 def test_list_status_reports_read_only_index_freshness(tmp_path):
@@ -1202,8 +1798,8 @@ def test_raw_recall_uses_metadata_freshness_by_default_but_active_is_strict(tmp_
     assert calls == [("metadata", "raw"), ("content", "active")]
 
 
-@pytest.mark.parametrize("version", [0, 1, 2, 4, 5])
-def test_schema_non_v3_versions_rebuild_into_v3_without_legacy_vector_table(tmp_path, version):
+@pytest.mark.parametrize("version", [0, 1, 2, 3, 5])
+def test_schema_non_v4_versions_rebuild_into_v4_without_legacy_vector_table(tmp_path, version):
     store = Store(tmp_path)
     store.execute([PAGE])
     with sqlite3.connect(store.index.path("active")) as conn:
@@ -1213,12 +1809,12 @@ def test_schema_non_v3_versions_rebuild_into_v3_without_legacy_vector_table(tmp_
         store.index.status("active")
     store.index.rebuild("active", force=False)
     with store.index.snapshot("active") as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
         assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name='vectors'").fetchone()
     assert SearchEngine(tmp_path).recall("receiving dispatch evidence")["hits"]
 
 
-def test_schema_v3_rejects_missing_required_columns_and_rebuilds(tmp_path):
+def test_schema_v4_rejects_missing_required_columns_and_rebuilds(tmp_path):
     store = Store(tmp_path)
     store.execute([PAGE])
     with sqlite3.connect(store.index.path("active")) as conn:
@@ -1228,7 +1824,7 @@ def test_schema_v3_rejects_missing_required_columns_and_rebuilds(tmp_path):
         store.index.status("active")
     store.index.rebuild("active", force=False)
     with store.index.snapshot("active") as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
         assert "distilled" in {row[1] for row in conn.execute("PRAGMA table_info(pages)")}
 
 
@@ -1244,7 +1840,7 @@ def test_incomplete_schema_v3_adds_epistemic_projection_columns_and_reprojects(t
         store.index.status("active")
     store.index.rebuild("active", force=False)
     with store.index.snapshot("active") as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
         assert {row[1] for row in conn.execute("PRAGMA table_info(pages)")} >= {"description", "tier"}
         assert "rel_type" in {row[1] for row in conn.execute("PRAGMA table_info(graph_edges)")}
 
@@ -1391,6 +1987,23 @@ def test_relation_recall_expands_indexed_inbound_and_shared_source(tmp_path):
         assert search.get(hit["path"])["content_hash"] == hit["content_hash"]
     assert not search.recall("unrelated seasonal budgets for shipments")["hits"]
     assert snapshot(tmp_path) == before
+
+
+def test_graph_expansion_downranks_navigation_pages_for_content_queries(tmp_path):
+    Store(tmp_path).execute([
+        {"op": "upsert_page", "path": "wiki/global/seed.md", "title": "Zircon Deployment Note",
+         "content": "---\nrelated_objects: [index, procedure]\n---\n# Zircon Deployment Note\n\nZircon deployment relation map."},
+        {"op": "upsert_page", "path": "wiki/global/index.md", "title": "Zircon Index", "type": "project_index",
+         "content": "# General Index\n\nNavigation for this project."},
+        {"op": "upsert_page", "path": "wiki/global/procedure.md", "title": "Deployment Procedure",
+         "content": "# Deployment Procedure\n\nSteps for the release."},
+    ])
+
+    paths = [hit["path"] for hit in SearchEngine(tmp_path).recall(
+        "Zircon deployment relation map", limit=3, raw_fallback=False,
+    )["hits"]]
+
+    assert paths.index("wiki/global/procedure.md") < paths.index("wiki/global/index.md")
 
 
 def test_runtime_config_isolated(tmp_path, monkeypatch):
@@ -1550,6 +2163,7 @@ def test_metadata_fast_freshness_accepts_same_size_restored_timestamp_edit(tmp_p
     search = SearchEngine(tmp_path, freshness_mode="metadata_fast")
     assert search.recall("dispatch evidence")["hits"]
 
+
     path = tmp_path / PAGE_PATH
     before = path.stat()
     content = path.read_bytes()
@@ -1559,10 +2173,10 @@ def test_metadata_fast_freshness_accepts_same_size_restored_timestamp_edit(tmp_p
     assert search.recall("dispatch evidence")["hits"]
 
 
-def test_data_version_freshness_skips_hot_scan_and_invalidates_after_store_write(tmp_path: Path, monkeypatch) -> None:
+def test_metadata_fast_freshness_skips_hot_scan_and_invalidates_after_store_write(tmp_path: Path, monkeypatch) -> None:
     store = Store(tmp_path)
     store.execute([PAGE])
-    search = SearchEngine(tmp_path, freshness_mode="data_version")
+    search = SearchEngine(tmp_path, freshness_mode="metadata_fast")
     original = index_module.tree_meta_fingerprint
     scans = 0
 
@@ -1585,10 +2199,10 @@ def test_data_version_freshness_skips_hot_scan_and_invalidates_after_store_write
     assert scans == 2
 
 
-def test_data_version_freshness_invalidates_across_threads_after_store_write(tmp_path: Path) -> None:
+def test_metadata_fast_freshness_invalidates_across_threads_after_store_write(tmp_path: Path) -> None:
     store = Store(tmp_path)
     store.execute([PAGE])
-    search = SearchEngine(tmp_path, freshness_mode="data_version")
+    search = SearchEngine(tmp_path, freshness_mode="metadata_fast")
     first_done, release_first = Event(), Event()
     first_thread: list[int] = []
 
@@ -1617,14 +2231,14 @@ def test_data_version_freshness_invalidates_across_threads_after_store_write(tmp
     assert search.recall("replacement evidence", raw_fallback=False)["hits"]
 
 
-def test_data_version_non_wal_update_clears_cache_and_does_not_return_stale_hits(tmp_path: Path) -> None:
+def test_metadata_fast_non_wal_update_clears_cache_and_does_not_return_stale_hits(tmp_path: Path) -> None:
     store = Store(tmp_path)
     store.execute([PAGE])
     db_path = store.index.path("active")
     with sqlite3.connect(db_path) as writer:
         assert writer.execute("PRAGMA journal_mode=DELETE").fetchone()[0].casefold() == "delete"
 
-    search = SearchEngine(tmp_path, freshness_mode="data_version")
+    search = SearchEngine(tmp_path, freshness_mode="metadata_fast")
     assert search.recall("dispatch evidence", raw_fallback=False)["hits"]
     before_inode = db_path.stat().st_ino
     assert search.index._freshness_cache
@@ -1647,7 +2261,7 @@ def test_active_recall_does_not_scan_raw_until_fallback_is_used(tmp_path: Path, 
     (tmp_path / "raw/sources/raw.md").write_text(
         "# Raw note\n\nThe raw marker is here.", encoding="utf-8")
     IndexStore(tmp_path).rebuild("active", "raw")
-    search = SearchEngine(tmp_path, freshness_mode="data_version")
+    search = SearchEngine(tmp_path)
     original_meta = index_module.tree_meta_fingerprint
     original_content = index_module.tree_fingerprint
     raw_scans = 0

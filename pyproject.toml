@@ -5,7 +5,7 @@ backend-path = ["."]
 
 [project]
 name = "llm-wiki-mcp"
-version = "2.3.0"
+version = "2.5.0"
 description = "Local MCP server for Obsidian LLM Wiki maintenance"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -25,6 +25,7 @@ classifiers = [
 dependencies = [
     "mcp>=2,<3",
     "PyYAML>=6.0.2",
+    "jieba>=0.42.1",
 ]
 
 [project.optional-dependencies]
