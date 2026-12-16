@@ -348,7 +348,7 @@ def test_builder_rejects_dirty_git_tree_by_default_and_allows_override(
 def test_all_host_manifests_match_package_version() -> None:
     package = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     version = tomllib.loads(package)["project"]["version"]
-    assert version == "2.5.1"
+    assert version == "2.5.2"
     for host in HOSTS:
         manifest = json.loads((ROOT / "plugins" / "hosts" / host / MANIFEST_PATHS[host])
                               .read_text(encoding="utf-8"))
@@ -1105,8 +1105,8 @@ def test_bundled_stdio_server_handshake_and_concurrent_writes(
             data_b = res_b.structured_content or json.loads(res_b.content[0].text)
             assert data_a["ok"] is True, data_a
             assert data_b["ok"] is True, data_b
-            assert (vault / "wiki/entities/systems/proc-a-note.md").is_file()
-            assert (vault / "wiki/entities/systems/proc-b-note.md").is_file()
+            assert (vault / "wiki/concepts/proc-a-note.md").is_file()
+            assert (vault / "wiki/concepts/proc-b-note.md").is_file()
 
     asyncio.run(asyncio.wait_for(_exercise(), timeout=180))
 

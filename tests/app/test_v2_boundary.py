@@ -1141,7 +1141,7 @@ def test_cli_archive_verify_and_purge_preserve_id_high_water(
     assert _cli(cfg, *args, "--authorize", monkeypatch=monkeypatch, capsys=capsys)["projection_state"] == "fresh"
     assert _cli(cfg, "archive", "verify", "--root", str(root), monkeypatch=monkeypatch, capsys=capsys)["bundle_count"] == 0
     assert store.execute([{"op": "upsert_page", "title": "New record", "content": "# Different content"}])["ok"]
-    assert b"P-100" in (root / "wiki/entities/systems/new-record.md").read_bytes()
+    assert b"P-100" in (root / "wiki/concepts/new-record.md").read_bytes()
 
 
 def test_mcp_reads_return_recovery_pending_while_pending_commit_exists(tmp_path: Path) -> None:
@@ -1176,3 +1176,63 @@ def test_mcp_reads_return_recovery_pending_while_pending_commit_exists(tmp_path:
                 assert result.structured_content["code"] == "recovery_pending"
 
     anyio.run(exercise)
+
+
+def test_upsert_reports_field_names_without_input_values():
+    response = app_server.wiki_upsert([{
+        "op": "upsert_page",
+        "extra": "private value",
+        "C:/private/page.md": "other private value",
+    }])
+    payload = response.structured_content
+    assert response.is_error and payload is not None
+    assert payload["code"] == "invalid_operation_fields"
+    assert payload["op"] == "upsert_page"
+    assert payload["missing_fields"] == ["content"]
+    assert payload["unknown_fields"] == ["extra"]
+    assert "concept_domain" in payload["allowed_fields"]
+    assert "private" not in response.model_dump_json()
+
+    response = app_server.wiki_upsert([{
+        "op": "upsert_page", "content": "Notes", "concept_domain": "../private",
+    }])
+    payload = response.structured_content
+    assert payload is not None and payload["invalid_fields"] == ["concept_domain"]
+    assert "private" not in response.model_dump_json()
+
+
+def test_concept_domain_conflicts_report_field_names():
+    response = app_server.wiki_upsert([{
+        "op": "upsert_page", "content": "Notes", "type": "entity", "concept_domain": "reliability",
+    }])
+    payload = response.structured_content
+    assert response.is_error and payload is not None
+    assert payload["code"] == "conflicting_arguments"
+    assert payload["conflicting_arguments"] == ["concept_domain", "type"]
+
+
+def test_wiki_list_compact_preserves_pagination(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    root = tmp_path / "vault"
+    config = tmp_path / "config"
+    _seed(root, "wiki/concepts/first.md", "---\nid: P-1\ntitle: First\n---\n# First")
+    _seed(root, "wiki/concepts/second.md", "---\nid: P-2\ntitle: Second\n---\n# Second")
+    IndexStore(root).rebuild("active")
+    write_global_config(config / "config.yaml", vault_name="fixture", vault_root=root)
+    monkeypatch.setenv("LLM_WIKI_CONFIG_DIR", str(config))
+    monkeypatch.setattr(app_server, "_config_snapshot", None)
+
+    async def call():
+        args = {"path_prefix": "wiki/concepts", "page_size": 1, "include_status": True}
+        default = await app_server.mcp.call_tool("wiki_list", args)
+        compact = await app_server.mcp.call_tool("wiki_list", {**args, "format": "compact"})
+        assert default.structured_content is not None
+        assert default.structured_content["next_offset"] == 1
+        assert default.structured_content["items"][0]["content_hash"]
+        assert compact.structured_content is None
+        assert len(compact.content) == 1 and compact.content[0].type == "text"
+        status, metadata, row = compact.content[0].text.splitlines()
+        assert status == "STATUS: OK (1 items, scope=active, offset=0, next_offset=1)"
+        assert metadata.startswith("META: page_count=2 ")
+        assert "wiki/concepts/first.md — First" in row
+
+    anyio.run(call)

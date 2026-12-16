@@ -1,6 +1,6 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "llm-wiki",
-  "version": "2.5.1",
+  "version": "2.5.2",
   "description": "Use the LLM Wiki knowledge vault through MCP."
 }

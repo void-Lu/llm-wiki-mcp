@@ -25,3 +25,7 @@ llm-wiki-mcp raw sync --root <vault> --target raw/sources/file/<name> --restore 
 ```
 
 Review the full change list before applying. A nonempty unregistered target requires `--adopt`. A failed operation leaves the existing pending record for `recover`. Only the most recent successful operation can be undone. Protected Raw sources and archive references block the whole operation.
+
+Run `python scripts/run_cli.py --version` to see the CLI version.
+The launcher also accepts `doctor`, `verify`, and `spec`. Keep `lint --out`
+and `spec export --out` outside the target Vault.

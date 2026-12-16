@@ -83,7 +83,7 @@ llm-wiki-mcp config show|validate|rename-vault
 
 ## Vault 布局与切换/回滚
 
-新建无 project 的普通页默认使用 `wiki/entities/systems/<slug>.md`；`layout.entity_categories` 默认包含 `shared-specs`、`systems`、`tools`、`vendors`、`people`。新的未注册实体目录需要确认，跨分类重复实体会生成冲突计划。`wiki_list(include_status=true)` 与 `config show` 显示允许的分类。存量 `wiki/concepts/<domain>/`、`wiki/projects/<project>/<subdir>/` 与 `wiki/global/` 页面保持原地读写；普通页也支持 `wiki/` 下安全的 3–8 段路径。`wiki/` 根目录、`wiki/entities/shared-specs/` 与项目 `specs/` 是隔离范围。`init` 不自动生成 `wiki/_index.md`。用 `move_page` 和 `merge_pages` 整理页面时先查看计划，再确认提交。
+新建无 `project` 的概念页默认使用 `wiki/concepts/<slug>.md`，可传 `concept_domain` 归入领域目录；指定 `type="entity"` 或 `entity_category` 时使用 `wiki/entities/<category>/`，默认落在 `wiki/entities/systems/`；`layout.entity_categories` 默认包含 `shared-specs`、`systems`、`tools`、`vendors`、`people`。新的未注册实体目录需要确认，跨分类重复实体会生成冲突计划。`wiki_list(include_status=true)` 与 `config show` 显示允许的分类。大目录盘点可用 `wiki_list(format="compact")`。存量 `wiki/projects/<project>/<subdir>/` 与 `wiki/global/` 页面保持原地读写；普通页也支持 `wiki/` 下安全的 3–8 段路径。`wiki/` 根目录、`wiki/entities/shared-specs/` 与项目 `specs/` 是隔离范围。`init` 不自动生成 `wiki/_index.md`。用 `move_page` 和 `merge_pages` 整理页面时先查看计划，再确认提交。
 
 生产切换前先停 v1 写者，排空或明确记录 pending/claimed 操作，再备份 Vault 和配置；先在副本运行 v2 `init`、建索引、核对 active/raw/archive 页面和附件 hash，再验证五工具与写入回读。
 

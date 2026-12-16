@@ -1269,7 +1269,7 @@ def test_empty_exact_code_expression_skips_l0_fts(tmp_path, monkeypatch):
     result = SearchEngine(tmp_path, graph=False).recall("camelCase")
 
     assert result["hits"]
-    assert result["hits"][0]["path"] == "wiki/entities/systems/camel-case-reference.md"
+    assert result["hits"][0]["path"] == "wiki/concepts/camel-case-reference.md"
 
 
 def test_exact_fact_snake_case_and_exact_page_recall_keep_passage_text(tmp_path):
@@ -2508,7 +2508,7 @@ def test_precise_sufficient_requires_all_query_variants_before_skipping_graph(tm
 
 def test_entities_default_route_new_category_confirmation_and_cross_category_duplicate(tmp_path: Path) -> None:
     store = Store(tmp_path)
-    created = store.execute([{"op": "upsert_page", "title": "Gateway", "content": "# Gateway\n\nDevice notes."}])
+    created = store.execute([{"op": "upsert_page", "title": "Gateway", "type": "entity", "content": "# Gateway\n\nDevice notes."}])
     assert created["status"] == "committed"
     assert (tmp_path / "wiki/entities/systems/gateway.md").is_file()
 
@@ -2537,3 +2537,14 @@ def test_entities_default_route_new_category_confirmation_and_cross_category_dup
                               "content": "# Thermometer\n\nMeasures temperature."}])
     assert routed["status"] == "committed"
     assert (tmp_path / "wiki/entities/sensors/thermometer.md").is_file()
+
+
+def test_default_concept_routes(tmp_path: Path) -> None:
+    store = Store(tmp_path)
+    operations = [
+        {"op": "upsert_page", "title": "Retry", "content": "# Retry"},
+        {"op": "upsert_page", "title": "Backoff", "content": "# Backoff", "concept_domain": "reliability"},
+    ]
+    assert store.execute(operations)["status"] == "committed"
+    assert (tmp_path / "wiki/concepts/retry.md").is_file()
+    assert (tmp_path / "wiki/concepts/reliability/backoff.md").is_file()

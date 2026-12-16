@@ -27,7 +27,7 @@ def test_v22_layout_and_repair_plan_contracts_are_documented():
     adr = Path("docs/adr/0021-v22-retrieval-compact-protocol-and-layout-guardrails.md")
 
     assert readme.startswith("# LLM Wiki MCP\n")
-    assert "wiki/entities/systems/" in readme
+    assert all("wiki/concepts/" in doc and "wiki/entities/systems/" in doc for doc in (readme, glossary))
     assert "layout.entity_categories" in readme
     assert "--emit-repair-plan" in readme and "Vault 之外" in readme
     assert "wiki/_index.md" in readme and "wiki/entities/systems/" in glossary

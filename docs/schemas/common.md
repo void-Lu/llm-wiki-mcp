@@ -26,7 +26,7 @@ lifecycle: active      # active | stale | review_required | superseded | depreca
 - `type`、`title` 是核心字段。
 - 知识页应尽量包含 `sources`；`index` / `overview` / `project_index` 这类结构页可不包含来源。
 - 已退役字段：`generated`（不再区分人工页与生成页）、以及作为其伴随标记的 `maintenance: auto|manual`。读写工具会剥离这些字段，不要再写入。内部依赖投影仍可在数据库中保留兼容列，但不出现在页面 frontmatter。
-- `sources` 中引用 `raw/...` 时，路径必须真实存在；删除或归档 source 时应通过 `wiki_archive`/CLI admin 生命周期处理。
+- `sources` 中引用 `raw/...` 时，路径必须真实存在；删除或归档 source 时应通过 `wiki_upsert` 的 `archive`/CLI admin 生命周期处理。
 - 通用概念页不要写空的 `project:`；项目页的 `project` 必填，且应与目录名一致（小写 kebab）。
 - 可选：`aliases`、`questions`、`replaced_by`、`review_after`（到期再审日期，ISO 日期即可）。
 - 新页面标题和摘要应能让 `wiki/index.md` 成为有效导航入口。
@@ -39,7 +39,7 @@ Wiki 页面正文可以在末尾追加固定的 `## 参考来源` 段落，用 `
 
 1. Wiki 页面只能写入固定结构：`wiki/projects/<project>/{specs,plans,troubleshooting,researches}/`、`wiki/concepts/<domain>/`、`wiki/entities/<entity>/`、`wiki/memories/`。不可变归档内容只能由归档生命周期写入 `archives/bundles/<yyyy>/<mm>/<archive-id>/`。
 2. `wiki/` 全部由 AI 维护，写入工具可更新已有 wiki 页面。不再用 `generated` 区分或保护所谓人工页；实质冲突须先分析并由用户裁定。
-3. 受控更新（`wiki_update`）时锁定字段不可改值：`type`、`created`、`concept_id`、`entity_id`、`entity_type`、`source_path`、`source_hash`（改值返回 `locked_field`）。`title`、`aliases` 等其他字段可以通过 `incoming_frontmatter` 修改；改标题只能用 frontmatter `title`，正文开头与标题不同的 `# H1` 会被丢弃并返回 `title_heading_ignored` 警告。`incoming_frontmatter` 中给出的字段整体替换原值（数组不合并，因此可以删除别名），未给出的字段保持不变；`sources` 由服务端校验并重算 `source_hashes`。更新后不会再写 `generated` 或 `maintenance: auto|manual`。
+3. 受控更新（`wiki_upsert` 的 `upsert_page`）时锁定字段不可改值：`type`、`created`、`concept_id`、`entity_id`、`entity_type`、`source_path`、`source_hash`（改值返回 `locked_field`）。`title`、`aliases` 等其他字段可以通过 `frontmatter_patch` 修改；改标题只能用 frontmatter `title`，正文开头与标题不同的 `# H1` 会被丢弃并返回 `title_heading_ignored` 警告。`frontmatter_patch` 中给出的字段整体替换原值（数组不合并，因此可以删除别名），未给出的字段保持不变；`sources` 由服务端校验并重算 `source_hashes`。更新后不会再写 `generated` 或 `maintenance: auto|manual`。
 4. 文件名和路径段必须是 Windows 安全的单段名称：不得包含 `<>:"|?*`、控制字符、ADS 冒号、保留设备名、尾随点或空格。
 5. 写入前必须脱敏手机号、邮箱、API key、token 等敏感信息。
 

@@ -23,7 +23,7 @@ from pydantic import Field, ValidationError
 from app.instructions import SERVER_INSTRUCTIONS
 from app.public_contracts import (
     PublicError, conflicting_arguments_error, emit_diagnostic, project_public_result,
-    empty_query_error, public_error, raw_fallback_scope_error, unknown_arguments_error,
+    empty_query_error, invalid_operation_fields_error, public_error, raw_fallback_scope_error, unknown_arguments_error,
 )
 from archive.archive_models import ArchiveError
 from common.entity_layout import is_entity_category_slug
@@ -515,7 +515,7 @@ def wiki_get(
 
 
 _TARGET = {"path", "page_id"}
-_NEW = {"title", "slug", "project", "type", "entity_category"}
+_NEW = {"title", "slug", "project", "type", "entity_category", "concept_domain"}
 _CAS = {"expected_hash", "expected_absent"}
 _FACT = {"entity", "fact_key", "value", "evidence", "valid_until", "project"}
 _OPS = {
@@ -541,6 +541,12 @@ def _string_list(value: Any) -> bool:
     return isinstance(value, list) and all(isinstance(item, str) and item.strip() for item in value)
 
 
+class _OperationValidationError(EngineError):
+    def __init__(self, payload: dict[str, object]) -> None:
+        super().__init__(str(payload["code"]))
+        self.payload = payload
+
+
 def _validate_ops(ops: list[dict[str, Any]]) -> None:
     if len(_json(ops).encode()) > 2_000_000:
         raise EngineError("invalid_operations")
@@ -550,16 +556,24 @@ def _validate_ops(ops: list[dict[str, Any]]) -> None:
             raise EngineError("invalid_operation")
         required, optional = _OPS[kind]
         fields = op.keys() - {"op"}
-        if not required <= fields <= required | optional:
-            raise EngineError("invalid_operation_fields")
-        if _TARGET <= fields or ("expected_absent" in fields and "expected_hash" in fields):
-            raise EngineError("conflicting_arguments")
+        allowed = required | optional
+        if not required <= fields <= allowed:
+            raise _OperationValidationError(invalid_operation_fields_error(
+                kind, allowed=allowed, missing=required - fields, unknown=fields - allowed))
+        for left, right, conflict in (
+            ("path", "page_id", _TARGET <= fields),
+            ("expected_absent", "expected_hash", _CAS <= fields),
+            ("concept_domain", "entity_category", {"concept_domain", "entity_category"} <= fields),
+            ("concept_domain", "type", "concept_domain" in fields and op.get("type") == "entity"),
+            ("entity_category", "type", "entity_category" in fields and op.get("type") in ("concept", "knowledge")),
+        ):
+            if conflict:
+                raise _OperationValidationError(conflicting_arguments_error((left, right)))
         if kind in {"archive", "restore", "move_page", "merge_pages"} and len(ops) != 1:
             raise EngineError("invalid_operations")
-        if kind in {"move_page", "merge_pages"} and not (_TARGET & fields):
-            raise EngineError("invalid_operation_fields")
-        if kind in {"append_bullet", "replace_section"} and not (_TARGET & fields):
-            raise EngineError("invalid_operation_fields")
+        if kind in {"move_page", "merge_pages", "append_bullet", "replace_section"} and not (_TARGET & fields):
+            raise _OperationValidationError(invalid_operation_fields_error(kind, allowed=allowed, missing=_TARGET))
+        invalid = set()
         for key in fields:
             value = op[key]
             if key == "paths":
@@ -601,7 +615,7 @@ def _validate_ops(ops: list[dict[str, Any]]) -> None:
                 valid = isinstance(value, list) and len(value) <= 50 and all(
                     isinstance(item, str) and item.strip() and len(item) <= 200 for item in value
                 )
-            elif key == "entity_category":
+            elif key in {"entity_category", "concept_domain"}:
                 valid = is_entity_category_slug(value)
             elif key == "attachments":
                 valid = isinstance(value, dict) and all(isinstance(item, str) for item in value.values())
@@ -615,7 +629,9 @@ def _validate_ops(ops: list[dict[str, Any]]) -> None:
             else:
                 valid = isinstance(value, str) and (key == "content" or bool(value.strip()))
             if not valid:
-                raise EngineError("invalid_operation_fields")
+                invalid.add(key)
+        if invalid:
+            raise _OperationValidationError(invalid_operation_fields_error(kind, allowed=allowed, invalid=invalid))
 
 
 def _valid_cognitive_field(name: str, value: Any) -> bool:
@@ -648,7 +664,11 @@ def _write_result(result: dict[str, Any], root: Path) -> CallToolResult:
     "upsert_fact(entity,fact_key,value); move_page(target_path); merge_pages(from_pages,content); "
     "supersede_fact(short_id,value); deprecate_fact(short_id); ingest_raw(path,content); "
     "archive(paths); restore(archive_id). Existing pages use path or page_id. "
-    "New pages use title/slug and optional project/type. Use expected_hash for replacements. "
+    "New pages use title/slug. Default paths use wiki/projects/<project>/ with project, "
+    "wiki/entities/<category>/ with type=entity or entity_category (default systems), "
+    "and wiki/concepts/ with an optional concept_domain otherwise. "
+    "Use expected_hash or expected_absent for write preconditions. "
+    "Optional page metadata includes aliases, tier and frontmatter_patch. "
     'Example move_page: {"op":"move_page","path":"wiki/global/old.md",'
     '"target_path":"wiki/concepts/old.md","update_links":true}. '
     'Example merge_pages: {"op":"merge_pages","path":"wiki/concepts/canonical.md",'
@@ -665,7 +685,10 @@ def wiki_upsert(
     if ops is None and confirm_plan_id is None or request_id is not None and not request_id.strip():
         raise EngineError("validation_error")
     if ops is not None:
-        _validate_ops(ops)
+        try:
+            _validate_ops(ops)
+        except _OperationValidationError as exc:
+            return _result(exc.payload)
     _, store = _engines(vault)
     return _write_result(store.execute(ops, request_id=request_id, confirm_plan_id=confirm_plan_id), store.root)
 
@@ -682,6 +705,7 @@ def _server_provenance() -> dict[str, object]:
 @mcp.tool(
     description=(
         "List metadata in stable path order. Concurrent edits can shift offsets. "
+        "Filter by path_prefix, project or type and use compact format for large inventories. "
         "To list projects, filter with path_prefix='wiki/projects' and type='project_index'."
     ),
     annotations=_READ,
@@ -696,6 +720,7 @@ def wiki_list(
     offset: Offset = 0,
     page_size: Annotated[int, Field(ge=1, le=200)] = 50,
     include_status: bool = False,
+    format: Literal["compact", "json"] = "json",
 ) -> CallToolResult:
     _, store = _engines(vault)
     prefix = normalize_vault_relative(path_prefix.rstrip("/\\")) if path_prefix is not None else None
@@ -705,7 +730,23 @@ def wiki_list(
     if include_status and isinstance(payload.get("status"), dict):
         payload["status"]["server"] = _server_provenance()
         payload["status"]["entity_categories"] = list(store.entity_categories)
-    return _result(payload, store.root)
+    if format == "json":
+        return _result(payload, store.root)
+    payload = _project(payload, store.root)
+    items = payload["items"]
+    next_offset = f", next_offset={payload['next_offset']}" if "next_offset" in payload else ""
+    lines = [f"STATUS: OK ({len(items)} items, scope={payload['scope']}, offset={payload['offset']}{next_offset})"]
+    if status := payload.get("status"):
+        categories = ",".join(status["entity_categories"])
+        lines.append(f"META: page_count={status['page_count']} index_fresh={status['index_fresh']} "
+                     f"version={status['server']['version']} entity_categories={categories}")
+    for item in items:
+        labels = (item.get("archive_id") or item.get("page_id"), item.get("type"),
+                  (item.get("updated") or "")[:10])
+        label = "|".join(value for value in labels if value)
+        title = " ".join((item.get("title") or "").split())
+        lines.append(f"[{label}] {item['path']} — {title}")
+    return CallToolResult(content=[TextContent(type="text", text="\n".join(lines))])
 
 
 @mcp.tool(description="Preview a spec mirror (sync needs project), apply an authorized plan, or discard it.")

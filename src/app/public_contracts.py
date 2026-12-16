@@ -289,7 +289,9 @@ class PublicError:
         correlation = payload.get("correlation_id")
         correlation_value = str(correlation) if isinstance(correlation, str) and correlation else new_correlation_id()
         message = payload.get("message")
-        if _is_safe_validation_message(code, message):
+        if _is_safe_validation_message(code, message) or (
+            code == "invalid_operation_fields" and _is_safe_operation_fields_message(message)
+        ):
             assert isinstance(message, str)
             return cls(code, message, code in _RETRYABLE_CODES, correlation_value)
         return cls(code, _message_for(code), code in _RETRYABLE_CODES, correlation_value)
@@ -340,6 +342,22 @@ def _is_safe_validation_message(code: str, message: object) -> TypeGuard[str]:
     return code == "validation_error" and isinstance(message, str) and (
         message in _SAFE_VALIDATION_MESSAGES or _safe_unknown_argument_message(message)
     )
+
+
+def _is_safe_operation_fields_message(message: object) -> TypeGuard[str]:
+    if not isinstance(message, str) or not message.startswith("invalid operation fields for "):
+        return False
+    op, separator, fields = message.removeprefix("invalid operation fields for ").partition(": ")
+    if not separator or not _SAFE_ARGUMENT_NAME.fullmatch(op) or redact_sensitive_text(op) != op:
+        return False
+    for group in fields.split("; "):
+        label, separator, names = group.partition(": ")
+        if not separator or label not in {"missing", "unknown", "invalid", "allowed"}:
+            return False
+        if not all(_SAFE_ARGUMENT_NAME.fullmatch(name) and redact_sensitive_text(name) == name
+                   for name in names.split(", ")):
+            return False
+    return True
 
 
 def public_error(
@@ -402,6 +420,28 @@ def unknown_arguments_error(
     message = f"unknown arguments: {', '.join(reported)}{suffix}{hint}"
     payload = public_error("validation_error", message=message)
     payload["unknown_arguments"] = reported
+    return payload
+
+
+def invalid_operation_fields_error(
+    op: str, *, allowed: set[str], missing: Iterable[str] = (),
+    unknown: Iterable[str] = (), invalid: Iterable[str] = (),
+) -> dict[str, object]:
+    payload = public_error("invalid_operation_fields")
+    payload["op"] = op
+    details = []
+    for label, keys in (("missing", missing), ("unknown", unknown),
+                        ("invalid", invalid), ("allowed", allowed)):
+        names = sorted(key for key in keys
+                       if _SAFE_ARGUMENT_NAME.fullmatch(key) and redact_sensitive_text(key) == key)
+        if names:
+            if label == "unknown":
+                names = names[:_MAX_PUBLIC_UNKNOWN_ARGUMENTS]
+            payload[f"{label}_fields"] = names
+            details.append(f"{label}: {', '.join(names)}")
+    if details:
+        message = f"invalid operation fields for {op}: " + "; ".join(details)
+        payload.update(message=message, error=message)
     return payload
 
 

@@ -10,4 +10,4 @@
 
 - `domain` 对应该目录名。
 - 不要写空的 `project:`；这类页面是跨项目知识，不绑定单个项目。
-- `wiki_write_note(note_type="knowledge")` 写入此树，不接受 `project`。
+- `wiki_upsert` 在省略 `project` 时默认写入概念页目录，可传 `concept_domain` 或显式 `path` 指定领域。

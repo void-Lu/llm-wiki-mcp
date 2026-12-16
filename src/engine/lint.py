@@ -150,8 +150,6 @@ def lint_vault(
             parts = path.split("/")
             if len(parts) == 3 and parts[:2] == ["wiki", "global"]:
                 warnings.append({"kind": "legacy_global_page", "path": path})
-            if len(parts) >= 4 and parts[:2] == ["wiki", "concepts"]:
-                warnings.append({"kind": "nested_concept_page", "path": path})
             if len(parts) >= 5 and parts[:2] == ["wiki", "projects"]:
                 warnings.append({"kind": "nested_project_page", "path": path})
             if (len(parts) >= 4 and parts[:2] == ["wiki", "entities"]
@@ -228,8 +226,7 @@ def lint_vault(
                                 "source_paths": edge["pages"]})
         for warning in warnings:
             recommendations = {
-                "legacy_global_page": "Consider moving the page to wiki/entities/<category>/ or a flat project page.",
-                "nested_concept_page": "Consider flattening the page into wiki/entities/<category>/.",
+                "legacy_global_page": "Consider moving the page to wiki/concepts/, wiki/entities/<category>/ or a flat project page.",
                 "nested_project_page": "Consider flattening the page into wiki/projects/<project>/.",
                 "unregistered_entity_category": "Register this category in layout.entity_categories or review its pages.",
                 "memory_brief_over_200_tokens": "Consider shortening the memory brief below 200 tokens.",

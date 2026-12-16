@@ -204,15 +204,25 @@ def _target(root: Path, op: dict[str, Any], pages: dict[str, Page]) -> str:
         if slug is None:
             slug = re.sub(r"[\W_]+", "-", (op.get("title") or op.get("entity", "")).casefold()).strip("-")
         project = op.get("project")
-        category = op.get("entity_category", "systems")
-        if not is_entity_category_slug(category):
-            raise EngineError("invalid_path")
         slug = component(slug)
         if project:
             value = f"wiki/projects/{component(project)}/{slug}.md"
         else:
             legacy_path = f"wiki/global/{slug}.md"
-            value = legacy_path if legacy_path in pages else f"wiki/entities/{component(category)}/{slug}.md"
+            if legacy_path in pages:
+                value = legacy_path
+            elif "entity_category" in op or op.get("type") == "entity":
+                category = op.get("entity_category", "systems")
+                if not is_entity_category_slug(category):
+                    raise EngineError("invalid_path")
+                value = f"wiki/entities/{component(category)}/{slug}.md"
+            elif "concept_domain" in op:
+                domain = op["concept_domain"]
+                if not is_entity_category_slug(domain):
+                    raise EngineError("invalid_path")
+                value = f"wiki/concepts/{component(domain)}/{slug}.md"
+            else:
+                value = f"wiki/concepts/{slug}.md"
     path = Privacy.path(root, value).relative_to(root).as_posix()
     validate_ordinary_page_path(root, path, pages, must_be_absent=path not in pages)
     if path in pages and "path" not in op and "page_id" not in op and op.get("type"):

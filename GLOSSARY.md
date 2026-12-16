@@ -10,7 +10,7 @@
 
 **Registered Raw mirror**：由本地 `raw sync` 绑定外部完整 Markdown 或已验证清单快照的独立 Raw 子目录。只有镜像入口可更新其托管文件；Store 拦截其他写入、归档和恢复。镜像提交复用 Vault 锁、pending 恢复与 Raw 索引发布。
 
-**正式页面**：以 Markdown 保存的可独立维护知识单元。新建无 project 的普通页面默认位于 `wiki/entities/systems/`，可用 `layout.entity_categories` 选择允许的实体分类；新建未注册分类需要确认。项目页面默认位于 `wiki/projects/<project>/`。历史 `wiki/global/`、`wiki/concepts/<domain>/` 与嵌套项目页面保持原地读写；`wiki/` 根目录及 `spec_path` 镜像保持隔离，服务不自动生成 `wiki/_index.md`。
+**正式页面**：以 Markdown 保存的可独立维护知识单元。新建无 `project` 的概念页默认位于 `wiki/concepts/`，可用 `concept_domain` 指定领域；实体页默认位于 `wiki/entities/systems/`，可用 `layout.entity_categories` 选择允许的实体分类；新建未注册分类需要确认。项目页面默认位于 `wiki/projects/<project>/`。历史 `wiki/global/` 与嵌套项目页面保持原地读写；`wiki/` 根目录及 `spec_path` 镜像保持隔离，服务不自动生成 `wiki/_index.md`。
 
 **Fact**：正式页面 `## Facts` 下具有持久 `M-<number>` ID 的结构化知识值。更新或归档不复用已分配 ID；页面以持久 `P-<number>` 标识。
 

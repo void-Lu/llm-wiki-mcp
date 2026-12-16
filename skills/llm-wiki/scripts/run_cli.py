@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Callable, Sequence
 
 ALLOWED_COMMANDS = frozenset(
-    {"status", "config", "index", "lint", "raw", "bulk-import", "recover", "archive", "eval", "init"}
+    {"status", "config", "index", "lint", "raw", "bulk-import", "recover", "archive", "eval", "init", "doctor", "verify", "spec"}
 )
 
 
@@ -69,25 +69,25 @@ def _configured_vault_roots() -> list[Path]:
     return roots or [default_root]
 
 
-def _lint_output_path(argv: Sequence[str]) -> tuple[Path | None, str | None]:
+def _output_path_arg(argv: Sequence[str], command_name: str) -> tuple[Path | None, str | None]:
     values: list[str] = []
     index = 0
     while index < len(argv):
         arg = argv[index]
         if arg == "--out":
             if index + 1 >= len(argv) or argv[index + 1].startswith("--"):
-                return None, "lint --out requires a path"
+                return None, f"{command_name} --out requires a path"
             values.append(argv[index + 1])
             index += 2
             continue
         if arg.startswith("--out="):
             value = arg.partition("=")[2]
             if not value:
-                return None, "lint --out requires a path"
+                return None, f"{command_name} --out requires a path"
             values.append(value)
         index += 1
     if len(values) > 1:
-        return None, "lint accepts only one --out path"
+        return None, f"{command_name} accepts only one --out path"
     return (Path(values[0]).expanduser().resolve(), None) if values else (None, None)
 
 
@@ -97,7 +97,7 @@ def validate_gate(argv: Sequence[str]) -> tuple[list[str] | None, str | None]:
     args = [arg for arg in args if arg != "--confirm-destructive"]
     if not args:
         return None, f"provide one CLI subcommand: {', '.join(sorted(ALLOWED_COMMANDS))}"
-    if args[0] in {"--help", "-h"}:
+    if args[0] in {"--help", "-h", "--version"}:
         return args, None
     if args[0] not in ALLOWED_COMMANDS:
         return None, f"unsupported CLI command {args[0]!r}; allowed: {', '.join(sorted(ALLOWED_COMMANDS))}"
@@ -106,8 +106,9 @@ def validate_gate(argv: Sequence[str]) -> tuple[list[str] | None, str | None]:
             return None, "archive purge is irreversible; rerun with --confirm-destructive"
         if "--authorize" not in args:
             args.append("--authorize")
-    if args[0] == "lint":
-        output, error = _lint_output_path(args[1:])
+    if args[0] == "lint" or args[:2] == ["spec", "export"]:
+        command_name = "lint" if args[0] == "lint" else "spec export"
+        output, error = _output_path_arg(args[1:], command_name)
         if error:
             return None, error
         if output is None:
@@ -118,7 +119,7 @@ def validate_gate(argv: Sequence[str]) -> tuple[list[str] | None, str | None]:
             return None, str(exc)
         for parent in (output, *output.parents):
             if (parent / ".llm-wiki").exists() or any(parent == root or root in parent.parents for root in vault_roots):
-                return None, "lint --out must be outside the target Vault"
+                return None, f"{command_name} --out must be outside the target Vault"
     return args, None
 
 

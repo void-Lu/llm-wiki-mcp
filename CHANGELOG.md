@@ -1,5 +1,10 @@
 # 变更记录
 
+## 2.5.2
+
+- Route new concept and entity pages to their respective directories.
+- Add field-level upsert diagnostics, compact listing, and CLI launcher parity.
+
 ## 2026-12-15 — v2.5.1：Raw 目录镜像通用化与跨平台加固
 
 - 将清单同步模块与 `--profile` 从 NetSuite 专用命名改为 `crawler_manifest.py` / `manifest`；移除 Oracle 域名和 `crawler_version` 固定值校验，仍要求 `manifest_schema: 1`。

@@ -91,5 +91,7 @@ def test_lint_repair_plan_is_deterministic_and_read_only(tmp_path: Path) -> None
     assert {item["kind"] for item in report["repair_plan"]} >= {
         "broken_wikilink", "near_duplicate", "orphaned_superseded_by", "layout_convergence",
     }
-    assert any(item["kind"] == "nested_concept_page" for item in report["layout_warnings"])
+    assert any(item["kind"] == "layout_convergence" and "wiki/concepts/" in item["recommendation"]
+               for item in report["repair_plan"])
+    assert not any(item["kind"] == "nested_concept_page" for item in report["layout_warnings"])
     assert not (tmp_path / ".llm-wiki").exists()

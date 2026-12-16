@@ -12,7 +12,7 @@ The mirror is the only writer allowed to update its registered subtree. Ordinary
 
 Publication uses the existing pending/recovery path and forces one Raw projection rebuild when files change. Recovery receipts identify the failed stage and state that files may already be on disk. The private current baseline contains hashes and one generation of undo metadata; prior bytes live in a separate hash-verified ZIP under `.llm-wiki/raw-sync/`. Repeated no-op syncs do not rewrite target files or advance the index. A missing, stale, or damaged Raw index is reported as requiring `index build --scope raw`.
 
-When `path` is omitted, new ordinary pages use `wiki/global/<slug>.md` or `wiki/projects/<project>/<slug>.md`. Explicit ordinary paths allow 3–8 path components under `wiki/`; the wiki root, hidden segments, `wiki/entities/shared-specs/`, and `wiki/projects/<project>/specs/` remain excluded. Existing nested pages remain readable and update in place.
+When `path` is omitted, new ordinary pages use `wiki/concepts/[<concept_domain>/]<slug>.md`, `wiki/entities/<category>/<slug>.md`, or `wiki/projects/<project>/<slug>.md`. An existing matching `wiki/global/<slug>.md` stays in place when no project is supplied. Explicit ordinary paths allow 3–8 path components under `wiki/`; the wiki root, hidden segments, `wiki/entities/shared-specs/`, and `wiki/projects/<project>/specs/` remain excluded. Existing nested pages remain readable and update in place.
 
 `move_page` and `merge_pages` are deterministic single-operation lifecycle plans on `wiki_upsert`. They preview rewritten references and require confirmation. Moves preserve page and Fact IDs; merges preserve provenance, scope and history while archiving retired source pages.
 
