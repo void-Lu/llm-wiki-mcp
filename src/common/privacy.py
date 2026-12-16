@@ -31,6 +31,17 @@ def io_path(path: Path) -> Path:
     return Path("\\\\?\\" + value)
 
 
+def canonical_path(path: Path) -> Path:
+    value = os.fspath(io_path(path.expanduser()).resolve())
+    if os.name == "nt":
+        if value.lower().startswith("\\\\?\\unc\\"):
+            value = "\\\\" + value[8:]
+        elif value.startswith("\\\\?\\"):
+            value = value[4:]
+        value = os.path.normcase(os.path.normpath(value))
+    return Path(value)
+
+
 class Privacy:
     redact_for_index = staticmethod(redact_for_index)
     project_public_result = staticmethod(project_public_value)
@@ -60,4 +71,24 @@ class Privacy:
                 continue
             Privacy.check_link(info)
         return current
+
+
+def external_output_path(path: Path, roots: tuple[Path, ...], *, require_absolute: bool = False) -> Path:
+    output = path.expanduser()
+    if require_absolute and not output.is_absolute():
+        raise LocatorError("path_escape")
+    if not output.is_absolute():
+        output = Path.cwd() / output
+    canonical_output = canonical_path(output)
+    if any(
+        canonical_output == canonical_root or canonical_output.is_relative_to(canonical_root)
+        for canonical_root in map(canonical_path, roots)
+    ):
+        raise LocatorError("path_escape")
+    for parent in (output, *output.parents):
+        try:
+            Privacy.check_link(io_path(parent).lstat())
+        except FileNotFoundError:
+            continue
+    return output
 

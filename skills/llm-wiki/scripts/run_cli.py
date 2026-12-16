@@ -3,17 +3,50 @@
 
 from __future__ import annotations
 
-import os
 import json
+import os
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
 from typing import Callable, Sequence
 
 ALLOWED_COMMANDS = frozenset(
-    {"status", "config", "index", "lint", "raw", "bulk-import", "recover", "archive", "eval", "init", "doctor", "verify", "spec"}
+    {
+        "status", "config", "index", "lint", "raw", "bulk-import", "recover",
+        "archive", "eval", "init", "doctor", "verify", "spec",
+    }
 )
+
+
+def _canonical_path(path: Path) -> Path:
+    value = os.fspath(path.expanduser().resolve())
+    if os.name == "nt":
+        if value.lower().startswith("\\\\?\\unc\\"):
+            value = "\\\\" + value[8:]
+        elif value.startswith("\\\\?\\"):
+            value = value[4:]
+        value = os.path.normcase(os.path.normpath(value))
+    return Path(value)
+
+
+def _has_reparse_point(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    )
+
+
+def _has_vault_marker(path: Path) -> bool:
+    try:
+        (path / ".llm-wiki").lstat()
+    except FileNotFoundError:
+        return False
+    return True
 
 
 def _configured_vault_roots() -> list[Path]:
@@ -38,7 +71,7 @@ def _configured_vault_roots() -> list[Path]:
     try:
         lines = config_path.read_text(encoding="utf-8").splitlines()
     except OSError:
-        raise ValueError("cannot safely inspect configured Vault paths for lint --out") from None
+        raise ValueError("cannot safely inspect configured Vault paths for --out") from None
     roots = []
     for line in lines:
         stripped = line.strip()
@@ -88,7 +121,7 @@ def _output_path_arg(argv: Sequence[str], command_name: str) -> tuple[Path | Non
         index += 1
     if len(values) > 1:
         return None, f"{command_name} accepts only one --out path"
-    return (Path(values[0]).expanduser().resolve(), None) if values else (None, None)
+    return (Path(values[0]).expanduser(), None) if values else (None, None)
 
 
 def validate_gate(argv: Sequence[str]) -> tuple[list[str] | None, str | None]:
@@ -117,9 +150,24 @@ def validate_gate(argv: Sequence[str]) -> tuple[list[str] | None, str | None]:
             vault_roots = _configured_vault_roots()
         except ValueError as exc:
             return None, str(exc)
-        for parent in (output, *output.parents):
-            if (parent / ".llm-wiki").exists() or any(parent == root or root in parent.parents for root in vault_roots):
-                return None, f"{command_name} --out must be outside the target Vault"
+        for index, arg in enumerate(args):
+            if arg.startswith("--root="):
+                vault_roots.append(Path(arg.partition("=")[2]).expanduser())
+            elif arg == "--root" and index + 1 < len(args):
+                vault_roots.append(Path(args[index + 1]).expanduser())
+        try:
+            normalized_output = _canonical_path(output)
+            normalized_roots = [_canonical_path(root) for root in vault_roots]
+            inside_vault = any(
+                normalized_output == root or normalized_output.is_relative_to(root)
+                for root in normalized_roots
+            )
+            linked_path = any(_has_reparse_point(parent) for parent in (output, *output.parents))
+            has_vault_marker = any(_has_vault_marker(parent) for parent in (output, *output.parents))
+        except (OSError, RuntimeError, ValueError):
+            return None, f"{command_name} --out could not be safely inspected"
+        if inside_vault or linked_path or has_vault_marker:
+            return None, f"{command_name} --out must be outside the target Vault"
     return args, None
 
 

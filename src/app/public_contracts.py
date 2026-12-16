@@ -169,7 +169,7 @@ _ERROR_MESSAGES: dict[str, str] = {
     "merge_self_target": "a source page cannot also be the merge target",
     "invalid_page_path": "the page path is invalid",
     "invalid_path": "the path is invalid",
-    "invalid_output_path": "the lint report path must be outside the Vault",
+    "invalid_output_path": "the output path must be outside the Vault",
     "managed_raw_path": "the path belongs to a registered mirror",
     "invalid_mirror": "invalid mirror or recovery state",
     "incomplete_snapshot": "the source snapshot is incomplete",
@@ -424,22 +424,24 @@ def unknown_arguments_error(
 
 
 def invalid_operation_fields_error(
-    op: str, *, allowed: set[str], missing: Iterable[str] = (),
-    unknown: Iterable[str] = (), invalid: Iterable[str] = (),
+    op: str, *, allowed: Iterable[object], missing: Iterable[object] = (),
+    unknown: Iterable[object] = (), invalid: Iterable[object] = (),
 ) -> dict[str, object]:
     payload = public_error("invalid_operation_fields")
-    payload["op"] = op
+    safe_op = isinstance(op, str) and bool(_SAFE_ARGUMENT_NAME.fullmatch(op)) and redact_sensitive_text(op) == op
+    if safe_op:
+        payload["op"] = op
     details = []
     for label, keys in (("missing", missing), ("unknown", unknown),
                         ("invalid", invalid), ("allowed", allowed)):
-        names = sorted(key for key in keys
-                       if _SAFE_ARGUMENT_NAME.fullmatch(key) and redact_sensitive_text(key) == key)
+        names = sorted(key for key in keys if isinstance(key, str)
+                       and _SAFE_ARGUMENT_NAME.fullmatch(key) and redact_sensitive_text(key) == key)
         if names:
             if label == "unknown":
                 names = names[:_MAX_PUBLIC_UNKNOWN_ARGUMENTS]
             payload[f"{label}_fields"] = names
             details.append(f"{label}: {', '.join(names)}")
-    if details:
+    if details and safe_op:
         message = f"invalid operation fields for {op}: " + "; ".join(details)
         payload.update(message=message, error=message)
     return payload
@@ -522,5 +524,6 @@ __all__ = [
     "public_error",
     "public_error_from_exception",
     "unknown_arguments_error",
+    "invalid_operation_fields_error",
     "conflicting_arguments_error",
 ]

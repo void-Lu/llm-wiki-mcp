@@ -15,6 +15,7 @@ from app.public_contracts import (
     public_error_from_exception,
     raw_fallback_scope_error,
     conflicting_arguments_error,
+    invalid_operation_fields_error,
     empty_query_error,
     unknown_arguments_error,
 )
@@ -276,6 +277,17 @@ def test_conflicting_arguments_error_reports_sorted_safe_names() -> None:
     assert result["error"] == result["message"]
     assert result["conflicting_arguments"] == ["body_cursor", "cursor"]
     assert "alice" not in str(result)
+
+
+def test_invalid_operation_fields_error_filters_untrusted_names() -> None:
+    result = invalid_operation_fields_error(
+        "upsert_page\nsecret", allowed={"content", 7}, unknown={"extra", 9},
+    )
+
+    assert result["code"] == "invalid_operation_fields"
+    assert "op" not in result
+    assert result["allowed_fields"] == ["content"]
+    assert result["unknown_fields"] == ["extra"]
 
 
 def test_public_error_rejects_carriage_return_in_custom_message() -> None:

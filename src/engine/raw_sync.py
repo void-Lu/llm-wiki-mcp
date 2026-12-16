@@ -22,7 +22,7 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 import yaml
 
 from app.public_contracts import PublicError, emit_diagnostic
-from common.privacy import Privacy, io_path
+from common.privacy import Privacy, canonical_path, io_path
 from common.privacy_policy import normalize_vault_relative
 from engine.archive import bundles
 from engine.files import (
@@ -66,17 +66,6 @@ def fingerprint(value: object) -> str:
 
 def key(name: str) -> str:
     return unicodedata.normalize("NFC", name).casefold()
-
-
-def _canonical_path(path: Path) -> Path:
-    value = os.fspath(io_path(path).resolve())
-    if os.name == "nt":
-        if value.lower().startswith("\\\\?\\unc\\"):
-            value = "\\\\" + value[8:]
-        elif value.startswith("\\\\?\\"):
-            value = value[4:]
-        value = os.path.normcase(os.path.normpath(value))
-    return Path(value)
 
 
 def check(value: object, code: str = "invalid_mirror") -> None:
@@ -283,8 +272,8 @@ def snapshot(
         if part.name:
             Privacy.check_segment(part.name)
         Privacy.check_link(io_path(part).lstat())
-    source_path = _canonical_path(source)
-    vault_path = _canonical_path(root)
+    source_path = canonical_path(source)
+    vault_path = canonical_path(root)
     check(
         not source_path.is_relative_to(vault_path)
         and not vault_path.is_relative_to(source_path)

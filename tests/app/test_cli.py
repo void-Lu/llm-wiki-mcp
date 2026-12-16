@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from mcp.types import CallToolResult, TextContent
 
+import app.cli as cli
 from app.cli import _parser, main
 from engine.files import EngineError
 from eval.bench import (
@@ -258,3 +262,142 @@ def test_eval_tune_runs_read_only_local_grid(tmp_path: Path, capfd: pytest.Captu
     assert report["evaluated"] == 24
     assert report["zero_writes"] is True
     assert set(report["best"]["recall_at_1_3_5"]) == {"1", "3", "5"}
+
+
+def test_cli_verifies_vault_and_exports_spec(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from engine.index import IndexStore
+
+    root = tmp_path / "vault"
+    source = root / "wiki/entities/shared-specs/team/specs/reference.md"
+    source.parent.mkdir(parents=True)
+    source.write_text("# Reference\n", encoding="utf-8")
+    IndexStore(root).rebuild()
+
+    assert main(["doctor", "--root", str(root)]) == 0
+    doctor = json.loads(capsys.readouterr().out)
+    assert "spec_export" in doctor["capabilities"]
+    assert doctor["executable"] == sys.executable
+    assert main(["verify", "--root", str(root)]) == 0
+    assert json.loads(capsys.readouterr().out)["raw"]["ok"]
+
+    args = ["spec", "export", "--root", str(root)]
+    destination = tmp_path / "output"
+    assert main([*args, "--out", str(destination)]) == 0
+    assert (destination / "team/specs/reference.md").read_bytes() == source.read_bytes()
+    assert json.loads(capsys.readouterr().out)["ok"]
+    assert main([*args, "--out", str(root / "output")]) != 0
+    assert not (root / "output").exists()
+    assert json.loads(capsys.readouterr().out)["code"] == "invalid_output_path"
+    with pytest.raises(SystemExit) as version:
+        main(["--version"])
+    assert version.value.code == 0
+    assert capsys.readouterr().out.startswith("2.5.2")
+
+
+def test_doctor_handles_invalid_source_version_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli.tomllib, "loads", lambda _text: {})
+
+    doctor = cli._doctor()
+
+    assert doctor["ok"] is True
+    assert doctor["version_drift_warning"]["message"] == "Source project version metadata could not be read."
+
+
+def test_verify_preserves_recovery_pending_error_code(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from engine.index import IndexStore
+
+    root = tmp_path / "vault"
+    IndexStore(root).rebuild("raw")
+    pending = root / ".llm-wiki" / "pending-commit.json"
+    pending.write_text('{"affected_scopes": ["raw"]}', encoding="utf-8")
+
+    assert main(["verify", "--root", str(root)]) == 2
+    assert json.loads(capsys.readouterr().out)["code"] == "recovery_pending"
+
+
+def test_verify_reuses_archive_pending_and_missing_dependency_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from engine.index import IndexStore
+
+    root = tmp_path / "vault"
+    IndexStore(root).rebuild("archive")
+    pending = root / ".llm-wiki" / "pending-commit.json"
+    pending.write_text('{"affected_scopes": ["archive"]}', encoding="utf-8")
+
+    assert main(["verify", "--root", str(root)]) == 2
+    assert json.loads(capsys.readouterr().out)["code"] == "recovery_pending"
+
+    pending.unlink()
+    manifest = SimpleNamespace(archive_id="A-1", dependencies=["raw/sources/missing.md"], items=[])
+    monkeypatch.setattr(cli, "bundles", lambda _root: iter([("archive", SimpleNamespace(manifest=manifest))]))
+    result = cli._archive_verify(root)
+    assert result["ok"] is False
+    assert result["missing_raw_dependencies"] == ["raw/sources/missing.md"]
+
+
+def test_verify_uses_configured_entity_categories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from engine.index import IndexStore, SCOPES
+
+    root = tmp_path / "vault"
+    IndexStore(root).rebuild(*SCOPES)
+    config = SimpleNamespace(vault=SimpleNamespace(
+        root=root,
+        settings=SimpleNamespace(layout=SimpleNamespace(entity_categories=("systems", "custom"))),
+    ))
+    monkeypatch.setattr(cli.EngineConfig, "load", lambda _vault: config)
+    observed: dict[str, object] = {}
+
+    def lint(_root: Path, **kwargs: object) -> dict[str, bool]:
+        observed.update(kwargs)
+        return {"ok": True}
+
+    monkeypatch.setattr(cli, "lint_vault", lint)
+    assert main(["verify", "--vault", "fixture"]) == 0
+    assert observed["entity_categories"] == ("systems", "custom")
+    capsys.readouterr()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows extended path syntax")
+def test_spec_export_rejects_windows_extended_path_inside_vault(tmp_path: Path) -> None:
+    from engine.specs import export_specs
+
+    root = tmp_path / "vault"
+    source = root / "wiki/entities/shared-specs/team/specs/reference.md"
+    source.parent.mkdir(parents=True)
+    source.write_text("# Reference\n", encoding="utf-8")
+    output = Path("\\\\?\\" + str((root / "export").resolve()))
+
+    with pytest.raises(EngineError, match="invalid_output_path"):
+        export_specs(root, output_root=output)
+    assert not (root / "export").exists()
+
+
+@pytest.mark.parametrize(
+    ("operation", "relative"),
+    [("lstat", "team"), ("mkdir", "team"), ("lstat", "team/specs/reference.md")],
+)
+def test_spec_export_maps_output_filesystem_oserror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str, relative: str,
+) -> None:
+    from engine.specs import export_specs
+
+    root = tmp_path / "vault"
+    source = root / "wiki/entities/shared-specs/team/specs/reference.md"
+    source.parent.mkdir(parents=True)
+    source.write_text("# Reference\n", encoding="utf-8")
+    output = tmp_path / "output"
+    output.mkdir()
+    denied = output / relative
+    original = getattr(Path, operation)
+
+    def fail_target(path: Path, *args: object, **kwargs: object):
+        if path == denied:
+            raise PermissionError("private detail")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, operation, fail_target)
+    with pytest.raises(EngineError, match="invalid_output_path"):
+        export_specs(root, output_root=output)

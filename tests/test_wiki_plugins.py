@@ -466,6 +466,21 @@ def test_run_cli_rejects_missing_lint_output_value() -> None:
         assert error == "lint --out requires a path"
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows extended path syntax")
+def test_run_cli_rejects_extended_path_inside_explicit_vault(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    extended_root = "\\\\?\\" + str(vault.resolve())
+    extended_output = "\\\\?\\" + str((vault / "report.json").resolve())
+
+    result, error = RUN_CLI.validate_gate([
+        "spec", "export", "--root", extended_root, "--out", extended_output,
+    ])
+
+    assert result is None
+    assert error == "spec export --out must be outside the target Vault"
+
+
 def test_run_cli_falls_back_when_script_path_is_too_shallow() -> None:
     command, error = RUN_CLI.resolve_command(
         ["status"],
@@ -1184,3 +1199,26 @@ def test_check_plugin_drift_detects_matching_and_stale_wheels(tmp_path: Path) ->
     stale = BUILDER.check_plugin_drift(repo, plugin_dir)
     assert stale["ok"] is False
     assert stale["wheels"][0]["stale"] is True
+
+
+def test_run_cli_allowlist_matches_cli_parser() -> None:
+    from argparse import _SubParsersAction
+
+    from app.cli import _parser
+
+    commands = next(action for action in _parser()._actions if isinstance(action, _SubParsersAction))
+    assert RUN_CLI.ALLOWED_COMMANDS == set(commands.choices) - {"server"}
+
+
+def test_run_cli_new_commands_and_spec_output_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    vault = tmp_path / "vault"
+    monkeypatch.setenv("LLM_WIKI_DEFAULT_VAULT_ROOT", str(vault))
+    outside = str(tmp_path / "export")
+    for args in (["doctor"], ["verify"], ["--version"], ["spec", "export", "--out", outside]):
+        assert RUN_CLI.validate_gate(args) == (args, None)
+    explicit_root = tmp_path / "explicit"
+    for args in (["--root", str(explicit_root), "--out", str(explicit_root / "export")],
+                 ["--out", str(vault / "export")], ["--out"], ["--out="],
+                 ["--out", outside, "--out", outside]):
+        accepted, error = RUN_CLI.validate_gate(["spec", "export", *args])
+        assert accepted is None and error

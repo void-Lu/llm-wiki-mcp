@@ -804,6 +804,10 @@ class IndexStore:
             return fresh, fingerprint_value
         return stored is not None and stored[0] == current, current
 
+    def raw_index_contents(self) -> dict[str, str]:
+        with self.snapshot("raw") as conn:
+            return dict(conn.execute("SELECT page_path,content_hash FROM pages"))
+
     def verify_raw(self, expected: dict[str, str]) -> None:
         conn = sqlite3.connect(io_path(self.path("raw")))
         try:

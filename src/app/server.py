@@ -741,7 +741,8 @@ def wiki_list(
         lines.append(f"META: page_count={status['page_count']} index_fresh={status['index_fresh']} "
                      f"version={status['server']['version']} entity_categories={categories}")
     for item in items:
-        labels = (item.get("archive_id") or item.get("page_id"), item.get("type"),
+        page_type = " ".join(re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", item.get("type") or "").split())
+        labels = (item.get("archive_id") or item.get("page_id"), page_type,
                   (item.get("updated") or "")[:10])
         label = "|".join(value for value in labels if value)
         title = " ".join((item.get("title") or "").split())

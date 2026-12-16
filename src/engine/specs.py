@@ -1,9 +1,11 @@
 """Compare spec source trees with their isolated Vault destinations."""
 from pathlib import Path
 import re
+from uuid import uuid4
 
-from common.privacy import Privacy, io_path
-from engine.files import EngineError, digest, read, scan
+from common.privacy import Privacy, external_output_path, io_path
+from common.privacy_policy import LocatorError, normalize_vault_relative
+from engine.files import EngineError, digest, read, replace, scan, stage
 from engine.markdown import Page, _FENCE, parse
 from engine.mutations import Batch, component
 
@@ -20,6 +22,100 @@ _HEADING = re.compile(r"^ {0,3}#{1,6}[ \t]+.+?[ \t]*#*[ \t]*$")
 _RULE = re.compile(r"^ {0,3}(?:[-*_][ \t]*){3,}$")
 _LIST = re.compile(r"^(?:[-+*][ \t]+|\d+[.)][ \t]+)(?:\[[ xX]\][ \t]+)?")
 _TABLE_RULE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$")
+
+
+def export_specs(
+    root: Path, *, mode: str = "shared", project: str = "", target_path: str | None = None,
+    scope: str | None = None, output_root: Path,
+) -> dict[str, object]:
+    base = SHARED if mode == "shared" else f"wiki/projects/{component(project)}/specs" if mode == "sync" and project else None
+    if base is None:
+        raise EngineError("invalid_spec_mode")
+    if target_path is not None:
+        if not isinstance(target_path, str):
+            raise EngineError("invalid_spec_request")
+        try:
+            normalized_target = normalize_vault_relative(target_path)
+        except (LocatorError, TypeError) as exc:
+            raise EngineError("invalid_spec_request") from exc
+        if (normalized_target != target_path or not normalized_target.startswith(base + "/")
+                or not normalized_target.lower().endswith(".md")):
+            raise EngineError("invalid_spec_request")
+        target_path = normalized_target
+    files = {}
+    target_inner = target_path.removeprefix(base + "/") if target_path else None
+    target_parent = Path(target_inner).parent if target_inner else None
+    target_stem = Path(target_inner).stem if target_inner else None
+    if scope is not None:
+        try:
+            scope = normalize_vault_relative(scope.replace("\\", "/").rstrip("/"))
+        except LocatorError as exc:
+            raise EngineError("invalid_spec_request") from exc
+    for source in scan(root, base, "*"):
+        relative = source.relative_to(root).as_posix()
+        inner = relative.removeprefix(base + "/")
+        sidecar = (target_inner is not None and Path(inner).parent == target_parent
+                   and Path(inner).stem == target_stem)
+        if target_path is not None and relative != target_path and not sidecar:
+            continue
+        if scope is not None and not inner.startswith(scope.rstrip("/") + "/"):
+            continue
+        files[inner] = io_path(source).read_bytes()
+    if target_path is not None and target_path.removeprefix(base + "/") not in files:
+        raise EngineError("content_not_found")
+    try:
+        destination = external_output_path(output_root, (root,), require_absolute=True)
+    except (LocatorError, OSError, RuntimeError, ValueError) as exc:
+        raise EngineError("invalid_output_path") from exc
+    try:
+        io_path(destination).mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise EngineError("invalid_output_path") from exc
+    exported = []
+    for relative, data in sorted(files.items()):
+        target = destination / relative
+        current = destination
+        for part in Path(relative).parts[:-1]:
+            current /= part
+            try:
+                info = io_path(current).lstat()
+            except FileNotFoundError:
+                info = None
+            except OSError as exc:
+                raise EngineError("invalid_output_path") from exc
+            if info is not None:
+                try:
+                    Privacy.check_link(info)
+                except LocatorError as exc:
+                    raise EngineError("invalid_output_path") from exc
+                if not io_path(current).is_dir():
+                    raise EngineError("invalid_output_path")
+            else:
+                try:
+                    io_path(current).mkdir()
+                except OSError as exc:
+                    raise EngineError("invalid_output_path") from exc
+        try:
+            target_info = io_path(target).lstat()
+        except FileNotFoundError:
+            target_info = None
+        except OSError as exc:
+            raise EngineError("invalid_output_path") from exc
+        if target_info is not None:
+            try:
+                Privacy.check_link(target_info)
+            except LocatorError as exc:
+                raise EngineError("invalid_output_path") from exc
+        try:
+            temporary = stage(target, data, uuid4().hex)
+            try:
+                replace(temporary, target)
+            finally:
+                io_path(temporary).unlink(missing_ok=True)
+        except (OSError, LocatorError) as exc:
+            raise EngineError("invalid_output_path") from exc
+        exported.append({"path": relative, "sha256": digest(data)})
+    return {"ok": True, "files": exported}
 
 
 def _placeholder_line(line: str) -> bool:

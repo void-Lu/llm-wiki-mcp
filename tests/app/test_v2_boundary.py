@@ -1214,7 +1214,7 @@ def test_concept_domain_conflicts_report_field_names():
 def test_wiki_list_compact_preserves_pagination(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     root = tmp_path / "vault"
     config = tmp_path / "config"
-    _seed(root, "wiki/concepts/first.md", "---\nid: P-1\ntitle: First\n---\n# First")
+    _seed(root, "wiki/concepts/first.md", '---\nid: P-1\ntitle: First\ntype: "concept\\nInjected"\n---\n# First')
     _seed(root, "wiki/concepts/second.md", "---\nid: P-2\ntitle: Second\n---\n# Second")
     IndexStore(root).rebuild("active")
     write_global_config(config / "config.yaml", vault_name="fixture", vault_root=root)
@@ -1230,9 +1230,12 @@ def test_wiki_list_compact_preserves_pagination(tmp_path: Path, monkeypatch: pyt
         assert default.structured_content["items"][0]["content_hash"]
         assert compact.structured_content is None
         assert len(compact.content) == 1 and compact.content[0].type == "text"
-        status, metadata, row = compact.content[0].text.splitlines()
+        lines = compact.content[0].text.splitlines()
+        assert len(lines) == 3
+        status, metadata, row = lines
         assert status == "STATUS: OK (1 items, scope=active, offset=0, next_offset=1)"
         assert metadata.startswith("META: page_count=2 ")
         assert "wiki/concepts/first.md — First" in row
+        assert "[P-1|concept Injected]" in row
 
     anyio.run(call)
