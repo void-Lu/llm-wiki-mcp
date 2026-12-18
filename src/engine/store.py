@@ -21,11 +21,11 @@ from common.privacy_policy import normalize_vault_relative
 from engine import raw_sync
 from engine.archive import plan_archive, plan_purge, plan_restore, read_bundle
 from engine.files import PENDING, STAGED, STATE, EngineError, check_directory, digest, read, replace, scan, stage, vault_lock
-from engine.index import SCOPES, IndexStore, Scope, documents, is_shared_script
+from engine.index import SCOPES, IndexStore, Scope, documents, is_script_cache, is_shared_script
 from engine.markdown import parse, render
 from engine.mutations import Batch, fact_key, prepare, source_list, spec_path
 from engine.reorganize import plan_merge, plan_move
-from engine.specs import plan_specs
+from engine.specs import SHARED, plan_specs
 
 PLAN_TTL = 900
 REQUEST_TTL = 86_400
@@ -332,14 +332,18 @@ class Store:
         current = {path: digest(read(Privacy.path(self.root, path))) for path in batch.read_set}
         for directory in ("wiki", "archives"):
             for path in scan(self.root, directory, "*"):
-                if not path.name.startswith(".llm-wiki-"):
-                    current[path.relative_to(self.root).as_posix()] = digest(read(path))
+                relative = path.relative_to(self.root).as_posix()
+                if not path.name.startswith(".llm-wiki-") and not is_script_cache(relative):
+                    current[relative] = digest(read(path))
         source = {}
         if ops[0].get("op") == "spec":
             root = Path(ops[0]["source_root"]).expanduser().absolute()
             if not root.is_dir():
                 raise EngineError("plan_base_mismatch")
-            source = {path.relative_to(root).as_posix(): digest(read(path)) for path in scan(root, ".", "*")}
+            for path in scan(root, ".", "*"):
+                relative = path.relative_to(root).as_posix()
+                if ops[0]["mode"] != "shared" or not is_script_cache(f"{SHARED}/{relative}"):
+                    source[relative] = digest(read(path))
         return str(digest(_encode([current, source])))
 
     def _verify_reads(self, batch: Batch) -> None:

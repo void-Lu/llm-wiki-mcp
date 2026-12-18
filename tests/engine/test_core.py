@@ -30,7 +30,7 @@ from engine.search import (
     _exact_code_expression, _has_structured_query_match, _structured_code_rank,
     _has_strong_query_identifier_match,
 )
-from engine.specs import is_placeholder_spec
+from engine.specs import export_specs, is_placeholder_spec
 import engine.search as search_module
 from engine.store import Store
 from runtime.config import EngineConfig
@@ -915,6 +915,69 @@ def test_spec_sync_scope_and_source_drift(tmp_path):
     assert not (parent / "specs/old.md").exists()
     for path in ("specs/excluded.md", "specs-old/keep.md", "keep.md"):
         assert (parent / path).exists()
+
+
+def test_shared_script_cache_and_text_roundtrip(tmp_path):
+    vault = tmp_path / "vault"
+    source = tmp_path / "source"
+    folder = "netsuite/scripts"
+    mirror = vault / "wiki/entities/shared-specs"
+    for root in (source, mirror):
+        cache = root / folder / "__pycache__"
+        cache.mkdir(parents=True)
+        (cache / "tool.pyc").write_bytes(b"\xff")
+        (cache / "note.md").write_bytes(b"ignored")
+        (root / folder / "old.pyc").write_bytes(b"\xff")
+    script = source / folder / "tool.py"
+    script.write_bytes(b"\xff")
+    store = Store(vault)
+    op = {"op": "spec", "mode": "shared", "source_root": str(source)}
+    assert store.execute([op], entry="wiki_spec")["code"] == "invalid_spec_encoding"
+    script.write_bytes(b'print("<!-- fact: literal -->")\n')
+    test = script.with_name("test_tool.py")
+    test.write_bytes(b"pass\n")
+    (mirror / folder / script.name).write_bytes(b"old")
+    plan = store.execute([op], entry="wiki_spec")
+    prefix = f"wiki/entities/shared-specs/{folder}"
+    assert plan["changes"] == [{"path": f"{prefix}/test_tool.py", "action": "create"},
+                               {"path": f"{prefix}/tool.py", "action": "update"}]
+    test.write_bytes(b"changed")
+    assert store.execute(entry="wiki_spec", confirm_plan_id=plan["plan_id"])["code"] == "plan_base_mismatch"
+    plan = store.execute([op], entry="wiki_spec")
+    (source / folder / "old.pyc").write_bytes(b"new")
+    (mirror / folder / "__pycache__/tool.pyc").write_bytes(b"external")
+    assert store.execute(entry="wiki_spec", confirm_plan_id=plan["plan_id"])["projection_state"] == "fresh"
+    assert (mirror / folder / "__pycache__/tool.pyc").read_bytes() == b"external"
+    store.index.rebuild("active")
+    result = store.index.list_pages("active", path_prefix=prefix, include_status=True)
+    assert result["status"]["index_fresh"]
+    assert [item["path"] for item in result["items"]] == [change["path"] for change in plan["changes"]]
+    output = tmp_path / "export"
+    exported = export_specs(vault, output_root=output)
+    assert len(exported["files"]) == 2
+    search = SearchEngine(vault)
+    for asset in (script, test):
+        assert search.get(f"{prefix}/{asset.name}")["text"] == asset.read_text()
+        assert (output / folder / asset.name).read_bytes() == asset.read_bytes()
+
+
+def test_snapshot_busy_timeout_and_persistent_lock(tmp_path):
+    index = IndexStore(tmp_path, lock_timeout=0.05)
+    index.rebuild("active")
+    with index.snapshot("active") as conn:
+        assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 50
+    index.close()
+    writer = sqlite3.connect(index.path("active"))
+    try:
+        writer.execute("PRAGMA journal_mode=DELETE")
+        writer.execute("BEGIN EXCLUSIVE")
+        with pytest.raises(EngineError, match="index_unavailable"):
+            with index.snapshot("active"):
+                pytest.fail("unexpected snapshot")
+    finally:
+        writer.close()
+    with index.snapshot("active") as conn:
+        assert conn.execute("SELECT 1").fetchone()[0] == 1
 
 
 def test_shared_specs_cleanup_and_scripts_excluded_from_search(tmp_path):

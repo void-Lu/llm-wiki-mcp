@@ -6,6 +6,7 @@ from uuid import uuid4
 from common.privacy import Privacy, external_output_path, io_path
 from common.privacy_policy import LocatorError, normalize_vault_relative
 from engine.files import EngineError, digest, read, replace, scan, stage
+from engine.index import is_script_cache
 from engine.markdown import Page, _FENCE, parse
 from engine.mutations import Batch, component
 
@@ -53,6 +54,8 @@ def export_specs(
             raise EngineError("invalid_spec_request") from exc
     for source in scan(root, base, "*"):
         relative = source.relative_to(root).as_posix()
+        if is_script_cache(relative):
+            continue
         inner = relative.removeprefix(base + "/")
         sidecar = (target_inner is not None and Path(inner).parent == target_parent
                    and Path(inner).stem == target_stem)
@@ -201,7 +204,9 @@ def plan_specs(
     )
 
     def skip(path: str) -> bool:
-        return any(path == item or path.startswith(item + "/") for item in excluded)
+        return is_script_cache(f"{destination}/{path}") or any(
+            path == item or path.startswith(item + "/") for item in excluded
+        )
 
     for source in scan(source_root, ".", "*"):
         path = source.relative_to(source_root).as_posix()
@@ -226,12 +231,16 @@ def plan_specs(
         data = io_path(source).read_bytes()
         if data.startswith(b"\xef\xbb\xbf"):
             raise EngineError("invalid_spec_encoding")
+        try:
+            text = data.decode()
+        except UnicodeDecodeError as exc:
+            raise EngineError("invalid_spec_encoding") from exc
         if script:
-            data = data.decode().replace("\r\n", "\n").replace("\r", "\n").encode()
+            data = text.replace("\r\n", "\n").replace("\r", "\n").encode()
             if len(data) > 200_000:
                 raise EngineError("spec_script_too_large")
         else:
-            page = parse(data.decode())
+            page = parse(text)
             if skip_placeholders and is_placeholder_spec(page):
                 skipped_sources.add(path)
                 batch.skipped_placeholders.append(f"{destination}/{path}")

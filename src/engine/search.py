@@ -23,7 +23,7 @@ from common.conflict_groups import conflict_groups, conflict_marker_prefix
 from common.privacy import Privacy, io_path
 from engine.archive import read_bundle
 from engine.files import EngineError, digest
-from engine.index import RAW_TEXT, IndexStore, Scope, install_page_filter
+from engine.index import RAW_TEXT, IndexStore, Scope, install_page_filter, is_shared_script
 from engine.markdown import parse
 from retrieval.graph_edges import SOURCE, PageLink, decode_paths
 from retrieval.graph_retrieval import QueryCandidate, apply_graph_expansion, build_graph
@@ -708,8 +708,11 @@ class SearchEngine:
                 data = io_path(Privacy.path(self.index.root, relative)).read_bytes()
             if digest(data) != row["content_hash"]:
                 raise EngineError("content_hash_mismatch")
-            page = parse(data.decode(), strict_frontmatter=scope != "raw" and not relative.startswith("raw/"))
-            body = fact if fact is not None else page.visible_body()
+            if is_shared_script(relative):
+                body = data.decode()
+            else:
+                page = parse(data.decode(), strict_frontmatter=scope != "raw" and not relative.startswith("raw/"))
+                body = fact if fact is not None else page.visible_body()
             return {
                 "ok": True, "scope": scope, "path": relative, "page_id": row["page_id"],
                 "short_id": target if fact is not None else None, "archive_id": row["bundle"] or None,

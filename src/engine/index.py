@@ -195,6 +195,8 @@ class Document:
     archive_id: str = ""
 
     def page(self, *, strict_frontmatter: bool = True) -> Page:
+        if is_shared_script(self.path):
+            return Page({}, self.data.decode(), (), ())
         return parse(self.data.decode("utf-8"), strict_frontmatter=strict_frontmatter)
 
 
@@ -213,7 +215,7 @@ def documents(root: Path, scope: Scope, check: Callable[[], None] | None = None)
                 continue
             if scope == "raw" and file.suffix.lower() not in RAW_TEXT:
                 continue
-            if scope == "active" and file.suffix.lower() != ".md" and not is_shared_script(relative):
+            if scope == "active" and not _active_document(relative):
                 continue
             try:
                 normalize_vault_relative(relative)
@@ -233,7 +235,7 @@ def documents(root: Path, scope: Scope, check: Callable[[], None] | None = None)
 
 def archive_documents(bundle: Bundle) -> Iterator[Document]:
     for path, data in bundle.members.items():
-        if (path.lower().endswith(".md") or is_shared_script(path)
+        if (_active_document(path)
                 or path.startswith("raw/") and Path(path).suffix.lower() in RAW_TEXT):
             yield Document(path, data, 0, bundle.manifest.archive_id)
 
@@ -241,6 +243,15 @@ def archive_documents(bundle: Bundle) -> Iterator[Document]:
 def is_shared_script(relative: str) -> bool:
     parts = relative.casefold().split("/")
     return parts[:3] == ["wiki", "entities", "shared-specs"] and "scripts" in parts[3:-1]
+
+
+def is_script_cache(relative: str) -> bool:
+    path = relative.casefold()
+    return (path.endswith((".pyc", ".pyo")) or "/__pycache__/" in path) and is_shared_script(relative)
+
+
+def _active_document(relative: str) -> bool:
+    return (relative.lower().endswith(".md") or is_shared_script(relative)) and not is_script_cache(relative)
 
 
 def _raw_ignored(relative: str) -> bool:
@@ -316,7 +327,7 @@ def tree_fingerprint(
             suffix = Path(entry.name).suffix.lower()
             if scope == "raw" and suffix not in RAW_TEXT:
                 continue
-            if scope == "active" and suffix != ".md" and not is_shared_script(relative):
+            if scope == "active" and not _active_document(relative):
                 continue
             try:
                 normalize_vault_relative(relative)
@@ -376,8 +387,7 @@ def tree_meta_fingerprint(root: Path, scope: Scope, check: Callable[[], None] | 
                     has_suffix = name.rfind(".") > 0
                     if scope == "raw" and (not has_suffix or not folded.endswith(_RAW_SUFFIXES)):
                         continue
-                    if (scope == "active" and (not has_suffix or not folded.endswith(".md"))
-                            and not is_shared_script(relative)):
+                    if scope == "active" and not _active_document(relative):
                         continue
                     if not _fingerprint_path_is_safe(relative):
                         continue
@@ -483,7 +493,7 @@ class IndexStore:
 
         def open_snapshot() -> sqlite3.Connection:
             uri_path = quote(db_path, safe="")
-            connection = sqlite3.connect(f"file:{uri_path}?mode=ro", uri=True, timeout=0,
+            connection = sqlite3.connect(f"file:{uri_path}?mode=ro", uri=True, timeout=min(self.lock_timeout, 0.1),
                                          check_same_thread=False)
             connection.row_factory = sqlite3.Row
             return connection
@@ -537,6 +547,10 @@ class IndexStore:
                         self._schema_cache.add(schema_key)
             yield conn
             self._check_pending(scope)
+        except sqlite3.OperationalError as exc:
+            if getattr(exc, "sqlite_errorcode", 0) & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise EngineError("index_unavailable") from exc
+            raise
         finally:
             try:
                 conn.set_progress_handler(None, 0)
