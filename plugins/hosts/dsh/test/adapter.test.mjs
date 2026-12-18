@@ -76,7 +76,7 @@ test('declares an installable DSH bundle with bundled server files and no python
   assert.equal(manifest.name, 'dsh-llm-wiki')
   assert.equal(manifest.version, '2.5.2')
   assert.deepEqual(manifest.dsh.bundle, { patch: './cordis.patch.yml' })
-  const supportedVersions = '0.2.2-rc.5 || 0.2.3-alpha.2 || 0.3.0-rc.2'
+  const supportedVersions = '0.2.2-rc.5 || 0.2.3-alpha.2 || >=0.3.0-rc.2 <=0.3.0-rc.5'
   assert.equal(manifest.engines.node, '>=24.9.0')
   assert.equal(manifest.engines.dsh, supportedVersions)
   assert.ok(Object.values(manifest.peerDependencies).every(version => version === supportedVersions))
