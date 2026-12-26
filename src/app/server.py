@@ -464,9 +464,7 @@ def wiki_get(
         raise EngineError("validation_error")
     search, _ = _engines(vault)
     root = search.index.root
-    payload = _project(search.get(target, scope=selected, archive_id=archive_id), root)
-    if content_hash is not None and content_hash != payload.get("content_hash"):
-        raise EngineError("content_hash_mismatch")
+    payload = _project(search.get(target, scope=selected, archive_id=archive_id, content_hash=content_hash), root)
     data = payload.pop("text", "").encode()
     if offset > len(data) or (offset < len(data) and (data[offset] & 0xC0) == 0x80):
         raise EngineError("invalid_offset")

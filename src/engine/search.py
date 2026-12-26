@@ -24,7 +24,7 @@ from common.privacy import Privacy, io_path
 from engine.archive import read_bundle
 from engine.files import EngineError, digest
 from engine.index import RAW_TEXT, IndexStore, Scope, install_page_filter, is_shared_script
-from engine.markdown import parse
+from engine.markdown import PAGE_ID, parse
 from retrieval.graph_edges import SOURCE, PageLink, decode_paths
 from retrieval.graph_retrieval import QueryCandidate, apply_graph_expansion, build_graph
 from retrieval.lexical_analyzer import (
@@ -657,22 +657,32 @@ class SearchEngine:
             return _cache_recall(self, cache_key, result)
 
     def get(
-        self, target: str, *, scope: Scope = "active", archive_id: str | None = None,
+        self,
+        target: str,
+        *,
+        scope: Scope = "active",
+        archive_id: str | None = None,
+        content_hash: str | None = None,
     ) -> dict[str, Any]:
         if scope == "raw" and target.startswith("raw/") and Path(target).suffix.lower() not in RAW_TEXT:
             self.index._check_pending(scope)
             path = Privacy.path(self.index.root, target)
             if not path.is_file():
                 raise EngineError("content_not_found")
-            with io_path(path).open("rb") as stream:
-                before = fstat(stream.fileno())
-                content_hash = file_digest(stream, "sha256").hexdigest()
-                after = fstat(stream.fileno())
+            try:
+                with io_path(path).open("rb") as stream:
+                    before = fstat(stream.fileno())
+                    digest_value = file_digest(stream, "sha256").hexdigest()
+                    after = fstat(stream.fileno())
+            except FileNotFoundError as exc:
+                raise EngineError("content_not_found") from exc
             if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+                raise EngineError("content_hash_mismatch")
+            if content_hash is not None and content_hash != digest_value:
                 raise EngineError("content_hash_mismatch")
             self.index._check_pending(scope)
             return {"ok": True, "code": "content_binary_body_unsupported", "scope": scope,
-                    "path": target, "content_hash": content_hash, "size_bytes": before.st_size}
+                    "path": target, "content_hash": digest_value, "size_bytes": before.st_size}
         with self.index.snapshot(scope) as conn:
             archive = scope == "archive"
             select = "p.archive_id" if archive else "''"
@@ -683,18 +693,20 @@ class SearchEngine:
                 (target, target, archive_id, archive_id),
             ).fetchall()
             fact = None
+            fact_id: str | None = None
             if not rows:
                 fact_scope = "f.archive_id" if archive else "''"
-                date = datetime.now(UTC).isoformat()
+                now = datetime.now(UTC)
                 rows = conn.execute(
                     f"""SELECT p.*,{select} AS bundle,f.value AS fact_value,f.short_id AS fact_id
                         FROM facts f JOIN pages p ON f.page_path=p.page_path AND {fact_scope}={select}
                         WHERE f.short_id=? AND f.status='active' AND (f.valid_until IS NULL OR f.valid_until>?)
                         AND (? IS NULL OR {select}=?) LIMIT 2""",
-                    (target, date, archive_id, archive_id),
+                    (target, now.isoformat(), archive_id, archive_id),
                 ).fetchall()
                 if rows:
                     fact = rows[0]["fact_value"]
+                    fact_id = rows[0]["fact_id"]
             if len(rows) != 1:
                 raise EngineError("content_not_found" if not rows else "ambiguous_content")
             row = rows[0]
@@ -705,19 +717,62 @@ class SearchEngine:
                 ).fetchone()[0]
                 data = read_bundle(self.index.root, manifest).members[relative]
             else:
-                data = io_path(Privacy.path(self.index.root, relative)).read_bytes()
-            if digest(data) != row["content_hash"]:
+                file_path = Privacy.path(self.index.root, relative)
+                try:
+                    with io_path(file_path).open("rb") as stream:
+                        before = fstat(stream.fileno())
+                        data = stream.read()
+                        after = io_path(file_path).lstat()
+                except FileNotFoundError as exc:
+                    raise EngineError("content_not_found") from exc
+                Privacy.check_link(after)
+                if (before.st_ino, before.st_mtime_ns, before.st_size) != (
+                    after.st_ino, after.st_mtime_ns, after.st_size
+                ):
+                    raise EngineError("content_hash_mismatch")
+            actual_hash = digest(data)
+            fresh = actual_hash == row["content_hash"]
+            if archive and not fresh:
                 raise EngineError("content_hash_mismatch")
+            if content_hash is not None and content_hash != actual_hash:
+                raise EngineError("content_hash_mismatch")
+            page_id = row["page_id"]
             if is_shared_script(relative):
-                body = data.decode()
+                try:
+                    body = data.decode()
+                except UnicodeDecodeError as exc:
+                    raise EngineError("content_read_failed") from exc
             else:
-                page = parse(data.decode(), strict_frontmatter=scope != "raw" and not relative.startswith("raw/"))
+                try:
+                    page = parse(
+                        data.decode(),
+                        strict_frontmatter=scope != "raw" and not relative.startswith("raw/"),
+                    )
+                except (UnicodeDecodeError, ValueError, yaml.YAMLError) as exc:
+                    raise EngineError("content_read_failed") from exc
+                if not archive and not fresh:
+                    if scope == "active":
+                        page_id = page.page_id
+                        if fact_id is None and PAGE_ID.fullmatch(target) and page_id != target:
+                            raise EngineError("content_not_found")
+                    if fact_id is not None:
+                        now = datetime.now(UTC)
+                        live_fact = next(
+                            (item for item in page.facts if item.short_id == target and item.visible(now)),
+                            None,
+                        )
+                        if live_fact is None:
+                            raise EngineError("content_not_found")
+                        fact = live_fact.data["value"]
                 body = fact if fact is not None else page.visible_body()
-            return {
-                "ok": True, "scope": scope, "path": relative, "page_id": row["page_id"],
+            result: dict[str, Any] = {
+                "ok": True, "scope": scope, "path": relative, "page_id": page_id,
                 "short_id": target if fact is not None else None, "archive_id": row["bundle"] or None,
-                "text": Privacy.redact_for_index(body).text, "content_hash": row["content_hash"],
+                "text": Privacy.redact_for_index(body).text, "content_hash": actual_hash,
             }
+            if not archive and not fresh:
+                result["index_fresh"] = False
+            return result
 
 
 def _promote_relation_title(

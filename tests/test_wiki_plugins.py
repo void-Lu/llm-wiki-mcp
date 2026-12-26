@@ -348,7 +348,7 @@ def test_builder_rejects_dirty_git_tree_by_default_and_allows_override(
 def test_all_host_manifests_match_package_version() -> None:
     package = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     version = tomllib.loads(package)["project"]["version"]
-    assert version == "2.5.2"
+    assert version == "2.5.3"
     for host in HOSTS:
         manifest = json.loads((ROOT / "plugins" / "hosts" / host / MANIFEST_PATHS[host])
                               .read_text(encoding="utf-8"))

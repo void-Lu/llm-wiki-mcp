@@ -1239,3 +1239,82 @@ def test_wiki_list_compact_preserves_pagination(tmp_path: Path, monkeypatch: pyt
         assert "[P-1|concept Injected]" in row
 
     anyio.run(call)
+
+
+def test_wiki_get_stale_index_pagination_and_strict_hash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    root = tmp_path / "vault"
+    config = tmp_path / "config"
+    _seed(root, PAGE, f"---\nid: P-011\ntitle: Receiving\n---\n{BODY}")
+    IndexStore(root).rebuild("active")
+    write_global_config(config / "config.yaml", vault_name="fixture", vault_root=root)
+    monkeypatch.setenv("LLM_WIKI_CONFIG_DIR", str(config))
+    monkeypatch.setattr(app_server, "_config_snapshot", None)
+
+    updated_body = "## Checklist\n" + "Updated external receiving evidence. 新版中文校验\n" * 30
+    page_file = root / PAGE
+
+    async def call():
+        synced = await app_server.mcp.call_tool("wiki_get", {"target": PAGE})
+        assert not synced.is_error and synced.structured_content is not None
+        assert "index_fresh" not in synced.structured_content
+
+        listed = await app_server.mcp.call_tool("wiki_list", {"path_prefix": "wiki/projects/plant"})
+        assert listed.structured_content is not None
+        stale_index_hash = listed.structured_content["items"][0]["content_hash"]
+
+        # External modification leaves the index hash stale.
+        page_file.write_text(f"---\nid: P-011\ntitle: Receiving\n---\n{updated_body}", encoding="utf-8")
+        disk_hash_1 = digest(page_file.read_bytes())
+        before_reads = _tree(root)
+
+        # Passing the stale wiki_list hash must strictly fail.
+        mismatch = await app_server.mcp.call_tool("wiki_get", {"target": PAGE, "content_hash": stale_index_hash})
+        assert mismatch.is_error and mismatch.structured_content is not None
+        assert mismatch.structured_content["code"] == "content_hash_mismatch"
+
+        # Continuation without content_hash remains validation_error.
+        missing_hash = await app_server.mcp.call_tool("wiki_get", {"target": PAGE, "offset": 10})
+        assert missing_hash.is_error and missing_hash.structured_content is not None
+        assert missing_hash.structured_content["code"] == "validation_error"
+
+        # Initial stale read returns latest disk text, H_disk, index_fresh=False, and paginates cleanly.
+        args: dict[str, Any] = {"target": PAGE, "budget": 512}
+        collected = ""
+        first_next_offset: int | None = None
+        while True:
+            page = await app_server.mcp.call_tool("wiki_get", args)
+            assert not page.is_error and page.structured_content is not None
+            assert len(page.model_dump_json(by_alias=True, exclude_none=True).encode()) <= 512
+            cursor = page.structured_content
+            assert cursor["index_fresh"] is False
+            assert cursor["content_hash"] == disk_hash_1
+            collected += cursor["text"]
+            if "next_offset" not in cursor:
+                break
+            if first_next_offset is None:
+                first_next_offset = cursor["next_offset"]
+            args = {"target": PAGE, "budget": 512, "offset": cursor["next_offset"],
+                    "content_hash": cursor["content_hash"]}
+        assert first_next_offset is not None
+        assert collected.strip() == updated_body.strip()
+        assert _tree(root) == before_reads
+
+        # Mid-pagination disk modification invalidates the H_disk_1 cursor.
+        page_file.write_text(
+            f"---\nid: P-011\ntitle: Receiving\n---\n{updated_body}Second drift.\n", encoding="utf-8",
+        )
+        disk_hash_2 = digest(page_file.read_bytes())
+        drifted = await app_server.mcp.call_tool(
+            "wiki_get", {"target": PAGE, "offset": first_next_offset, "content_hash": disk_hash_1},
+        )
+        assert drifted.is_error and drifted.structured_content is not None
+        assert drifted.structured_content["code"] == "content_hash_mismatch"
+
+        # Explicit rebuild clears index_fresh on subsequent reads.
+        IndexStore(root).rebuild("active")
+        refreshed = await app_server.mcp.call_tool("wiki_get", {"target": PAGE})
+        assert not refreshed.is_error and refreshed.structured_content is not None
+        assert refreshed.structured_content["content_hash"] == disk_hash_2
+        assert "index_fresh" not in refreshed.structured_content
+
+    anyio.run(call)

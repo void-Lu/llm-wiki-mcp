@@ -21,7 +21,7 @@ from archive.archive_models import ArchiveAttachment, ArchiveItem, ArchiveManife
 from common.privacy import Privacy, io_path
 from common.privacy_policy import LocatorError
 from engine.archive import bundles
-from engine.files import EngineError, read, replace, scan, stage
+from engine.files import EngineError, digest, read, replace, scan, stage
 from engine import index as index_module
 from engine.index import INDEX_SCHEMA_VERSION, SCOPES, IndexStore, tree_fingerprint
 from engine.markdown import parse, render
@@ -2611,3 +2611,185 @@ def test_default_concept_routes(tmp_path: Path) -> None:
     assert store.execute(operations)["status"] == "committed"
     assert (tmp_path / "wiki/concepts/retry.md").is_file()
     assert (tmp_path / "wiki/concepts/reliability/backoff.md").is_file()
+
+
+def test_get_stale_active_raw_shared_script_and_binary_stay_read_only(tmp_path: Path) -> None:
+    store = Store(tmp_path)
+    assert store.execute([PAGE], request_id="stale-seed")["projection_state"] == "fresh"
+    script_path = "wiki/entities/shared-specs/demo/scripts/helper.py"
+    script_file = tmp_path / script_path
+    script_file.parent.mkdir(parents=True, exist_ok=True)
+    script_file.write_text("VALUE = 1\n", encoding="utf-8")
+    raw_path = "raw/source.md"
+    raw_file = tmp_path / raw_path
+    raw_file.parent.mkdir(parents=True, exist_ok=True)
+    raw_file.write_text("raw v1\n", encoding="utf-8")
+    binary_path = "raw/bin/data.bin"
+    binary_file = tmp_path / binary_path
+    binary_file.parent.mkdir(parents=True, exist_ok=True)
+    binary_file.write_bytes(b"\x00\x01\x02\x03")
+    store.index.rebuild("active")
+    store.index.rebuild("raw")
+
+    search = SearchEngine(tmp_path)
+    synced = search.get(PAGE_PATH)
+    assert "index_fresh" not in synced
+    old_active_hash = synced["content_hash"]
+    old_raw_hash = search.get(raw_path, scope="raw")["content_hash"]
+
+    # External writes cause index hashes to lag behind disk.
+    active_file = tmp_path / PAGE_PATH
+    updated_active = active_file.read_text(encoding="utf-8").replace("dispatch evidence", "updated disk evidence")
+    active_file.write_text(updated_active, encoding="utf-8")
+    active_disk_hash = digest(active_file.read_bytes())
+
+    raw_file.write_text("raw v2\n", encoding="utf-8")
+    raw_disk_hash = digest(raw_file.read_bytes())
+
+    script_file.write_bytes(b"VALUE = 2\n")
+    script_disk_hash = digest(script_file.read_bytes())
+
+    # Unindexed new file still stays content_not_found.
+    extra_file = tmp_path / "wiki/global/unindexed.md"
+    extra_file.write_text("# Unindexed\n", encoding="utf-8")
+
+    active_index_bytes = store.index.path("active").read_bytes()
+    raw_index_bytes = store.index.path("raw").read_bytes()
+
+    stale_active = search.get(PAGE_PATH)
+    assert stale_active["index_fresh"] is False
+    assert stale_active["content_hash"] == active_disk_hash
+    assert "updated disk evidence" in stale_active["text"]
+
+    stale_by_id = search.get("P-001")
+    assert stale_by_id["index_fresh"] is False
+    assert stale_by_id["content_hash"] == active_disk_hash
+    assert "updated disk evidence" in stale_by_id["text"]
+
+    with pytest.raises(EngineError, match="content_hash_mismatch"):
+        search.get(PAGE_PATH, content_hash=old_active_hash)
+    assert search.get(PAGE_PATH, content_hash=active_disk_hash)["index_fresh"] is False
+
+    stale_raw = search.get(raw_path, scope="raw")
+    assert stale_raw["index_fresh"] is False
+    assert stale_raw["content_hash"] == raw_disk_hash
+    assert stale_raw["text"].strip() == "raw v2"
+    with pytest.raises(EngineError, match="content_hash_mismatch"):
+        search.get(raw_path, scope="raw", content_hash=old_raw_hash)
+
+    stale_script = search.get(script_path)
+    assert stale_script["index_fresh"] is False
+    assert stale_script["content_hash"] == script_disk_hash
+    assert stale_script["text"] == "VALUE = 2\n"
+
+    binary_result = search.get(binary_path, scope="raw")
+    assert binary_result["code"] == "content_binary_body_unsupported"
+    assert "index_fresh" not in binary_result
+    with pytest.raises(EngineError, match="content_hash_mismatch"):
+        search.get(binary_path, scope="raw", content_hash="0" * 64)
+
+    with pytest.raises(EngineError, match="content_not_found"):
+        search.get("wiki/global/unindexed.md")
+
+    assert store.index.path("active").read_bytes() == active_index_bytes
+    assert store.index.path("raw").read_bytes() == raw_index_bytes
+
+    store.index.rebuild("active")
+    refreshed = search.get(PAGE_PATH)
+    assert refreshed["content_hash"] == active_disk_hash
+    assert "index_fresh" not in refreshed
+
+    # Corrupt stale shared script maps to content_read_failed.
+    script_file.write_bytes(b"\xff\xfe\x00invalid")
+    with pytest.raises(EngineError, match="content_read_failed"):
+        search.get(script_path)
+
+
+def test_get_stale_fact_page_id_deleted_corrupt_toctou_and_archive_strict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = Store(tmp_path)
+    assert store.execute([PAGE, FACT], request_id="stale-fact-seed")["projection_state"] == "fresh"
+    search = SearchEngine(tmp_path)
+    page_file = tmp_path / PAGE_PATH
+    original = page_file.read_text(encoding="utf-8")
+
+    # Updated active fact value on disk is served live with index_fresh=False.
+    page_file.write_text(original.replace("quicksilver threshold", "updated live threshold"), encoding="utf-8")
+    disk_hash = digest(page_file.read_bytes())
+    fact_res = search.get("M-001")
+    assert fact_res["index_fresh"] is False
+    assert fact_res["content_hash"] == disk_hash
+    assert fact_res["text"] == "updated live threshold"
+
+    # Deprecated / expired / deleted fact on disk returns content_not_found.
+    assert '"evidence": "manual"' in original
+    page_file.write_text(
+        original.replace('"evidence": "manual"', '"evidence": "manual", "status": "deprecated"'),
+        encoding="utf-8",
+    )
+    with pytest.raises(EngineError, match="content_not_found"):
+        search.get("M-001")
+    page_file.write_text(
+        original.replace('"evidence": "manual"', '"evidence": "manual", "valid_until": "2000-01-01"'),
+        encoding="utf-8",
+    )
+    with pytest.raises(EngineError, match="content_not_found"):
+        search.get("M-001")
+    page_file.write_text("# Receiving Procedure\n\nFact removed.\n", encoding="utf-8")
+    with pytest.raises(EngineError, match="content_not_found"):
+        search.get("M-001")
+    # Also test changed and removed frontmatter page id.
+    page_file.write_text(original.replace("id: P-001", "id: P-999"), encoding="utf-8")
+    with pytest.raises(EngineError, match="content_not_found"):
+        search.get("P-001")
+    by_path_renamed = search.get(PAGE_PATH)
+    assert by_path_renamed["page_id"] == "P-999"
+    assert by_path_renamed["index_fresh"] is False
+
+    page_file.write_text(original.replace("id: P-001\n", ""), encoding="utf-8")
+    with pytest.raises(EngineError, match="content_not_found"):
+        search.get("P-001")
+    assert search.get(PAGE_PATH)["page_id"] is None
+
+    # Corrupt frontmatter and invalid UTF-8 map to content_read_failed.
+    page_file.write_text("---\ntitle: [broken\n---\n# Broken\n", encoding="utf-8")
+    with pytest.raises(EngineError, match="content_read_failed"):
+        search.get(PAGE_PATH)
+    page_file.write_bytes(b"\x80\x81\x82")
+    with pytest.raises(EngineError, match="content_read_failed"):
+        search.get(PAGE_PATH)
+
+    # TOCTOU size drift between fstat and lstat maps to content_hash_mismatch.
+    page_file.write_text(original, encoding="utf-8")
+    real_fstat = search_module.fstat
+
+    class _FakeStat:
+        def __init__(self, real):
+            self.st_ino = real.st_ino
+            self.st_mtime_ns = real.st_mtime_ns
+            self.st_size = real.st_size + 1
+
+    monkeypatch.setattr(search_module, "fstat", lambda fd: _FakeStat(real_fstat(fd)))
+    with pytest.raises(EngineError, match="content_hash_mismatch"):
+        search.get(PAGE_PATH)
+    monkeypatch.setattr(search_module, "fstat", real_fstat)
+
+    # Externally deleted file maps to content_not_found rather than FileNotFoundError.
+    page_file.unlink()
+    with pytest.raises(EngineError, match="content_not_found"):
+        search.get(PAGE_PATH)
+
+    # Immutable archive scope keeps strict index hash verification.
+    page_file.write_text(original, encoding="utf-8")
+    store.index.rebuild("active")
+    plan = store.execute([{"op": "archive", "paths": [PAGE_PATH], "reason": "retired"}])
+    assert store.execute(confirm_plan_id=plan["plan_id"])["projection_state"] == "fresh"
+    _manifest_path, bundle = next(bundles(tmp_path))
+    archive_id = bundle.manifest.archive_id
+    search.index.close()
+    with sqlite3.connect(store.index.path("archive")) as conn:
+        conn.execute("UPDATE pages SET content_hash=? WHERE archive_id=? AND page_path=?", ("0" * 64, archive_id, PAGE_PATH))
+        conn.commit()
+    with pytest.raises(EngineError, match="content_hash_mismatch"):
+        search.get(PAGE_PATH, scope="archive", archive_id=archive_id)

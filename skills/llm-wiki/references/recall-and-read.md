@@ -6,7 +6,7 @@ Use `scope`, `project`, and `path_prefix` to narrow retrieval. `raw_fallback` de
 
 Use `wiki_list` for exact path inventory and filters (`scope`, `path_prefix`, `project`, `type`, `page_size`). Set `include_status=true` for index freshness and layout metadata such as `index_fresh` and `entity_categories`; continue with the returned offset.
 
-Read selected pages with `wiki_get(target=..., budget=...)`. For more content, continue with the returned `content_hash` and byte `offset`; stop if the hash no longer matches. Cite only retrieved `P-` and `M-` IDs.
+Read selected pages with `wiki_get(target=..., budget=...)`. On an initial read (`offset=0` without `content_hash`), if the index hash lags behind disk, `wiki_get` returns the current disk content, the latest `content_hash`, and `index_fresh: false`. For more content, continue with the returned `content_hash` and byte `offset`; explicit `content_hash` reads and continuations validate strictly against current disk bytes and fail with `content_hash_mismatch` if changed. Cite only retrieved `P-` and `M-` IDs.
 
 For directory inventories, use `wiki_list(format="compact")` with a `path_prefix`
 or `page_size` of 20–50. Follow `next_offset` to continue. Use the default

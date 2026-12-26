@@ -1,5 +1,11 @@
 # 变更记录
 
+## 2.5.3
+
+- Allow initial `wiki_get` (`offset=0` without `content_hash`) on `active` and `raw` text/script entries to return current disk content, the latest disk `content_hash`, and `index_fresh: false` when the index hash lags behind disk, keeping reads strictly read-only.
+- Keep strict `content_hash` validation against current disk bytes on explicit-hash reads and pagination continuations, keep strict index hash verification on immutable `archive` bundles, and map deleted/corrupt files to `content_not_found`/`content_read_failed` with TOCTOU checks and live `M-xxx`/`P-xxx` verification.
+- Bump the package and all five host plugin manifests to `2.5.3`.
+
 ## 2.5.2
 
 - Route new concept and entity pages to their respective directories.
