@@ -13,6 +13,8 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, Iterator, Sequence
 
@@ -32,7 +34,7 @@ CODE_EDIT_TOOLS = frozenset(
 )
 CHUNK_BYTES = 65_536
 STOP_REMINDER = (
-    "[llm-wiki] Code edits detected in this turn without wiki_upsert or wiki_spec. "
+    "[llm-wiki] Code edits detected in this turn without a successful wiki_upsert or wiki_spec. "
     "If a durable decision, config change, or bug root cause emerged, persist it in 1 step via "
     "wiki_upsert(ops); otherwise finish without saving."
 )
@@ -109,10 +111,12 @@ def _edited_turn(path: Path) -> str | None:
         tool = data if event == "tool.execution_start" else entry
         calls.append({"name": tool.get("toolName") or tool.get("tool_name"), "id": tool.get("toolCallId")})
         for call in calls:
+            if str(call.get("id")) in failed:
+                continue
             name = str(call.get("name", "")).lower()
             if re.search(r"(?:^|__|[-.:/])wiki_(?:upsert|spec)$", name):
                 return None
-            if name in CODE_EDIT_TOOLS and str(call.get("id")) not in failed:
+            if re.split(r"__|[.:/]", name)[-1] in CODE_EDIT_TOOLS:
                 edited = True
     return None
 
@@ -157,6 +161,13 @@ def _load_run_cli_resolver(script_dir: Path) -> Any | None:
 
 
 def handle_session_end(*, script_path: Path, timeout: float = 6.0) -> int:
+    cutoff = time.time() - 7 * 86400
+    with suppress(OSError):
+        for marker in Path(tempfile.gettempdir()).glob("llm-wiki-stop-*"):
+            with suppress(OSError):
+                if marker.is_file() and marker.lstat().st_mtime < cutoff:
+                    marker.unlink()
+
     run_cli = _load_run_cli_resolver(script_path.resolve().parent)
     if run_cli is None:
         return 0
@@ -181,7 +192,7 @@ def handle_session_end(*, script_path: Path, timeout: float = 6.0) -> int:
                     if os.name == "nt":
                         subprocess.run(
                             ["taskkill", "/PID", str(process.pid), "/T", "/F"],
-                            stdout=subprocess.DEVNULL, timeout=1, check=True,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1, check=True,
                         )
                     else:
                         os.killpg(process.pid, signal.SIGKILL)

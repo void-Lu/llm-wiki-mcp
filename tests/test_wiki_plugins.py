@@ -1334,7 +1334,7 @@ def test_stop_scans_whole_turn(hook, tmp_path, capsys, wiki):
     assert bool(capsys.readouterr().out) == (wiki is None)
 
 
-@pytest.mark.parametrize("name", ["edit", "create"])
+@pytest.mark.parametrize("name", ["edit", "create", "mcp__gemlatch__safe_patch", "srv.Edit", "srv:write", "srv/create"])
 def test_copilot_stop_stdin(hook, tmp_path, capsys, monkeypatch, name):
     path = tmp_path / "events.jsonl"
     events = [{"type": "user.message", "data": {"content": "go"}},
@@ -1390,3 +1390,31 @@ def test_session_end_refreshes_only_stale_active(hook, tmp_path, monkeypatch):
     assert hook.handle_session_end(script_path=RUN_CLI_PATH) == 0
     assert index.status("active")["write_epoch"] == epoch + 1
     index.close()
+
+
+@pytest.mark.parametrize("tool", ["wiki_upsert", "wiki_spec"])
+def test_failed_wiki_write_still_reminds_once(hook, tmp_path, capsys, tool):
+    path = tmp_path / "events.jsonl"
+    events = [
+        {"role": "user", "content": "fix"},
+        {"role": "assistant", "content": [{"type": "tool_use", "name": "Edit", "id": "a"},
+                                          {"type": "tool_use", "name": tool, "id": "b"}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "b", "is_error": True}]},
+    ]
+    path.write_text("\n".join(map(json.dumps, events)), encoding="utf-8")
+    for _ in range(2):
+        hook.handle_stop({"transcript_path": str(path)}, host="claude")
+    assert json.loads(capsys.readouterr().out)["decision"] == "block"
+
+
+def test_session_end_expires_only_old_markers(hook, tmp_path):
+    old = tmp_path / "llm-wiki-stop-old"
+    recent = tmp_path / "llm-wiki-stop-recent"
+    unrelated = tmp_path / "other"
+    for path in (old, recent, unrelated):
+        path.touch()
+        timestamp = hook.time.time() - (6 if path == recent else 8) * 86400
+        os.utime(path, (timestamp, timestamp))
+    assert hook.handle_session_end(script_path=tmp_path / "write_hook.py") == 0
+    assert not old.exists()
+    assert recent.exists() and unrelated.exists()
