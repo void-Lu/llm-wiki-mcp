@@ -67,3 +67,7 @@ docs/*
 
 reports/bench/
 /.netsuite-mcp/logs/
+
+# GemLatch local snapshots
+.mcp-trash/
+
