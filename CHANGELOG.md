@@ -2,8 +2,8 @@
 
 ## 2.5.4
 
-- Clarify when to recall prior context and save durable findings across all five hosts.
-- Add turn-aware write reminders and stale-only active index updates for Claude Code and Copilot. Skip unchanged incremental projections.
+- Guide recall and durable writes through MCP instructions and tool descriptions alone across all five hosts.
+- Refresh the active index only when stale at session end in Claude Code and Copilot CLI. Skip unchanged incremental projections.
 - Bump the package and all five host plugin manifests to 2.5.4.
 
 ## 2.5.3

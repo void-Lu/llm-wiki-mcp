@@ -1,10 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 import importlib.util
-import io
 import json
 import os
 import re
@@ -28,8 +26,6 @@ RUN_CLI_PATH = ROOT / "skills" / "llm-wiki" / "scripts" / "run_cli.py"
 HOOK_FILES = {
     "claude": Path("hooks/hooks.json"),
     "copilot": Path("com.github.copilot/hooks/hooks.json"),
-    "codex": Path("hooks/hooks.json"),
-    "antigravity": Path("hooks.json"),
 }
 HOSTS = ("codex", "claude", "copilot", "antigravity", "dsh")
 MCP_FILENAMES = {
@@ -237,15 +233,13 @@ def test_assembles_five_self_contained_roots_with_bundled_wheel_and_matrix(
         assert not (host_root / "session_hook.py").exists()
         assert not list(host_root.rglob("session-guidance.md"))
         assert not list(host_root.rglob("session-guidance-digest.md"))
-        assert (host_root / "skills/llm-wiki/scripts/write_policy.json").is_file()
+        assert not list(host_root.rglob("write_policy.json"))
         assert bool(list(host_root.rglob("write_hook.py"))) == (host in HOOK_FILES)
         if host in HOOK_FILES:
             hooks_file = host_root / HOOK_FILES[host]
             assert hooks_file.is_file()
             hook_doc = json.loads(hooks_file.read_text(encoding="utf-8"))
-            events = hook_doc["llm-wiki" if host == "antigravity" else "hooks"]
-            assert set(events) == {"claude": {"Stop", "SessionEnd"},
-                                   "copilot": {"agentStop", "sessionEnd"}}.get(host, {"PostToolUse", "Stop"})
+            assert set(hook_doc["hooks"]) == ({"SessionEnd"} if host == "claude" else {"sessionEnd"})
             assert "write_hook.py" in hooks_file.read_text(encoding="utf-8")
         else:
             assert not list(host_root.rglob("hooks.json"))
@@ -901,15 +895,13 @@ def test_real_repo_bundle_wheel_and_constraints_are_clean(real_bundle: Path) -> 
         assert not list(host_root.rglob("session_hook.py"))
         assert not list(host_root.rglob("session-guidance.md"))
         assert not list(host_root.rglob("session-guidance-digest.md"))
-        assert (host_root / "skills/llm-wiki/scripts/write_policy.json").is_file()
+        assert not list(host_root.rglob("write_policy.json"))
         assert bool(list(host_root.rglob("write_hook.py"))) == (host in HOOK_FILES)
         if host in HOOK_FILES:
             hooks_file = host_root / HOOK_FILES[host]
             assert hooks_file.is_file()
             hook_doc = json.loads(hooks_file.read_text(encoding="utf-8"))
-            events = hook_doc["llm-wiki" if host == "antigravity" else "hooks"]
-            assert set(events) == {"claude": {"Stop", "SessionEnd"},
-                                   "copilot": {"agentStop", "sessionEnd"}}.get(host, {"PostToolUse", "Stop"})
+            assert set(hook_doc["hooks"]) == ({"SessionEnd"} if host == "claude" else {"sessionEnd"})
         else:
             assert not list(host_root.rglob("hooks.json"))
             assert not list(host_root.rglob("hooks"))
@@ -944,9 +936,7 @@ def test_source_host_manifests_match_project_version() -> None:
         if path.name == "hooks.json":
             assert host in HOOK_FILES and rel == Path(host) / HOOK_FILES[host]
             hook_doc = json.loads(path.read_text(encoding="utf-8"))
-            events = hook_doc["llm-wiki" if host == "antigravity" else "hooks"]
-            assert set(events) == {"claude": {"Stop", "SessionEnd"},
-                                   "copilot": {"agentStop", "sessionEnd"}}.get(host, {"PostToolUse", "Stop"})
+            assert set(hook_doc["hooks"]) == ({"SessionEnd"} if host == "claude" else {"sessionEnd"})
         if path.name == "hooks" and path.is_dir():
             assert host in HOOK_FILES and rel == Path(host) / HOOK_FILES[host].parent
 
@@ -1277,49 +1267,8 @@ def hook(tmp_path, monkeypatch):
     return hook
 
 
-def test_write_hook_conditional_stop_and_anti_loop(hook, tmp_path, capsys):
-
-    transcript = tmp_path / "session.jsonl"
-    transcript.write_text(
-        "\n".join(
-            [
-                json.dumps({"role": "user", "content": "fix bug"}),
-                json.dumps({"role": "assistant", "content": [{"type": "tool_use", "name": "Edit"}]}),
-            ]
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-
-    # Anti-loop: stop_hook_active=True stays silent.
-    assert hook.handle_stop({"stop_hook_active": True, "transcript_path": str(transcript)}, host="claude") == 0
-    assert capsys.readouterr().out == ""
-
-    # Triggers once when code edit occurred without wiki_upsert.
-    payload = {"session_id": f"sess-{tmp_path.name}", "transcript_path": str(transcript)}
-    assert hook.handle_stop(payload, host="claude") == 0
-    first_out = json.loads(capsys.readouterr().out)
-    assert first_out["decision"] == "block"
-    assert "wiki_upsert" in first_out["reason"]
-
-    with transcript.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps({"role": "assistant", "content": "done"}) + "\n")
-    assert hook.handle_stop(payload, host="claude") == 0
-    assert capsys.readouterr().out == ""
-
-    with transcript.open("a", encoding="utf-8") as fh:
-        fh.write(transcript.read_text(encoding="utf-8"))
-    hook.handle_stop(payload, host="claude")
-    assert json.loads(capsys.readouterr().out)["decision"] == "block"
-
-    with transcript.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps({"role": "assistant", "content": [{"type": "tool_use", "name": "mcp__llm_wiki__wiki_upsert"}]}) + "\n")
-    assert hook.handle_stop(payload, host="claude") == 0
-    assert capsys.readouterr().out == ""
-
-
-@pytest.mark.parametrize("event", ["SessionStart", "stop", "STOP"])
-def test_builder_rejects_session_start_hook(fixture_repo: Path, tmp_path: Path, event: str) -> None:
+@pytest.mark.parametrize("event", ["SessionStart", "Stop", "agentStop", "PostToolUse", "stop", "STOP"])
+def test_builder_rejects_unexpected_hook(fixture_repo: Path, tmp_path: Path, event: str) -> None:
     hooks_json = fixture_repo / "plugins" / "hosts" / "claude" / "hooks" / "hooks.json"
     hooks_json.parent.mkdir(parents=True, exist_ok=True)
     hooks_json.write_text(json.dumps({"hooks": {event: [], "SessionEnd": []}}), encoding="utf-8")
@@ -1327,44 +1276,14 @@ def test_builder_rejects_session_start_hook(fixture_repo: Path, tmp_path: Path, 
         _build(fixture_repo, tmp_path / "rejected-start")
 
 
-@pytest.mark.parametrize("wiki", [None, "wiki_spec", "mcp__wiki_upsert", "a.wiki_spec", "a-wiki_upsert", "a:wiki_spec"])
-def test_stop_scans_whole_turn(hook, tmp_path, capsys, wiki):
-    path = tmp_path / "events.jsonl"
-    calls = [{"type": "tool_use", "name": "Edit", "id": "edit"}]
-    if wiki:
-        calls.append({"type": "tool_use", "name": wiki})
-    events = [
-        {"message": {"role": "user", "content": "go"}},
-        {"message": {"role": "assistant", "content": calls}},
-        {"message": {"role": "user", "content": [
-            {"type": "tool_result", "content": "x" * 150000},
-            {"type": "text", "text": "<system-reminder>"},
-        ]}},
-        {"role": "assistant", "content": [{"type": "tool_use", "name": "Write"}] if wiki else "done"},
-    ]
-    path.write_text("\n".join(map(json.dumps, events)), encoding="utf-8")
-    hook.handle_stop({"transcript_path": str(path)}, host="claude")
-    assert bool(capsys.readouterr().out) == (wiki is None)
-
-
-@pytest.mark.parametrize("name", ["edit", "create", "mcp__gemlatch__safe_patch", "srv.Edit", "srv:write", "srv/create"])
-def test_copilot_stop_stdin(hook, tmp_path, capsys, monkeypatch, name):
-    path = tmp_path / "events.jsonl"
-    events = [{"type": "user.message", "data": {"content": "go"}},
-              {"type": "tool.execution_start", "data": {"toolName": name, "toolCallId": "x"}}]
-    path.write_text("\n".join(map(json.dumps, events)), encoding="utf-8")
-    for raw in ["invalid", "[]", json.dumps({"transcriptPath": str(path), "stopHookActive": True}),
-                json.dumps({"transcriptPath": str(path)})]:
-        monkeypatch.setattr(sys, "stdin", io.StringIO(raw))
-        assert hook.main(["stop", "--host", "copilot"]) == 0
-    assert json.loads(capsys.readouterr().out)["decision"] == "block"
-    with path.open("a") as stream:
-        stream.write("\n" + json.dumps({"type": "tool.execution_complete", "data": {"toolCallId": "x", "success": False}}))
-    assert hook._edited_turn(path) is None
-
-
-@pytest.mark.parametrize("host, asset", [("claude", "hooks/extra"), ("dsh", "hooks/hooks.json"),
-                                         ("codex", "write_hook.py"), ("antigravity", "hooks/other")])
+@pytest.mark.parametrize("host, asset", [
+    ("claude", "hooks/extra"),
+    ("dsh", "hooks/hooks.json"),
+    ("codex", "hooks/hooks.json"),
+    ("codex", "write_hook.py"),
+    ("antigravity", "hooks.json"),
+    ("antigravity", "hooks/other"),
+])
 def test_reject_hook_leaks(fixture_repo, host, asset):
     root = fixture_repo / "plugins" / "hosts" / host
     file = root / asset
@@ -1405,21 +1324,6 @@ def test_session_end_refreshes_only_stale_active(hook, tmp_path, monkeypatch):
     index.close()
 
 
-@pytest.mark.parametrize("tool", ["wiki_upsert", "wiki_spec"])
-def test_failed_wiki_write_still_reminds_once(hook, tmp_path, capsys, tool):
-    path = tmp_path / "events.jsonl"
-    events = [
-        {"role": "user", "content": "fix"},
-        {"role": "assistant", "content": [{"type": "tool_use", "name": "Edit", "id": "a"},
-                                          {"type": "tool_use", "name": tool, "id": "b"}]},
-        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "b", "is_error": True}]},
-    ]
-    path.write_text("\n".join(map(json.dumps, events)), encoding="utf-8")
-    for _ in range(2):
-        hook.handle_stop({"transcript_path": str(path)}, host="claude")
-    assert json.loads(capsys.readouterr().out)["decision"] == "block"
-
-
 def test_session_end_expires_only_old_markers(hook, tmp_path):
     old = tmp_path / "llm-wiki-stop-old"
     recent = tmp_path / "llm-wiki-stop-recent"
@@ -1431,175 +1335,3 @@ def test_session_end_expires_only_old_markers(hook, tmp_path):
     assert hook.handle_session_end(script_path=tmp_path / "write_hook.py") == 0
     assert not old.exists()
     assert recent.exists() and unrelated.exists()
-
-
-@pytest.mark.parametrize("host", ["codex", "antigravity"])
-def test_native_turns(hook, tmp_path, host):
-    path = tmp_path / "events.jsonl"
-
-    def boundary(index):
-        rows = [{"type": "USER_INPUT", "source": "USER_EXPLICIT", "step_index": index,
-                 "created_at": "same", "content": "repeat"}]
-        rows.extend({"type": "GENERIC", "step_index": i} for i in range(index + 1, 6))
-        path.write_text("\n".join(map(json.dumps, rows)))
-
-    boundary(0)
-    if host == "codex":
-        base = dict(session_id="s", turn_id="t", transcript_path=None, stop_hook_active=False)
-        edit = dict(tool_name="apply_patch", tool_use_id="x",
-                    tool_response="Exit code: 0\nWall time: 0.1 seconds\nOutput:\nSuccess. Updated the following files:\n")
-        wiki = dict(tool_name="mcp__llm_wiki__wiki_spec", tool_use_id="y",
-                    tool_response={"structuredContent": {"ok": True}})
-        child = dict(agent_id="child")
-        invalid = [dict(turn_id=""), dict(session_id=None), dict(stop_hook_active=True)]
-        failed = dict(tool_response={"isError": True, "ok": True})
-        wrong = dict(tool_name="mcp__other__wiki_spec")
-        decision = "block"
-    else:
-        base = dict(conversationId="s", rootConversationId="s", transcriptPath=str(path),
-                    terminationReason="NO_TOOL_CALL", fullyIdle=True, continuationActive=False)
-        edit = dict(toolCall={"name": "write_file", "id": "x"}, stepIdx=4, result="", error="")
-        wiki = dict(toolCall={"name": "call_mcp_tool", "id": "y",
-                              "args": {"ServerName": "llm-wiki", "ToolName": "wiki_spec"}},
-                    stepIdx=5, result='{"ok":true}', error="")
-        child = dict(rootConversationId="p")
-        invalid = [dict(terminationReason="USER_CANCELED"), dict(fullyIdle=False), dict(continuationActive=True)]
-        failed = dict(result='{"ok":false}')
-        wrong = dict(toolCall={"id": "y", "name": "mcp_other_wiki_spec"})
-        decision = "continue"
-
-    def post(fields):
-        return hook._turn_event(host, "post-tool-use", base | fields)
-
-    def stop(fields=None):
-        return hook._turn_event(host, "stop", base | (fields or {}))
-
-    assert not post(edit | child)
-    assert not post(edit | failed)
-    assert not post(edit | {"error": "failed"})
-    assert not stop()
-    post(edit)
-    post(wiki | child)
-    post(wiki | wrong)
-    post(wiki | failed)
-    assert not stop(child)
-    assert not any(stop(fields) for fields in invalid)
-    if host == "antigravity":
-        path.write_text("{")
-        assert not stop()
-        boundary(0)
-    else:
-        assert not stop({"session_id": "other"})
-    with ThreadPoolExecutor(8) as pool:
-        replies = list(pool.map(stop, [{}] * 16))
-    assert [r for r in replies if r] == [{"decision": decision, "reason": hook.STOP_REMINDER}]
-    post(edit)
-    assert not stop()
-    for index, facts in enumerate(([wiki, edit], [edit, wiki], [edit, wiki]), 1):
-        boundary(index)
-        base["turn_id"] = str(index)
-        assert not stop()
-        if index == 3:
-            with ThreadPoolExecutor(2) as pool:
-                list(pool.map(post, facts))
-        else:
-            for fact in facts:
-                post(fact)
-        assert not stop()
-    markers = list((tmp_path / "llm-wiki-write-v1").iterdir())
-    assert len(markers) == 8
-    assert all(re.fullmatch(r"[0-9a-f]{64}\.(edit|wiki|reminded)", m.name) and not m.stat().st_size for m in markers)
-
-
-def test_native_expiry_and_io(hook, tmp_path, monkeypatch, capsys):
-    base = dict(session_id="s", turn_id="t", tool_name="apply_patch", tool_use_id="x",
-                tool_response="Success. Updated the following files:")
-    hook._turn_event("codex", "post-tool-use", base)
-    folder = tmp_path / "llm-wiki-write-v1"
-    marker, = folder.iterdir()
-    keep = folder / "other.edit"
-    keep.touch()
-    for path in (marker, keep, folder):
-        os.utime(path, (1, 1))
-    assert not hook._turn_event("codex", "stop", base)
-    assert keep.exists() and not marker.exists()
-    monkeypatch.setattr(hook.sys, "stdin", io.StringIO(json.dumps(base)))
-    monkeypatch.setattr(hook.tempfile, "gettempdir", lambda: str(keep))
-    assert hook.main(["post-tool-use", "--host", "codex"]) == 0
-    assert capsys.readouterr().out == "{}\n"
-
-
-@pytest.mark.parametrize("host", ["codex", "antigravity"])
-def test_native_template_contract(fixture_repo, host):
-    template = fixture_repo / "plugins/hosts" / host
-    path = template / HOOK_FILES[host]
-    doc = json.loads(path.read_text())
-    events = doc["hooks" if host == "codex" else "llm-wiki"]
-    group, = events["PostToolUse"]
-    policy = json.loads((fixture_repo / "skills/llm-wiki/scripts/write_policy.json").read_text())
-    names = ["apply_patch"] if host == "codex" else policy["edit"] + ["call_mcp_tool"]
-    for name in names + policy["wiki"] + ["mcp__llm-wiki__wiki_spec", "mcp__llm_wiki__wiki_upsert"]:
-        assert re.fullmatch(group["matcher"], name)
-    assert not re.fullmatch(group["matcher"], "read_file")
-    for event, items in events.items():
-        command = items[0].get("hooks", items)[0]
-        assert command["timeout"] == 5
-        assert "--offline --no-python-downloads" in command["command"]
-        if host == "codex":
-            assert "\x24{PLUGIN_ROOT}/skills" in command["command"]
-            assert "$env:PLUGIN_ROOT/skills" in command["commandWindows"]
-        else:
-            assert "./skills/" in command["command"]
-        assert "async" not in command
-    for bad in (doc | {"extra": {}}, {"hooks": events | {"SessionStart": []}}):
-        path.write_text(json.dumps(bad))
-        with pytest.raises(BUILDER.BuildError):
-            BUILDER._validate_host_template(host, template)
-    group["hooks"][0]["command"] = ""
-    path.write_text(json.dumps(doc))
-    with pytest.raises(BUILDER.BuildError):
-        BUILDER._validate_host_template(host, template)
-    path.unlink()
-    with pytest.raises(BUILDER.BuildError):
-        BUILDER._validate_host_template(host, template)
-
-
-def test_mcp_result_evidence(hook):
-    ok = {"type": "text", "text": '{"ok":true,"applied":1}'}
-    conflict = {"type": "text", "text": '{"ok":false,"error":"conflict"}'}
-    plain = {"type": "text", "text": "done"}
-    assert hook._success({"structuredContent": None, "content": [ok], "isError": False})
-    assert hook._success({"content": [ok]})
-    assert hook._success({"result": {"content": [ok]}})
-    assert hook._success({"content": [plain], "is_error": False})
-    assert not hook._success({"content": [plain]})
-    assert not hook._success({"content": [conflict], "isError": False})
-    assert not hook._success({"structuredContent": {"ok": True}, "content": [ok, conflict]})
-    for failure in ({"isError": True}, {"is_error": True}, {"error": "failed"}, {"ok": False}):
-        assert not hook._success({"content": [ok], **failure})
-    assert not hook._success("plain text error")
-    assert hook._fact("codex", dict(tool_name="apply_patch", tool_use_id="x", tool_response="failed")) is None
-    call = dict(name="call_mcp_tool", id="x", args="{")
-    assert hook._fact("antigravity", dict(toolCall=call, result='{"ok":true}')) is None
-
-
-def test_parallel_and_late_antigravity_events(hook, tmp_path):
-    path = tmp_path / "log"
-    rows = [{"type": "GENERIC", "step_index": i} for i in range(6)]
-    for index in (0, 3):
-        rows[index].update(type="USER_INPUT", source="USER_EXPLICIT", id=f"t{index}")
-
-    def write(entries):
-        path.write_text("\n".join(map(json.dumps, entries)))
-
-    write(rows[:3])
-    assert hook._boundary(path, 4) is None
-    write(rows)
-    assert hook._boundary(path, 4) == (3, "t3")
-    assert hook._boundary(path, 2) is None
-    write(rows[:4] + rows[5:])
-    assert hook._boundary(path, 4) is None
-    for transcript in (None, "", 123):
-        data = dict(conversationId="s", rootConversationId="s", transcriptPath=transcript,
-                    terminationReason="NO_TOOL_CALL", fullyIdle=True, continuationActive=False)
-        assert not hook._turn_event("antigravity", "stop", data)

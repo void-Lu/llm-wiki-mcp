@@ -23,15 +23,8 @@ OPENAI_AGENT_META_HOSTS = frozenset({"codex"})
 HOOK_FILES = {
     "claude": Path("hooks/hooks.json"),
     "copilot": Path("com.github.copilot/hooks/hooks.json"),
-    "codex": Path("hooks/hooks.json"),
-    "antigravity": Path("hooks.json"),
 }
-HOOK_EVENTS = {
-    "claude": {"Stop", "SessionEnd"},
-    "copilot": {"agentStop", "sessionEnd"},
-    "codex": {"PostToolUse", "Stop"},
-    "antigravity": {"PostToolUse", "Stop"},
-}
+HOOK_EVENTS = {"claude": {"SessionEnd"}, "copilot": {"sessionEnd"}}
 SHARED_README_HOSTS = frozenset({"codex", "claude", "copilot", "antigravity"})
 HOST_PLUGIN_ROOT_VARS = {
     "claude": "${CLAUDE_PLUGIN_ROOT}",
@@ -442,41 +435,28 @@ def _prune_non_codex_skill_metadata(skill_dest: Path) -> None:
 
 
 def _valid_hooks(host: str, doc: Any) -> bool:
-    group = "llm-wiki" if host == "antigravity" else "hooks"
-    keys = {group, "version"} if host == "copilot" else {group}
+    keys = {"hooks", "version"} if host == "copilot" else {"hooks"}
     if not isinstance(doc, dict) or set(doc) != keys:
         return False
-    events = doc[group]
+    events = doc["hooks"]
     if not isinstance(events, dict) or set(events) != HOOK_EVENTS[host]:
         return False
-    for event, items in events.items():
-        if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
+    items, = events.values()
+    if host == "claude":
+        if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict) or set(items[0]) != {"hooks"}:
             return False
-        if host in ("claude", "codex") or event == "PostToolUse":
-            group_keys = {"matcher", "hooks"} if event == "PostToolUse" else {"hooks"}
-            if set(items[0]) != group_keys or not isinstance(items[0].get("matcher", ""), str):
-                return False
-            if event == "PostToolUse" and not items[0]["matcher"].strip():
-                return False
-            items = items[0]["hooks"]
-            if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
-                return False
-        command = items[0]
-        fields = {"bash", "powershell"} if host == "copilot" else {"command"}
-        if host == "codex":
-            fields.add("commandWindows")
-        timeout = "timeoutSec" if host == "copilot" else "timeout"
-        if set(command) != fields | {"type", timeout} or command["type"] != "command":
-            return False
-        if type(command[timeout]) is not int or command[timeout] <= 0:
-            return False
-        action = {"PostToolUse": "post-tool-use", "SessionEnd": "session-end",
-                  "sessionEnd": "session-end"}.get(event, "stop")
-        for field in fields:
-            value = command[field]
-            if not isinstance(value, str) or not value.endswith(f'write_hook.py" {action} --host {host}'):
-                return False
-    return True
+        items = items[0]["hooks"]
+    if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
+        return False
+    command = items[0]
+    fields = {"bash", "powershell"} if host == "copilot" else {"command"}
+    timeout = "timeoutSec" if host == "copilot" else "timeout"
+    if set(command) != fields | {"type", timeout} or command["type"] != "command":
+        return False
+    if type(command[timeout]) is not int or command[timeout] <= 0:
+        return False
+    return all(isinstance(command[k], str) and command[k].endswith(f'write_hook.py" session-end --host {host}')
+               for k in fields)
 
 
 def _validate_host_template(host: str, template: Path) -> None:
@@ -501,7 +481,7 @@ def _validate_host_template(host: str, template: Path) -> None:
         rel = path.relative_to(template)
         if rel.parent.name == "hooks" and rel != expected:
             raise BuildError(f"host template {host} contains forbidden hook asset: {rel}")
-        if path.name in {"write_hook.py", "session_hook.py", "session-guidance.md", "session-guidance-digest.md"}:
+        if path.name in {"write_policy.json", "write_hook.py", "session_hook.py", "session-guidance.md", "session-guidance-digest.md"}:
             raise BuildError(f"host template {host} contains forbidden hook asset: {rel}")
         if path.name == "hooks" and path.is_dir():
             if not expected or rel != expected.parent:
@@ -640,11 +620,13 @@ def build_plugins(
                 skill_dest,
                 ignore=shutil.ignore_patterns(*CACHE_IGNORE_PATTERNS),
             )
-            for asset in ("write_policy.json", "write_hook.py"):
-                if not (skill_dest / "scripts" / asset).is_file():
-                    raise BuildError(f"missing shared hook asset: {asset}")
+            script = skill_dest / "scripts" / "write_hook.py"
             if host not in HOOK_FILES:
-                (skill_dest / "scripts" / "write_hook.py").unlink(missing_ok=True)
+                script.unlink(missing_ok=True)
+            elif not script.is_file():
+                raise BuildError("missing shared hook asset: write_hook.py")
+            if script.with_name("write_policy.json").exists():
+                raise BuildError("obsolete write_policy.json in shared skill")
             if host not in OPENAI_AGENT_META_HOSTS:
                 _prune_non_codex_skill_metadata(skill_dest)
 

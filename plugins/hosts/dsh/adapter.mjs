@@ -1,5 +1,3 @@
-import { randomUUID } from 'node:crypto'
-
 export const PLUGIN_NAME = 'dsh-llm-wiki'
 export const MCP_SERVER_NAME = 'llm-wiki'
 export const INSTRUCTIONS_SECTION_NAME = 'plugin:dsh-llm-wiki:instructions'
@@ -53,83 +51,7 @@ export function normalizeMcpServer(config, { pluginRoot } = {}) {
   return normalized
 }
 
-function operation({ name, arguments: raw }, policy) {
-  if (typeof name !== 'string') return
-  name = name.toLowerCase()
-  if (name === 'str_replace_editor') {
-    if (['create', 'str_replace', 'insert'].includes(JSON.parse(raw)?.command)) return 'edit'
-    return
-  }
-  if (policy.edit.includes(name)) return 'edit'
-  if (policy.wiki.includes(name.replace(/^mcp__llm[-_]wiki__/, ''))) return 'wiki'
-}
-
-function installReminders(ctx, policy) {
-  if (typeof policy?.reminder !== 'string' || !policy.reminder.trim() ||
-      ![policy.edit, policy.wiki].every(list => Array.isArray(list) && list.length &&
-        list.every(value => typeof value === 'string' && value))) return
-
-  const sessions = new WeakMap()
-  ctx.on('session/event', (session, event) => {
-    try {
-      if (!session?.header || session.header.origin === 'subagent') return
-      const { type, data } = event
-      const { turn, step, message } = data
-      if (!Number.isSafeInteger(turn) || turn < 0) return
-      let turns = sessions.get(session)
-      if (type === 'turn/start') {
-        if (!turns) sessions.set(session, turns = new Map())
-        if (!turns.has(turn)) turns.set(turn, { calls: new Map() })
-        return
-      }
-      const state = turns?.get(turn)
-      if (!state) return
-      if (type === 'turn/end') {
-        turns.delete(turn)
-        return
-      }
-      if (!Number.isSafeInteger(step) || step < 0) return
-      if (type === 'tool/call') {
-        const kind = operation(data, policy)
-        if (kind && typeof data.callId === 'string' && data.callId && !state.calls.has(data.callId)) {
-          state.calls.set(data.callId, { step, kind })
-        }
-      } else if (type === 'tool/result') {
-        const id = message?.source?.callId
-        const call = state.calls.get(id)
-        if (!call || call.step !== step) return
-        state.calls.delete(id)
-        if (data.error || message.isError || message.is_error || message.ok === false ||
-            message.structuredContent?.ok === false || !Array.isArray(message.content) ||
-            (message.toolCallId !== undefined && message.toolCallId !== id)) return
-        state[call.kind] = true
-      }
-    } catch {
-      // Ignore malformed host events without interrupting the agent loop.
-    }
-  })
-
-  ctx.on('agent/turn-stopping', event => {
-    try {
-      const { agent, turn, signal } = event
-      const session = agent?.session
-      if (signal?.aborted || !session?.header || session.header.origin === 'subagent') return
-      const state = sessions.get(session)?.get(turn)
-      if (!state?.edit || state.wiki || state.reminded) return
-      state.reminded = true
-      agent.steer({
-        id: randomUUID(),
-        role: 'user',
-        content: [{ type: 'text', text: policy.reminder }],
-        source: { kind: PLUGIN_NAME },
-      })
-    } catch {
-      // Older hosts may lack steer.
-    }
-  })
-}
-
-export function createAdapter({ policy, instructions, server, installSkillProvider }) {
+export function createAdapter({ instructions, server, installSkillProvider }) {
   if (typeof instructions !== 'string' || instructions.trim().length === 0) {
     throw new TypeError('server instructions must be non-empty text')
   }
@@ -155,7 +77,6 @@ export function createAdapter({ policy, instructions, server, installSkillProvid
         })
         guidedAgents.add(agent)
       })
-      installReminders(ctx, policy)
     },
   }
 }

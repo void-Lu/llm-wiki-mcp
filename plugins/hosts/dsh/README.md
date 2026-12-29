@@ -73,7 +73,7 @@ owned by the existing LLM Wiki service.
 
 ## Lifecycle boundary
 
-At agent creation the bundle listens for `agent/created`. It registers the shared MCP instructions
+The bundle listens only for `agent/created`. It registers the shared MCP instructions
 through that agent's `agent.ctx.systemPrompt.section()`, so the guidance is an
 Agent scoped system prompt rather than a role=user message. DSH documents that
 the event is awaited before queued input is released and that system prompt
@@ -148,14 +148,3 @@ The bundle patch now inserts `llm-wiki-mcp-manager`
 other enabled loader entry names `@deepseek-ai/dsh-mcp-manager`, so a profile
 that already mounts the manager, such as Web or Desktop, keeps exactly one
 manager. The adapter code is unchanged.
-
-## Turn reminders
-
-Live session/event calls and results are paired by Session, turn, step and call ID.
-At agent/turn-stopping, a successful main-agent edit without a successful
-wiki_upsert or wiki_spec triggers one synthetic user message with source
-dsh-llm-wiki. A successful preview or discard counts. Subagent work is ignored.
-The agent may finish without saving. turn/end drops the in-memory state.
-This requires live events and steer support. Missing policy or capabilities
-can disable reminders. No Python hook, disk markers or exit refresh are used.
-Node tests exercise callbacks. CLI and desktop model continuation remain unverified.
