@@ -1,5 +1,11 @@
 # 变更记录
 
+## 2.5.4
+
+- Clarify when to recall prior context and save durable findings across all five hosts.
+- Add turn-aware write reminders and stale-only active index updates for Claude Code and Copilot. Skip unchanged incremental projections.
+- Bump the package and all five host plugin manifests to 2.5.4.
+
 ## 2.5.3
 
 - Allow initial `wiki_get` (`offset=0` without `content_hash`) on `active` and `raw` text/script entries to return current disk content, the latest disk `content_hash`, and `index_fresh: false` when the index hash lags behind disk, keeping reads strictly read-only.

@@ -291,7 +291,7 @@ def test_cli_verifies_vault_and_exports_spec(tmp_path: Path, capsys: pytest.Capt
     with pytest.raises(SystemExit) as version:
         main(["--version"])
     assert version.value.code == 0
-    assert capsys.readouterr().out.startswith("2.5.3")
+    assert capsys.readouterr().out.startswith("2.5.4")
 
 
 def test_doctor_handles_invalid_source_version_metadata(monkeypatch: pytest.MonkeyPatch) -> None:

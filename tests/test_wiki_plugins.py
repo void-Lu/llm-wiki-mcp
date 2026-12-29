@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 import importlib.util
+import io
 import json
 import os
 import re
@@ -23,6 +24,7 @@ from app.instructions import SERVER_INSTRUCTIONS
 ROOT = Path(__file__).resolve().parents[1]
 BUILDER_PATH = ROOT / "scripts" / "build_wiki_plugins.py"
 RUN_CLI_PATH = ROOT / "skills" / "llm-wiki" / "scripts" / "run_cli.py"
+HOOK_DIRS = {"claude": Path("hooks"), "copilot": Path("com.github.copilot/hooks")}
 HOSTS = ("codex", "claude", "copilot", "antigravity", "dsh")
 MCP_FILENAMES = {
     "codex": "mcp.json",
@@ -143,6 +145,8 @@ def fixture_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
             (host_root / "README.md").write_text(
                 "# DSH v{{VERSION}}\nwheel: {{WHEEL_NAME}}\n", encoding="utf-8"
             )
+        if host in {"claude", "copilot"}:
+            shutil.copytree(ROOT / "plugins" / "hosts" / host / HOOK_DIRS[host], host_root / HOOK_DIRS[host])
         (host_root / "unrelated.json").write_text(
             '{"command":"llm-wiki-mcp-server","args":["leave-me"]}\n',
             encoding="utf-8",
@@ -225,8 +229,17 @@ def test_assembles_five_self_contained_roots_with_bundled_wheel_and_matrix(
         assert not (host_root / "session_hook.py").exists()
         assert not list(host_root.rglob("session-guidance.md"))
         assert not list(host_root.rglob("session-guidance-digest.md"))
-        assert not list(host_root.rglob("hooks.json"))
-        assert not list(host_root.rglob("hooks"))
+        assert bool(list(host_root.rglob("write_hook.py"))) == (host in HOOK_DIRS)
+        if host in {"claude", "copilot"}:
+            hooks_file = host_root / HOOK_DIRS[host] / "hooks.json"
+            assert hooks_file.is_file()
+            hook_doc = json.loads(hooks_file.read_text(encoding="utf-8"))
+            assert "SessionStart" not in hook_doc["hooks"]
+            assert "sessionStart" not in hook_doc["hooks"]
+            assert "write_hook.py" in hooks_file.read_text(encoding="utf-8")
+        else:
+            assert not list(host_root.rglob("hooks.json"))
+            assert not list(host_root.rglob("hooks"))
         if host == "dsh":
             assert (host_root / "instructions.txt").read_text(encoding="utf-8") == SERVER_INSTRUCTIONS
 
@@ -348,7 +361,7 @@ def test_builder_rejects_dirty_git_tree_by_default_and_allows_override(
 def test_all_host_manifests_match_package_version() -> None:
     package = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     version = tomllib.loads(package)["project"]["version"]
-    assert version == "2.5.3"
+    assert version == "2.5.4"
     for host in HOSTS:
         manifest = json.loads((ROOT / "plugins" / "hosts" / host / MANIFEST_PATHS[host])
                               .read_text(encoding="utf-8"))
@@ -571,8 +584,8 @@ def test_run_cli_resolves_default_vault_and_ignores_yaml_comments(
     [
         (Path("skills/llm-wiki"), "directory"),
         (Path("nested/session-guidance-digest.md"), "file"),
-        (Path("com.github.copilot/hooks"), "directory"),
-        (Path("com.github.copilot/hooks/hooks.json"), "file"),
+        (Path("nested/hooks"), "directory"),
+        (Path("nested/hooks/hooks.json"), "file"),
         (Path("nested/session_hook.py"), "file"),
     ],
 )
@@ -875,11 +888,19 @@ def test_real_repo_bundle_wheel_and_constraints_are_clean(real_bundle: Path) -> 
     assert "hooks" not in codex_manifest
     for host in HOSTS:
         host_root = real_bundle / host
-        assert not list(host_root.rglob("hooks.json"))
         assert not list(host_root.rglob("session_hook.py"))
         assert not list(host_root.rglob("session-guidance.md"))
         assert not list(host_root.rglob("session-guidance-digest.md"))
-        assert not list(host_root.rglob("hooks"))
+        assert bool(list(host_root.rglob("write_hook.py"))) == (host in HOOK_DIRS)
+        if host in {"claude", "copilot"}:
+            hooks_file = host_root / HOOK_DIRS[host] / "hooks.json"
+            assert hooks_file.is_file()
+            hook_doc = json.loads(hooks_file.read_text(encoding="utf-8"))
+            assert "SessionStart" not in hook_doc["hooks"]
+            assert "sessionStart" not in hook_doc["hooks"]
+        else:
+            assert not list(host_root.rglob("hooks.json"))
+            assert not list(host_root.rglob("hooks"))
         assert (host_root / "skills" / "llm-wiki" / "SKILL.md").is_file()
         assert not (host_root / "skills" / "shared-spec-vault").exists()
     assert (real_bundle / "dsh" / "instructions.txt").read_text(encoding="utf-8") == SERVER_INSTRUCTIONS
@@ -905,9 +926,16 @@ def test_source_host_manifests_match_project_version() -> None:
         ))
         assert manifest["version"] == project_version
     for path in (ROOT / "plugins" / "hosts").rglob("*"):
-        assert path.name != "hooks.json"
         assert path.name != "session_hook.py"
-        assert not (path.name == "hooks" and path.is_dir())
+        rel = path.relative_to(ROOT / "plugins" / "hosts")
+        host = rel.parts[0]
+        if path.name == "hooks.json":
+            assert host in {"claude", "copilot"} and rel == Path(host) / HOOK_DIRS[host] / "hooks.json"
+            hook_doc = json.loads(path.read_text(encoding="utf-8"))
+            assert "SessionStart" not in hook_doc["hooks"]
+            assert "sessionStart" not in hook_doc["hooks"]
+        if path.name == "hooks" and path.is_dir():
+            assert host in {"claude", "copilot"} and rel == Path(host) / HOOK_DIRS[host]
 
 
 @pytest.mark.slow
@@ -1222,3 +1250,143 @@ def test_run_cli_new_commands_and_spec_output_gate(tmp_path: Path, monkeypatch: 
                  ["--out", outside, "--out", outside]):
         accepted, error = RUN_CLI.validate_gate(["spec", "export", *args])
         assert accepted is None and error
+
+
+@pytest.fixture
+def hook(tmp_path, monkeypatch):
+    monkeypatch.setattr("tempfile.gettempdir", lambda: str(tmp_path))
+    spec = importlib.util.spec_from_file_location(
+        "write_hook_test", ROOT / "skills" / "llm-wiki" / "scripts" / "write_hook.py"
+    )
+    assert spec is not None and spec.loader is not None
+    hook = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hook)
+    return hook
+
+
+def test_write_hook_conditional_stop_and_anti_loop(hook, tmp_path, capsys):
+
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_text(
+        "\n".join(
+            [
+                json.dumps({"role": "user", "content": "fix bug"}),
+                json.dumps({"role": "assistant", "content": [{"type": "tool_use", "name": "Edit"}]}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # Anti-loop: stop_hook_active=True stays silent.
+    assert hook.handle_stop({"stop_hook_active": True, "transcript_path": str(transcript)}, host="claude") == 0
+    assert capsys.readouterr().out == ""
+
+    # Triggers once when code edit occurred without wiki_upsert.
+    payload = {"session_id": f"sess-{tmp_path.name}", "transcript_path": str(transcript)}
+    assert hook.handle_stop(payload, host="claude") == 0
+    first_out = json.loads(capsys.readouterr().out)
+    assert first_out["decision"] == "block"
+    assert "wiki_upsert" in first_out["reason"]
+
+    with transcript.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"role": "assistant", "content": "done"}) + "\n")
+    assert hook.handle_stop(payload, host="claude") == 0
+    assert capsys.readouterr().out == ""
+
+    with transcript.open("a", encoding="utf-8") as fh:
+        fh.write(transcript.read_text(encoding="utf-8"))
+    hook.handle_stop(payload, host="claude")
+    assert json.loads(capsys.readouterr().out)["decision"] == "block"
+
+    with transcript.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"role": "assistant", "content": [{"type": "tool_use", "name": "mcp__llm_wiki__wiki_upsert"}]}) + "\n")
+    assert hook.handle_stop(payload, host="claude") == 0
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("event", ["SessionStart", "stop", "STOP"])
+def test_builder_rejects_session_start_hook(fixture_repo: Path, tmp_path: Path, event: str) -> None:
+    hooks_json = fixture_repo / "plugins" / "hosts" / "claude" / "hooks" / "hooks.json"
+    hooks_json.parent.mkdir(parents=True, exist_ok=True)
+    hooks_json.write_text(json.dumps({"hooks": {event: [], "SessionEnd": []}}), encoding="utf-8")
+    with pytest.raises(BUILDER.BuildError, match="forbidden hook asset"):
+        _build(fixture_repo, tmp_path / "rejected-start")
+
+
+@pytest.mark.parametrize("wiki", [None, "wiki_spec", "mcp__wiki_upsert", "a.wiki_spec", "a-wiki_upsert", "a:wiki_spec"])
+def test_stop_scans_whole_turn(hook, tmp_path, capsys, wiki):
+    path = tmp_path / "events.jsonl"
+    calls = [{"type": "tool_use", "name": "Edit", "id": "edit"}]
+    if wiki:
+        calls.append({"type": "tool_use", "name": wiki})
+    events = [
+        {"message": {"role": "user", "content": "go"}},
+        {"message": {"role": "assistant", "content": calls}},
+        {"message": {"role": "user", "content": [
+            {"type": "tool_result", "content": "x" * 150000},
+            {"type": "text", "text": "<system-reminder>"},
+        ]}},
+        {"role": "assistant", "content": [{"type": "tool_use", "name": "Write"}] if wiki else "done"},
+    ]
+    path.write_text("\n".join(map(json.dumps, events)), encoding="utf-8")
+    hook.handle_stop({"transcript_path": str(path)}, host="claude")
+    assert bool(capsys.readouterr().out) == (wiki is None)
+
+
+@pytest.mark.parametrize("name", ["edit", "create"])
+def test_copilot_stop_stdin(hook, tmp_path, capsys, monkeypatch, name):
+    path = tmp_path / "events.jsonl"
+    events = [{"type": "user.message", "data": {"content": "go"}},
+              {"type": "tool.execution_start", "data": {"toolName": name, "toolCallId": "x"}}]
+    path.write_text("\n".join(map(json.dumps, events)), encoding="utf-8")
+    for raw in ["invalid", "[]", json.dumps({"transcriptPath": str(path), "stopHookActive": True}),
+                json.dumps({"transcriptPath": str(path)})]:
+        monkeypatch.setattr(sys, "stdin", io.StringIO(raw))
+        assert hook.main(["stop", "--host", "copilot"]) == 0
+    assert json.loads(capsys.readouterr().out)["decision"] == "block"
+    with path.open("a") as stream:
+        stream.write("\n" + json.dumps({"type": "tool.execution_complete", "data": {"toolCallId": "x", "success": False}}))
+    assert hook._edited_turn(path) is None
+
+
+@pytest.mark.parametrize("host, asset", [("claude", "hooks/extra"), ("dsh", "hooks/hooks.json"),
+                                         ("codex", "write_hook.py"), ("antigravity", "hooks/other")])
+def test_reject_hook_leaks(fixture_repo, host, asset):
+    root = fixture_repo / "plugins" / "hosts" / host
+    file = root / asset
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text("{}")
+    with pytest.raises(BUILDER.BuildError, match="forbidden hook asset"):
+        BUILDER._validate_host_template(host, root)
+
+
+def test_session_end_refreshes_only_stale_active(hook, tmp_path, monkeypatch):
+    from engine.index import IndexStore
+    from engine.store import Store
+
+    root = tmp_path / "vault"
+
+    def resolve(args, **kwargs):
+        assert args == ["index", "update", "--scope", "active", "--if-stale"]
+        return [sys.executable, "-m", "app.cli", *args, "--root", str(root)], None
+
+    monkeypatch.setattr(hook, "_load_run_cli_resolver", lambda _: SimpleNamespace(resolve_command=resolve))
+    assert hook.handle_session_end(script_path=RUN_CLI_PATH) == 0
+    assert not root.exists()
+    root.mkdir()
+    path = "wiki/global/example.md"
+    Store(root).execute([{"op": "upsert_page", "path": path, "title": "Example", "content": "# Example"}])
+    index = IndexStore(root)
+    epoch = index.status("active")["write_epoch"]
+    index.rebuild("active", force=False)
+    assert index.status("active")["write_epoch"] == epoch
+    index.close()
+    assert hook.handle_session_end(script_path=RUN_CLI_PATH) == 0
+    assert index.status("active")["write_epoch"] == epoch
+    index.close()
+    with (root / path).open("a") as stream:
+        stream.write("\nupdated\n")
+    assert hook.handle_session_end(script_path=RUN_CLI_PATH) == 0
+    assert index.status("active")["write_epoch"] == epoch + 1
+    index.close()

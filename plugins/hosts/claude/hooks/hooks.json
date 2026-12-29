@@ -1,0 +1,26 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if python3 -V >/dev/null 2>&1; then py=python3; else py=python; fi; exec $py \"${CLAUDE_PLUGIN_ROOT}/skills/llm-wiki/scripts/write_hook.py\" stop --host claude",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if python3 -V >/dev/null 2>&1; then py=python3; else py=python; fi; exec $py \"${CLAUDE_PLUGIN_ROOT}/skills/llm-wiki/scripts/write_hook.py\" session-end --host claude",
+            "timeout": 8
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -70,6 +70,8 @@ def _parser() -> argparse.ArgumentParser:
         for action in ("build", "update", "status"):
             operation = actions.add_parser(action)
             _vault_option(operation)
+            if action == "update":
+                operation.add_argument("--if-stale", action="store_true", help="Only refresh an existing stale active index")
             operation.add_argument("--scope", choices=(*SCOPES, "all"), default="all")
 
     spec = commands.add_parser("spec").add_subparsers(dest="action", required=True)
@@ -355,6 +357,12 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
         return result
     if args.command == "index":
         scopes = SCOPES if args.scope == "all" else (cast(Scope, args.scope),)
+        if args.action == "update" and args.if_stale:
+            if args.scope != "active":
+                raise EngineError("invalid_command")
+            with index.snapshot("active") as conn:
+                if index.fresh("active", conn, lambda: None):
+                    return {"ok": True, "updated": False}
         if args.action != "status":
             index.rebuild(*scopes, force=args.action == "build")
         return _status(index, scopes)

@@ -886,7 +886,8 @@ class IndexStore:
                 )
                 scope_force = force or rebuild_schema
                 if (version == INDEX_SCHEMA_VERSION and not rebuild_schema and (not force or bool(operation_id)) and not raw_term_df_missing
-                        and current == meta.get("fingerprint") and operation_id == meta.get("operation_id")):
+                        and current == meta.get("fingerprint")
+                        and (not operation_id or operation_id == meta.get("operation_id"))):
                     continue
                 self._project(conn, scope, docs, bundles_rows, now, scope_force, self.root,
                               raw_simhashes)

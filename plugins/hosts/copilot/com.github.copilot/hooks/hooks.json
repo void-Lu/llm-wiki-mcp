@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "hooks": {
+    "agentStop": [
+      {
+        "type": "command",
+        "bash": "python3 \"${PLUGIN_ROOT}/skills/llm-wiki/scripts/write_hook.py\" stop --host copilot",
+        "powershell": "python \"${PLUGIN_ROOT}/skills/llm-wiki/scripts/write_hook.py\" stop --host copilot",
+        "timeoutSec": 5
+      }
+    ],
+    "sessionEnd": [
+      {
+        "type": "command",
+        "bash": "python3 \"${PLUGIN_ROOT}/skills/llm-wiki/scripts/write_hook.py\" session-end --host copilot",
+        "powershell": "python \"${PLUGIN_ROOT}/skills/llm-wiki/scripts/write_hook.py\" session-end --host copilot",
+        "timeoutSec": 8
+      }
+    ]
+  }
+}

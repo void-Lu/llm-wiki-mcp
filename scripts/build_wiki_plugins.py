@@ -20,6 +20,8 @@ from typing import Any, Sequence
 
 HOSTS = ("codex", "claude", "copilot", "antigravity", "dsh")
 OPENAI_AGENT_META_HOSTS = frozenset({"codex"})
+HOOK_DIRS = {"claude": Path("hooks"), "copilot": Path("com.github.copilot/hooks")}
+HOOK_EVENTS = {"claude": {"Stop", "SessionEnd"}, "copilot": {"agentStop", "sessionEnd"}}
 SHARED_README_HOSTS = frozenset({"codex", "claude", "copilot", "antigravity"})
 HOST_PLUGIN_ROOT_VARS = {
     "claude": "${CLAUDE_PLUGIN_ROOT}",
@@ -445,12 +447,25 @@ def _validate_host_template(host: str, template: Path) -> None:
                 f"host template {host} contains reserved shared output: {path.relative_to(template)}"
             )
     for path in template.rglob("*"):
-        if (path.name == "hooks" and path.is_dir()) or path.name in {
-            "hooks.json", "session_hook.py", "session-guidance.md", "session-guidance-digest.md",
-        }:
-            raise BuildError(
-                f"host template {host} contains forbidden hook asset: {path.relative_to(template)}"
-            )
+        rel = path.relative_to(template)
+        if rel.parent == HOOK_DIRS.get(host) and path.name != "hooks.json":
+            raise BuildError(f"host template {host} contains forbidden hook asset: {rel}")
+        if path.name in {"write_hook.py", "session_hook.py", "session-guidance.md", "session-guidance-digest.md"}:
+            raise BuildError(f"host template {host} contains forbidden hook asset: {rel}")
+        if path.name == "hooks" and path.is_dir():
+            if rel != HOOK_DIRS.get(host):
+                raise BuildError(f"host template {host} contains forbidden hook asset: {rel}")
+            continue
+        if path.name == "hooks.json":
+            if rel.parent != HOOK_DIRS.get(host):
+                raise BuildError(f"host template {host} contains forbidden hook asset: {rel}")
+            try:
+                hook_doc = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise BuildError(f"host template {host} has invalid hooks.json: {exc}") from exc
+            hooks_map = hook_doc.get("hooks") if isinstance(hook_doc, dict) else None
+            if not isinstance(hooks_map, dict) or set(hooks_map) != HOOK_EVENTS[host]:
+                raise BuildError(f"host template {host} contains forbidden hook asset: {rel}")
 
 
 def _write_marketplaces(output_root: Path, *, version: str) -> None:
@@ -575,6 +590,8 @@ def build_plugins(
                 skill_dest,
                 ignore=shutil.ignore_patterns(*CACHE_IGNORE_PATTERNS),
             )
+            if host not in HOOK_DIRS:
+                (skill_dest / "scripts" / "write_hook.py").unlink(missing_ok=True)
             if host not in OPENAI_AGENT_META_HOSTS:
                 _prune_non_codex_skill_metadata(skill_dest)
 

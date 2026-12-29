@@ -244,7 +244,14 @@ def _budget_removal_indices(hits: list[dict[str, Any]]) -> list[int]:
     return sorted(selected, reverse=True)
 
 
-@mcp.tool(description="Recall indexed memory and evidence. Unmatched active recalls automatically search raw sources.", annotations=_READ)
+@mcp.tool(
+    description=(
+        "Recall indexed memory and evidence. Call proactively before answering questions about "
+        "project history, environment settings, user preferences, past decisions, or recurring errors. "
+        "Unmatched active recalls automatically search raw sources."
+    ),
+    annotations=_READ,
+)
 def wiki_recall(
     query: Annotated[str, Field(min_length=1, max_length=8000)] | Annotated[
         list[Annotated[str, Field(min_length=1, max_length=8000)]], Field(min_length=1, max_length=3)
@@ -658,6 +665,7 @@ def _write_result(result: dict[str, Any], root: Path) -> CallToolResult:
 
 
 @mcp.tool(description=(
+    "Proactively save durable decisions, environment conventions, or root causes. "
     "Atomic ops. upsert_page(content); append_bullet/replace_section(section,content); "
     "upsert_fact(entity,fact_key,value); move_page(target_path); merge_pages(from_pages,content); "
     "supersede_fact(short_id,value); deprecate_fact(short_id); ingest_raw(path,content); "

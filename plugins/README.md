@@ -10,7 +10,7 @@ router skill.
   dependencies)
 - `server/constraints.txt` — pinned runtime dependencies exported from `uv.lock`
 - `skills/llm-wiki/` — the single skill entry for MCP and CLI workflows, with seven on-demand references and the guarded `scripts/run_cli.py` launcher
-- DSH receives the same compact MCP instructions from `src/app/instructions.py` as `instructions.txt`; no host uses a session-start hook.
+- Claude Code and Copilot include conditional `Stop` (reminds once after code edits without `wiki_upsert` or `wiki_spec`) and `SessionEnd` (`index update --scope active --if-stale`) hooks via `hooks/hooks.json` (Copilot under `com.github.copilot/`) -> `skills/llm-wiki/scripts/write_hook.py`; DSH receives the compact MCP instructions from `src/app/instructions.py` as `instructions.txt`; no host uses a session-start hook.
 
 ## Prerequisites
 
