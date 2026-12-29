@@ -102,11 +102,12 @@ The bundle and profile format follow DSH's
 
 ## Runtime compatibility
 
-The DSH engine and peers accept `0.2.2-rc.5`, `0.2.3-alpha.2`, and
-the range `>=0.3.0-rc.2 <=0.3.0-rc.5`. Run them with
-matching peer versions from the same DSH release. The former requires Node
-24.9.0 or newer. The latter requires Node 24.22.3 or newer in the 24.x line,
-or 26.13.1 or newer.
+The DSH engine and five peers accept `0.2.2-rc.5`, `0.2.3-alpha.2`,
+`>=0.3.0-rc.2 <=0.3.0-rc.5` and `>=0.4.0-0 <0.5.0-0`. Use peers
+from the same DSH release. DSH checks `engines.dsh` with prereleases
+enabled. The last range includes 0.4.x prereleases and stable patches
+and excludes 0.5.0 prereleases. The 0.4.0-rc.1 CLI requires Node
+`^24.22.3 || >=26.13.1`.
 
 ### Local verification evidence (2026-11-25)
 
