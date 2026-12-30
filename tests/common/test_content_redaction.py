@@ -1,6 +1,24 @@
 from common.content_redaction import REDACTION_POLICY_VERSION, redact_for_index
 
 
+def test_token_parser_code_survives_redaction() -> None:
+    source = (
+        "class JsToken:\n    value: str\nclass JsToken: pass\n"
+        "def _literal_token(token: JsToken) -> bool:\n"
+        "    token = tokens[index]\n    token = tokens[start]\n"
+        "token:\n    value: str\n"
+    )
+    assert redact_for_index(source).text == source
+
+
+def test_plain_credentials_still_redacted() -> None:
+    for field in ("password=", "api_key=", "token:", "token: ", "access_token=", "authToken:", "Authorization: Bearer "):
+        text = redact_for_index(field + "plainSecret").text
+        assert text.endswith("[REDACTED_SECRET]")
+        assert "plainSecret" not in text
+    assert redact_for_index("token: MySecretToken").text == "token=[REDACTED_SECRET]"
+
+
 def test_index_redaction_is_deterministic_and_keeps_auditable_hashes() -> None:
     source = "token=sk-abcdefghijklmno and email=person@example.com"
     first = redact_for_index(source)

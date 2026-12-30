@@ -17,7 +17,18 @@ REDACTION_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         "[REDACTED_SECRET]",
     ),
     (re.compile(r"\b(?:(?:sk|pk)[-_]|(?:api|token|secret)_)[A-Za-z0-9_-]{10,}\b", re.IGNORECASE), "[REDACTED_SECRET]"),
-    (re.compile(r"(?i)(password|passwd|secret|token|api_key|apikey)\s*[:=]\s*[^\s,;]+"), r"\1=[REDACTED_SECRET]"),
+    # Keep token parser expressions intact without exempting arbitrary bare credentials.
+    (
+        re.compile(
+            r"(?!\btoken[ \t]*=[ \t]*tokens\[[A-Za-z_]\w*\][ \t]*(?=\r?$|#))"
+            r"(?!(?:(?<=[(,])|(?<=, ))token:[ \t]+[A-Z]\w*Token(?=[,)]))"
+            r"\b(?!(?<=class )[A-Z]\w*Token:)"
+            r"(\w*?(?i:password|passwd|secret|token|api_key|apikey))"
+            r"[ \t]*[:=][ \t]*[^\s,;]+",
+            re.MULTILINE,
+        ),
+        r"\1=[REDACTED_SECRET]",
+    ),
 ]
 
 REDACTION_POLICY_VERSION = "redaction-v1"

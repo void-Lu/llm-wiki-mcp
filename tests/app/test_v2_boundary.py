@@ -1241,6 +1241,39 @@ def test_wiki_list_compact_preserves_pagination(tmp_path: Path, monkeypatch: pyt
     anyio.run(call)
 
 
+def test_wiki_get_preserves_script_across_token_boundaries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    root = tmp_path / "vault"
+    target = "wiki/entities/shared-specs/scripts/parser.py"
+    source = b"class JsToken: pass\ndef _fn_xx(token: JsToken) -> bool:\n    token = tokens[index]\n" * 5
+    _seed(root, target, source)
+    IndexStore(root).rebuild("active")
+    write_global_config(tmp_path / "config.yaml", vault_name="fixture", vault_root=root)
+    monkeypatch.setenv("LLM_WIKI_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(app_server, "_config_snapshot", None)
+
+    def read(offset: int):
+        result = app_server.wiki_get(target, offset=offset, content_hash=digest(source) if offset else None, budget=535)
+        assert not result.is_error and app_server._bytes(result) <= 535
+        page = result.structured_content
+        assert page is not None and "redacted" not in page
+        assert page["text"] and "[REDACTED_SECRET]" not in page["text"]
+        assert result.content[0].text == page["text"]
+        return page
+
+    collected = b""
+    while len(collected) < len(source):
+        page = read(len(collected))
+        collected += page["text"].encode()
+        assert page.get("next_offset", len(source)) == len(collected)
+    assert collected == source
+    for start in (b"JsToken: pass", b"token: JsToken", b"token = tokens[index]"):
+        offset = source.index(start)
+        assert source[offset:].startswith(read(offset)["text"].encode())
+    empty = app_server.wiki_get(target, offset=len(source), content_hash=digest(source))
+    assert empty.structured_content["text"] == ""
+    assert json.loads(empty.content[0].text) == empty.structured_content
+
+
 def test_wiki_get_stale_index_pagination_and_strict_hash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     root = tmp_path / "vault"
     config = tmp_path / "config"
@@ -1250,13 +1283,14 @@ def test_wiki_get_stale_index_pagination_and_strict_hash(tmp_path: Path, monkeyp
     monkeypatch.setenv("LLM_WIKI_CONFIG_DIR", str(config))
     monkeypatch.setattr(app_server, "_config_snapshot", None)
 
-    updated_body = "## Checklist\n" + "Updated external receiving evidence. 新版中文校验\n" * 30
+    updated_body = "token:plainSecret\n## Checklist\n" + "Updated external receiving evidence. 新版中文校验\n" * 30
     page_file = root / PAGE
 
     async def call():
         synced = await app_server.mcp.call_tool("wiki_get", {"target": PAGE})
         assert not synced.is_error and synced.structured_content is not None
         assert "index_fresh" not in synced.structured_content
+        assert "redacted" not in synced.structured_content
 
         listed = await app_server.mcp.call_tool("wiki_list", {"path_prefix": "wiki/projects/plant"})
         assert listed.structured_content is not None
@@ -1287,6 +1321,7 @@ def test_wiki_get_stale_index_pagination_and_strict_hash(tmp_path: Path, monkeyp
             assert len(page.model_dump_json(by_alias=True, exclude_none=True).encode()) <= 512
             cursor = page.structured_content
             assert cursor["index_fresh"] is False
+            assert cursor["redacted"] is True
             assert cursor["content_hash"] == disk_hash_1
             collected += cursor["text"]
             if "next_offset" not in cursor:
@@ -1296,7 +1331,7 @@ def test_wiki_get_stale_index_pagination_and_strict_hash(tmp_path: Path, monkeyp
             args = {"target": PAGE, "budget": 512, "offset": cursor["next_offset"],
                     "content_hash": cursor["content_hash"]}
         assert first_next_offset is not None
-        assert collected.strip() == updated_body.strip()
+        assert collected.strip() == updated_body.replace("token:plainSecret", "token=[REDACTED_SECRET]").strip()
         assert _tree(root) == before_reads
 
         # Mid-pagination disk modification invalidates the H_disk_1 cursor.

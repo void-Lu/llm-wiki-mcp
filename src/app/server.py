@@ -102,14 +102,13 @@ def _project(value: object, root: Path | None = None) -> dict[str, Any]:
     return projected
 
 
-def _result(value: object, root: Path | None = None, *, text: str = "") -> CallToolResult:
-    if text and isinstance(value, dict) and "text" not in value:
-        value = {**value, "text": text}
-    payload = _project(value, root)
-    rendered = payload["text"] if text and isinstance(payload.get("text"), str) else text
-    rendered = rendered or _json(payload)
+def _result(value: object, root: Path | None = None) -> CallToolResult:
+    return _projected_result(_project(value, root))
+
+
+def _projected_result(payload: dict[str, Any], *, text: str = "") -> CallToolResult:
     return CallToolResult(
-        content=[TextContent(type="text", text=rendered)],
+        content=[TextContent(type="text", text=text or _json(payload))],
         structured_content=payload,
         is_error=payload.get("ok") is False,
     )
@@ -481,7 +480,7 @@ def wiki_get(
         payload.pop("next_offset", None)
         if payload.get("code") != "content_binary_body_unsupported":
             payload["text"] = ""
-        response = _result(payload, root)
+        response = _projected_result(payload)
         if _bytes(response) <= budget:
             return response
         raise EngineError("content_budget_too_small")
@@ -495,7 +494,8 @@ def wiki_get(
             payload["next_offset"] = offset + consumed
         else:
             payload.pop("next_offset", None)
-        return consumed, _result(payload, root, text=page)
+        # A slice can lose the context needed to distinguish code from credentials.
+        return consumed, _projected_result({**payload, "text": page}, text=page)
 
     limit_width = min(len(remaining), budget)
     initial = _page_response(limit_width)

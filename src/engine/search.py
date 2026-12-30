@@ -770,6 +770,8 @@ class SearchEngine:
                 "short_id": target if fact is not None else None, "archive_id": row["bundle"] or None,
                 "text": Privacy.redact_for_index(body).text, "content_hash": actual_hash,
             }
+            if result["text"] != body:
+                result["redacted"] = True
             if not archive and not fresh:
                 result["index_fresh"] = False
             return result
